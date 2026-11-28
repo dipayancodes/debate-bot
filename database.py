@@ -1,0 +1,939 @@
+"""Async SQLite persistence layer for debates, polls, stats, and moderation."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+
+MODE_CAPACITY: dict[str, int | None] = {
+    "1v1": 1,
+    "2v2": 2,
+    "open": None,
+}
+
+
+def compute_elo_delta(team_elo: float, opp_elo: float, score: float, k: int = 32) -> int:
+    """Return the signed ELO delta for a team given expected vs actual score (1, 0.5, 0)."""
+    expected = 1.0 / (1.0 + 10.0 ** ((opp_elo - team_elo) / 400.0))
+    return round(k * (score - expected))
+
+
+class Database:
+    """Thread-safe async SQLite wrapper using aiosqlite."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self._conn: aiosqlite.Connection | None = None
+        self._lock = asyncio.Lock()
+
+    async def connect(self) -> None:
+        """Open the SQLite connection and ensure schema exists."""
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = await aiosqlite.connect(self.db_path)
+        self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA journal_mode=WAL;")
+        await self._conn.execute("PRAGMA foreign_keys=ON;")
+        await self._create_schema()
+
+    async def close(self) -> None:
+        """Close the SQLite connection gracefully."""
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("Database is not connected.")
+        return self._conn
+
+    async def _create_schema(self) -> None:
+        async with self._lock:
+            await self.conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS guild_settings (
+                    guild_id INTEGER PRIMARY KEY,
+                    debate_channel_id INTEGER,
+                    mod_log_channel_id INTEGER,
+                    default_round_minutes INTEGER NOT NULL DEFAULT 5,
+                    default_rounds INTEGER NOT NULL DEFAULT 3,
+                    voting_minutes INTEGER NOT NULL DEFAULT 3
+                );
+
+                CREATE TABLE IF NOT EXISTS debates (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    thread_id INTEGER,
+                    message_id INTEGER,
+                    panel_message_id INTEGER,
+                    topic TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    creator_id INTEGER NOT NULL,
+                    mode TEXT NOT NULL DEFAULT '1v1',
+                    round_minutes INTEGER NOT NULL DEFAULT 5,
+                    max_rounds INTEGER NOT NULL DEFAULT 3,
+                    current_round INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    round_ends_at REAL,
+                    voting_ends_at REAL,
+                    winner_side TEXT,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS debate_participants (
+                    debate_id INTEGER NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+                    user_id INTEGER NOT NULL,
+                    side TEXT NOT NULL CHECK(side IN ('for', 'against')),
+                    joined_at REAL NOT NULL,
+                    PRIMARY KEY (debate_id, user_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS debate_votes (
+                    debate_id INTEGER NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+                    user_id INTEGER NOT NULL,
+                    side TEXT NOT NULL CHECK(side IN ('for', 'against')),
+                    voted_at REAL NOT NULL,
+                    PRIMARY KEY (debate_id, user_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS user_stats (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    wins INTEGER NOT NULL DEFAULT 0,
+                    losses INTEGER NOT NULL DEFAULT 0,
+                    draws INTEGER NOT NULL DEFAULT 0,
+                    debates_joined INTEGER NOT NULL DEFAULT 0,
+                    votes_cast INTEGER NOT NULL DEFAULT 0,
+                    elo INTEGER NOT NULL DEFAULT 1000,
+                    PRIMARY KEY (guild_id, user_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS polls (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    message_id INTEGER,
+                    question TEXT NOT NULL,
+                    creator_id INTEGER NOT NULL,
+                    options_json TEXT NOT NULL,
+                    multi_select INTEGER NOT NULL DEFAULT 0,
+                    ends_at REAL,
+                    closed INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS poll_votes (
+                    poll_id INTEGER NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
+                    user_id INTEGER NOT NULL,
+                    option_index INTEGER NOT NULL,
+                    PRIMARY KEY (poll_id, user_id, option_index)
+                );
+
+                CREATE TABLE IF NOT EXISTS warnings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    moderator_id INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_debates_guild_status
+                    ON debates (guild_id, status);
+                CREATE INDEX IF NOT EXISTS idx_polls_closed_ends
+                    ON polls (closed, ends_at);
+                CREATE INDEX IF NOT EXISTS idx_warnings_guild_user
+                    ON warnings (guild_id, user_id);
+                """
+            )
+            await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Guild Settings
+    # ------------------------------------------------------------------
+
+    async def get_guild_settings(self, guild_id: int) -> dict[str, Any]:
+        async with self._lock:
+            await self.conn.execute(
+                "INSERT OR IGNORE INTO guild_settings (guild_id) VALUES (?)",
+                (guild_id,),
+            )
+            await self.conn.commit()
+            cur = await self.conn.execute(
+                "SELECT * FROM guild_settings WHERE guild_id = ?",
+                (guild_id,),
+            )
+            row = await cur.fetchone()
+            return dict(row)
+
+    async def update_guild_settings(self, guild_id: int, **fields: Any) -> dict[str, Any]:
+        allowed = {
+            "debate_channel_id",
+            "mod_log_channel_id",
+            "default_round_minutes",
+            "default_rounds",
+            "voting_minutes",
+        }
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        await self.get_guild_settings(guild_id)
+        if updates:
+            set_clause = ", ".join(f"{col} = ?" for col in updates)
+            values = [*updates.values(), guild_id]
+            async with self._lock:
+                await self.conn.execute(
+                    f"UPDATE guild_settings SET {set_clause} WHERE guild_id = ?",
+                    values,
+                )
+                await self.conn.commit()
+        return await self.get_guild_settings(guild_id)
+
+    # ------------------------------------------------------------------
+    # Debates
+    # ------------------------------------------------------------------
+
+    async def create_debate(
+        self,
+        guild_id: int,
+        channel_id: int,
+        topic: str,
+        creator_id: int,
+        mode: str = "1v1",
+        round_minutes: int = 5,
+        max_rounds: int = 3,
+        description: str = "",
+    ) -> dict[str, Any]:
+        now = time.time()
+        async with self._lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO debates (
+                    guild_id, channel_id, topic, description, creator_id,
+                    mode, round_minutes, max_rounds, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                """,
+                (
+                    guild_id,
+                    channel_id,
+                    topic,
+                    description,
+                    creator_id,
+                    mode,
+                    round_minutes,
+                    max_rounds,
+                    now,
+                ),
+            )
+            debate_id = cur.lastrowid
+            await self.conn.commit()
+        return await self.get_debate(debate_id)  # type: ignore[return-value]
+
+    async def get_debate(self, debate_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute("SELECT * FROM debates WHERE id = ?", (debate_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def set_debate_messages(
+        self,
+        debate_id: int,
+        message_id: int | None = None,
+        thread_id: int | None = None,
+        panel_message_id: int | None = None,
+    ) -> None:
+        updates: dict[str, Any] = {}
+        if message_id is not None:
+            updates["message_id"] = message_id
+        if thread_id is not None:
+            updates["thread_id"] = thread_id
+        if panel_message_id is not None:
+            updates["panel_message_id"] = panel_message_id
+        if not updates:
+            return
+        set_clause = ", ".join(f"{k} = ?" for k in updates)
+        async with self._lock:
+            await self.conn.execute(
+                f"UPDATE debates SET {set_clause} WHERE id = ?",
+                [*updates.values(), debate_id],
+            )
+            await self.conn.commit()
+
+    async def list_debates(
+        self, guild_id: int, status: str | None = None, limit: int = 10
+    ) -> list[dict[str, Any]]:
+        if status:
+            cur = await self.conn.execute(
+                """
+                SELECT * FROM debates
+                WHERE guild_id = ? AND status = ?
+                ORDER BY created_at DESC LIMIT ?
+                """,
+                (guild_id, status, limit),
+            )
+        else:
+            cur = await self.conn.execute(
+                """
+                SELECT * FROM debates
+                WHERE guild_id = ? AND status IN ('open', 'active', 'voting')
+                ORDER BY created_at DESC LIMIT ?
+                """,
+                (guild_id, limit),
+            )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def get_participants(self, debate_id: int) -> dict[str, list[int]]:
+        cur = await self.conn.execute(
+            """
+            SELECT user_id, side FROM debate_participants
+            WHERE debate_id = ? ORDER BY joined_at ASC
+            """,
+            (debate_id,),
+        )
+        rows = await cur.fetchall()
+        sides: dict[str, list[int]] = {"for": [], "against": []}
+        for r in rows:
+            sides[r["side"]].append(r["user_id"])
+        return sides
+
+    async def join_debate(
+        self, debate_id: int, user_id: int, side: str
+    ) -> tuple[bool, str]:
+        """Add or switch a user's side in an open debate."""
+        if side not in ("for", "against"):
+            return False, "Invalid side."
+
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT status, mode FROM debates WHERE id = ?", (debate_id,)
+            )
+            debate = await cur.fetchone()
+            if not debate:
+                return False, "Debate no longer exists."
+            if debate["status"] != "open":
+                return False, "Signups are closed because the debate has already started."
+
+            cur = await self.conn.execute(
+                "SELECT side FROM debate_participants WHERE debate_id = ? AND user_id = ?",
+                (debate_id, user_id),
+            )
+            existing = await cur.fetchone()
+            if existing and existing["side"] == side:
+                return False, f"You are already on the **{side.upper()}** side."
+
+            cap = MODE_CAPACITY.get(debate["mode"])
+            if cap is not None:
+                cur = await self.conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM debate_participants WHERE debate_id = ? AND side = ?",
+                    (debate_id, side),
+                )
+                cnt = (await cur.fetchone())["cnt"]
+                if cnt >= cap:
+                    return (
+                        False,
+                        f"The **{side.upper()}** side is full ({cnt}/{cap}) for this `{debate['mode']}` debate.",
+                    )
+
+            now = time.time()
+            await self.conn.execute(
+                """
+                INSERT INTO debate_participants (debate_id, user_id, side, joined_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(debate_id, user_id) DO UPDATE SET
+                    side = excluded.side,
+                    joined_at = excluded.joined_at
+                """,
+                (debate_id, user_id, side, now),
+            )
+            await self.conn.commit()
+            verb = "switched to" if existing else "joined"
+            return True, f"You {verb} the **{side.upper()}** side!"
+
+    async def leave_debate(self, debate_id: int, user_id: int) -> tuple[bool, str]:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT status FROM debates WHERE id = ?", (debate_id,)
+            )
+            debate = await cur.fetchone()
+            if not debate:
+                return False, "Debate no longer exists."
+            if debate["status"] != "open":
+                return False, "You cannot leave after the debate has started."
+
+            cur = await self.conn.execute(
+                "DELETE FROM debate_participants WHERE debate_id = ? AND user_id = ?",
+                (debate_id, user_id),
+            )
+            await self.conn.commit()
+            if cur.rowcount == 0:
+                return False, "You are not signed up for this debate."
+            return True, "You left the debate lineup."
+
+    async def start_debate(self, debate_id: int) -> tuple[bool, str, dict[str, Any] | None]:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT * FROM debates WHERE id = ?", (debate_id,)
+            )
+            row = await cur.fetchone()
+            if not row:
+                return False, "Debate not found.", None
+            if row["status"] != "open":
+                return False, "This debate has already started or ended.", None
+
+            cur = await self.conn.execute(
+                "SELECT side, user_id FROM debate_participants WHERE debate_id = ?",
+                (debate_id,),
+            )
+            parts = await cur.fetchall()
+            for_count = sum(1 for p in parts if p["side"] == "for")
+            against_count = sum(1 for p in parts if p["side"] == "against")
+            if for_count == 0 or against_count == 0:
+                return (
+                    False,
+                    "At least 1 debater is required on **both** FOR and AGAINST sides before starting.",
+                    None,
+                )
+
+            round_ends_at = time.time() + (row["round_minutes"] * 60)
+            await self.conn.execute(
+                """
+                UPDATE debates
+                SET status = 'active', current_round = 1, round_ends_at = ?
+                WHERE id = ?
+                """,
+                (round_ends_at, debate_id),
+            )
+            for p in parts:
+                await self._ensure_user_stats(row["guild_id"], p["user_id"])
+                await self.conn.execute(
+                    """
+                    UPDATE user_stats SET debates_joined = debates_joined + 1
+                    WHERE guild_id = ? AND user_id = ?
+                    """,
+                    (row["guild_id"], p["user_id"]),
+                )
+            await self.conn.commit()
+
+        updated = await self.get_debate(debate_id)
+        return True, "Debate started!", updated
+
+    async def advance_round(
+        self, debate_id: int, voting_minutes: int = 3
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Advance to next round or transition to voting if at max_rounds.
+
+        Returns tuple (outcome_state, updated_debate) where outcome_state is
+        'next_round', 'voting', or 'invalid'.
+        """
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT * FROM debates WHERE id = ?", (debate_id,)
+            )
+            row = await cur.fetchone()
+            if not row or row["status"] != "active":
+                return "invalid", None
+
+            now = time.time()
+            if row["current_round"] < row["max_rounds"]:
+                next_round = row["current_round"] + 1
+                round_ends_at = now + (row["round_minutes"] * 60)
+                await self.conn.execute(
+                    """
+                    UPDATE debates
+                    SET current_round = ?, round_ends_at = ?
+                    WHERE id = ?
+                    """,
+                    (next_round, round_ends_at, debate_id),
+                )
+                await self.conn.commit()
+                outcome = "next_round"
+            else:
+                voting_ends_at = now + (voting_minutes * 60)
+                await self.conn.execute(
+                    """
+                    UPDATE debates
+                    SET status = 'voting', round_ends_at = NULL, voting_ends_at = ?
+                    WHERE id = ?
+                    """,
+                    (voting_ends_at, debate_id),
+                )
+                await self.conn.commit()
+                outcome = "voting"
+
+        return outcome, await self.get_debate(debate_id)
+
+    async def start_voting(
+        self, debate_id: int, voting_minutes: int = 3
+    ) -> dict[str, Any] | None:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT status FROM debates WHERE id = ?", (debate_id,)
+            )
+            row = await cur.fetchone()
+            if not row or row["status"] not in ("active", "open"):
+                return None
+            voting_ends_at = time.time() + (voting_minutes * 60)
+            await self.conn.execute(
+                """
+                UPDATE debates
+                SET status = 'voting', round_ends_at = NULL, voting_ends_at = ?
+                WHERE id = ?
+                """,
+                (voting_ends_at, debate_id),
+            )
+            await self.conn.commit()
+        return await self.get_debate(debate_id)
+
+    async def cast_debate_vote(
+        self, debate_id: int, user_id: int, side: str
+    ) -> tuple[bool, str]:
+        if side not in ("for", "against"):
+            return False, "Invalid vote choice."
+
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT guild_id, status FROM debates WHERE id = ?", (debate_id,)
+            )
+            debate = await cur.fetchone()
+            if not debate:
+                return False, "Debate not found."
+            if debate["status"] != "voting":
+                return False, "Voting is not currently open for this debate."
+
+            cur = await self.conn.execute(
+                "SELECT 1 FROM debate_participants WHERE debate_id = ? AND user_id = ?",
+                (debate_id, user_id),
+            )
+            if await cur.fetchone():
+                return False, "Debaters cannot vote in their own debate."
+
+            cur = await self.conn.execute(
+                "SELECT side FROM debate_votes WHERE debate_id = ? AND user_id = ?",
+                (debate_id, user_id),
+            )
+            existing = await cur.fetchone()
+            if existing and existing["side"] == side:
+                return False, f"Your vote is already on **{side.upper()}**."
+
+            now = time.time()
+            await self.conn.execute(
+                """
+                INSERT INTO debate_votes (debate_id, user_id, side, voted_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(debate_id, user_id) DO UPDATE SET
+                    side = excluded.side,
+                    voted_at = excluded.voted_at
+                """,
+                (debate_id, user_id, side, now),
+            )
+            if not existing:
+                await self._ensure_user_stats(debate["guild_id"], user_id)
+                await self.conn.execute(
+                    """
+                    UPDATE user_stats SET votes_cast = votes_cast + 1
+                    WHERE guild_id = ? AND user_id = ?
+                    """,
+                    (debate["guild_id"], user_id),
+                )
+            await self.conn.commit()
+            verb = "switched your vote to" if existing else "voted"
+            return True, f"You {verb} **{side.upper()}**!"
+
+    async def get_vote_counts(self, debate_id: int) -> dict[str, int]:
+        cur = await self.conn.execute(
+            """
+            SELECT side, COUNT(*) AS cnt
+            FROM debate_votes WHERE debate_id = ?
+            GROUP BY side
+            """,
+            (debate_id,),
+        )
+        rows = await cur.fetchall()
+        counts = {"for": 0, "against": 0}
+        for r in rows:
+            counts[r["side"]] = r["cnt"]
+        return counts
+
+    async def cancel_debate(self, debate_id: int) -> dict[str, Any] | None:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT status FROM debates WHERE id = ?", (debate_id,)
+            )
+            row = await cur.fetchone()
+            if not row or row["status"] in ("finished", "cancelled"):
+                return None
+            await self.conn.execute(
+                """
+                UPDATE debates
+                SET status = 'cancelled', round_ends_at = NULL, voting_ends_at = NULL
+                WHERE id = ?
+                """,
+                (debate_id,),
+            )
+            await self.conn.commit()
+        return await self.get_debate(debate_id)
+
+    async def finish_debate(
+        self, debate_id: int, forced_winner: str | None = None
+    ) -> tuple[dict[str, Any] | None, dict[str, int], dict[int, int]]:
+        """Close a debate, compute winner, and update ELO/stats.
+
+        Returns (debate, vote_counts, elo_deltas_by_user_id).
+        """
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT * FROM debates WHERE id = ?", (debate_id,)
+            )
+            debate = await cur.fetchone()
+            if not debate or debate["status"] in ("finished", "cancelled"):
+                return None, {"for": 0, "against": 0}, {}
+
+            cur = await self.conn.execute(
+                "SELECT side, COUNT(*) AS cnt FROM debate_votes WHERE debate_id = ? GROUP BY side",
+                (debate_id,),
+            )
+            vote_rows = await cur.fetchall()
+            counts = {"for": 0, "against": 0}
+            for vr in vote_rows:
+                counts[vr["side"]] = vr["cnt"]
+
+            if forced_winner in ("for", "against", "draw"):
+                winner_side = forced_winner
+            elif counts["for"] > counts["against"]:
+                winner_side = "for"
+            elif counts["against"] > counts["for"]:
+                winner_side = "against"
+            else:
+                winner_side = "draw"
+
+            cur = await self.conn.execute(
+                "SELECT user_id, side FROM debate_participants WHERE debate_id = ?",
+                (debate_id,),
+            )
+            parts = await cur.fetchall()
+            for_ids = [p["user_id"] for p in parts if p["side"] == "for"]
+            against_ids = [p["user_id"] for p in parts if p["side"] == "against"]
+
+            elo_deltas: dict[int, int] = {}
+            guild_id = debate["guild_id"]
+
+            if for_ids and against_ids:
+                for uid in for_ids + against_ids:
+                    await self._ensure_user_stats(guild_id, uid)
+
+                placeholders = ",".join("?" for _ in (for_ids + against_ids))
+                cur = await self.conn.execute(
+                    f"SELECT user_id, elo FROM user_stats WHERE guild_id = ? AND user_id IN ({placeholders})",
+                    [guild_id, *for_ids, *against_ids],
+                )
+                elo_map = {r["user_id"]: r["elo"] for r in await cur.fetchall()}
+
+                avg_for = sum(elo_map[u] for u in for_ids) / len(for_ids)
+                avg_against = sum(elo_map[u] for u in against_ids) / len(against_ids)
+
+                if winner_side == "for":
+                    for_score, against_score = 1.0, 0.0
+                elif winner_side == "against":
+                    for_score, against_score = 0.0, 1.0
+                else:
+                    for_score, against_score = 0.5, 0.5
+
+                for_delta = compute_elo_delta(avg_for, avg_against, for_score)
+                against_delta = compute_elo_delta(avg_against, avg_for, against_score)
+
+                for uid in for_ids:
+                    elo_deltas[uid] = for_delta
+                    await self._apply_match_result(
+                        guild_id, uid, for_score, max(100, elo_map[uid] + for_delta)
+                    )
+                for uid in against_ids:
+                    elo_deltas[uid] = against_delta
+                    await self._apply_match_result(
+                        guild_id, uid, against_score, max(100, elo_map[uid] + against_delta)
+                    )
+
+            await self.conn.execute(
+                """
+                UPDATE debates
+                SET status = 'finished', winner_side = ?,
+                    round_ends_at = NULL, voting_ends_at = NULL
+                WHERE id = ?
+                """,
+                (winner_side, debate_id),
+            )
+            await self.conn.commit()
+
+        return await self.get_debate(debate_id), counts, elo_deltas
+
+    async def get_due_round_debates(self, now: float | None = None) -> list[dict[str, Any]]:
+        ts = now if now is not None else time.time()
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM debates
+            WHERE status = 'active' AND round_ends_at IS NOT NULL AND round_ends_at <= ?
+            """,
+            (ts,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def get_due_voting_debates(self, now: float | None = None) -> list[dict[str, Any]]:
+        ts = now if now is not None else time.time()
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM debates
+            WHERE status = 'voting' AND voting_ends_at IS NOT NULL AND voting_ends_at <= ?
+            """,
+            (ts,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ------------------------------------------------------------------
+    # Stats & Leaderboard
+    # ------------------------------------------------------------------
+
+    async def _ensure_user_stats(self, guild_id: int, user_id: int) -> None:
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO user_stats (guild_id, user_id) VALUES (?, ?)",
+            (guild_id, user_id),
+        )
+
+    async def _apply_match_result(
+        self, guild_id: int, user_id: int, score: float, new_elo: int
+    ) -> None:
+        if score == 1.0:
+            col = "wins"
+        elif score == 0.0:
+            col = "losses"
+        else:
+            col = "draws"
+        await self.conn.execute(
+            f"""
+            UPDATE user_stats
+            SET {col} = {col} + 1, elo = ?
+            WHERE guild_id = ? AND user_id = ?
+            """,
+            (new_elo, guild_id, user_id),
+        )
+
+    async def get_user_stats(self, guild_id: int, user_id: int) -> dict[str, Any]:
+        async with self._lock:
+            await self._ensure_user_stats(guild_id, user_id)
+            await self.conn.commit()
+        cur = await self.conn.execute(
+            "SELECT * FROM user_stats WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        row = await cur.fetchone()
+        return dict(row)
+
+    async def get_leaderboard(
+        self, guild_id: int, sort_by: str = "elo", limit: int = 100
+    ) -> list[dict[str, Any]]:
+        order_col = {
+            "elo": "elo DESC, wins DESC",
+            "wins": "wins DESC, elo DESC",
+            "active": "debates_joined DESC, wins DESC",
+        }.get(sort_by, "elo DESC, wins DESC")
+        cur = await self.conn.execute(
+            f"""
+            SELECT * FROM user_stats
+            WHERE guild_id = ? AND (debates_joined > 0 OR votes_cast > 0)
+            ORDER BY {order_col}
+            LIMIT ?
+            """,
+            (guild_id, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    # ------------------------------------------------------------------
+    # Polls
+    # ------------------------------------------------------------------
+
+    async def create_poll(
+        self,
+        guild_id: int,
+        channel_id: int,
+        question: str,
+        creator_id: int,
+        options: list[str],
+        multi_select: bool = False,
+        duration_minutes: int | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        ends_at = now + (duration_minutes * 60) if duration_minutes else None
+        async with self._lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO polls (
+                    guild_id, channel_id, question, creator_id,
+                    options_json, multi_select, ends_at, closed, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    guild_id,
+                    channel_id,
+                    question,
+                    creator_id,
+                    json.dumps(options),
+                    int(multi_select),
+                    ends_at,
+                    now,
+                ),
+            )
+            poll_id = cur.lastrowid
+            await self.conn.commit()
+        return await self.get_poll(poll_id)  # type: ignore[return-value]
+
+    async def set_poll_message(self, poll_id: int, message_id: int) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE polls SET message_id = ? WHERE id = ?",
+                (message_id, poll_id),
+            )
+            await self.conn.commit()
+
+    async def get_poll(self, poll_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute("SELECT * FROM polls WHERE id = ?", (poll_id,))
+        row = await cur.fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        data["options"] = json.loads(data["options_json"])
+        data["multi_select"] = bool(data["multi_select"])
+        data["closed"] = bool(data["closed"])
+        return data
+
+    async def toggle_poll_vote(
+        self, poll_id: int, user_id: int, option_index: int
+    ) -> tuple[bool, str]:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT options_json, multi_select, closed FROM polls WHERE id = ?",
+                (poll_id,),
+            )
+            poll = await cur.fetchone()
+            if not poll:
+                return False, "Poll not found."
+            if poll["closed"]:
+                return False, "This poll is closed."
+
+            options = json.loads(poll["options_json"])
+            if option_index < 0 or option_index >= len(options):
+                return False, "Invalid poll option."
+
+            cur = await self.conn.execute(
+                "SELECT option_index FROM poll_votes WHERE poll_id = ? AND user_id = ?",
+                (poll_id, user_id),
+            )
+            existing = {r["option_index"] for r in await cur.fetchall()}
+
+            if option_index in existing:
+                await self.conn.execute(
+                    "DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ? AND option_index = ?",
+                    (poll_id, user_id, option_index),
+                )
+                await self.conn.commit()
+                return True, f"Removed your vote for **{options[option_index]}**."
+
+            if not poll["multi_select"] and existing:
+                await self.conn.execute(
+                    "DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?",
+                    (poll_id, user_id),
+                )
+
+            await self.conn.execute(
+                "INSERT INTO poll_votes (poll_id, user_id, option_index) VALUES (?, ?, ?)",
+                (poll_id, user_id, option_index),
+            )
+            await self.conn.commit()
+            return True, f"Voted for **{options[option_index]}**!"
+
+    async def get_poll_results(self, poll_id: int, num_options: int) -> tuple[list[int], int]:
+        counts = [0] * num_options
+        cur = await self.conn.execute(
+            "SELECT option_index, COUNT(*) AS cnt FROM poll_votes WHERE poll_id = ? GROUP BY option_index",
+            (poll_id,),
+        )
+        for r in await cur.fetchall():
+            idx = r["option_index"]
+            if 0 <= idx < num_options:
+                counts[idx] = r["cnt"]
+
+        cur = await self.conn.execute(
+            "SELECT COUNT(DISTINCT user_id) AS voters FROM poll_votes WHERE poll_id = ?",
+            (poll_id,),
+        )
+        voters = (await cur.fetchone())["voters"]
+        return counts, voters
+
+    async def close_poll(self, poll_id: int) -> dict[str, Any] | None:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "UPDATE polls SET closed = 1 WHERE id = ? AND closed = 0",
+                (poll_id,),
+            )
+            await self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+        return await self.get_poll(poll_id)
+
+    async def get_due_polls(self, now: float | None = None) -> list[dict[str, Any]]:
+        ts = now if now is not None else time.time()
+        cur = await self.conn.execute(
+            "SELECT id FROM polls WHERE closed = 0 AND ends_at IS NOT NULL AND ends_at <= ?",
+            (ts,),
+        )
+        rows = await cur.fetchall()
+        polls: list[dict[str, Any]] = []
+        for r in rows:
+            p = await self.get_poll(r["id"])
+            if p:
+                polls.append(p)
+        return polls
+
+    # ------------------------------------------------------------------
+    # Moderation Warnings
+    # ------------------------------------------------------------------
+
+    async def add_warning(
+        self, guild_id: int, user_id: int, moderator_id: int, reason: str
+    ) -> int:
+        async with self._lock:
+            await self.conn.execute(
+                """
+                INSERT INTO warnings (guild_id, user_id, moderator_id, reason, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (guild_id, user_id, moderator_id, reason, time.time()),
+            )
+            await self.conn.commit()
+            cur = await self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM warnings WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            return (await cur.fetchone())["cnt"]
+
+    async def get_warnings(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM warnings
+            WHERE guild_id = ? AND user_id = ?
+            ORDER BY created_at DESC
+            """,
+            (guild_id, user_id),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def clear_warnings(self, guild_id: int, user_id: int) -> int:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "DELETE FROM warnings WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            await self.conn.commit()
+            return cur.rowcount
