@@ -140,8 +140,67 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     guild_id INTEGER NOT NULL,
                     user_id INTEGER NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
                     moderator_id INTEGER NOT NULL,
                     reason TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'general',
+                    message_id INTEGER,
+                    channel_id INTEGER,
+                    evidence TEXT NOT NULL DEFAULT '',
+                    severity INTEGER NOT NULL DEFAULT 0,
+                    confidence REAL,
+                    warning_number INTEGER NOT NULL DEFAULT 1,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS mutes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    moderator_id INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'escalation',
+                    duration_hours INTEGER NOT NULL,
+                    severity INTEGER NOT NULL DEFAULT 0,
+                    trigger_warning_ids TEXT NOT NULL DEFAULT '[]',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS bans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    moderator_id INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    mute_count INTEGER NOT NULL DEFAULT 3,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS moderation_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER,
+                    username TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    context_summary TEXT NOT NULL DEFAULT '',
+                    severity INTEGER NOT NULL DEFAULT 0,
+                    confidence REAL NOT NULL DEFAULT 0.0,
+                    channel_id INTEGER,
+                    message_id INTEGER,
+                    evidence TEXT NOT NULL DEFAULT '',
+                    dm_delivered INTEGER,
+                    status TEXT NOT NULL DEFAULT 'completed',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS processed_events (
+                    event_key TEXT PRIMARY KEY,
                     created_at REAL NOT NULL
                 );
 
@@ -151,9 +210,45 @@ class Database:
                     ON polls (closed, ends_at);
                 CREATE INDEX IF NOT EXISTS idx_warnings_guild_user
                     ON warnings (guild_id, user_id);
+                CREATE INDEX IF NOT EXISTS idx_mutes_guild_user
+                    ON mutes (guild_id, user_id);
+                CREATE INDEX IF NOT EXISTS idx_bans_guild_user
+                    ON bans (guild_id, user_id);
+                CREATE INDEX IF NOT EXISTS idx_modlogs_guild_created
+                    ON moderation_logs (guild_id, created_at DESC);
                 """
             )
+            await self._migrate_columns()
             await self.conn.commit()
+
+    async def _migrate_columns(self) -> None:
+        """Add new columns safely to pre-existing SQLite databases."""
+        migrations: dict[str, dict[str, str]] = {
+            "guild_settings": {
+                "ai_mod_enabled": "INTEGER NOT NULL DEFAULT 1",
+                "ai_sensitivity": "TEXT NOT NULL DEFAULT 'balanced'",
+                "ai_confidence_threshold": "REAL",
+            },
+            "warnings": {
+                "username": "TEXT NOT NULL DEFAULT ''",
+                "category": "TEXT NOT NULL DEFAULT 'general'",
+                "message_id": "INTEGER",
+                "channel_id": "INTEGER",
+                "evidence": "TEXT NOT NULL DEFAULT ''",
+                "severity": "INTEGER NOT NULL DEFAULT 0",
+                "confidence": "REAL",
+                "warning_number": "INTEGER NOT NULL DEFAULT 1",
+                "active": "INTEGER NOT NULL DEFAULT 1",
+            },
+        }
+        for table, columns in migrations.items():
+            cur = await self.conn.execute(f"PRAGMA table_info({table})")
+            existing = {row["name"] for row in await cur.fetchall()}
+            for col_name, col_def in columns.items():
+                if col_name not in existing:
+                    await self.conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}"
+                    )
 
     # ------------------------------------------------------------------
     # Guild Settings
@@ -180,6 +275,9 @@ class Database:
             "default_round_minutes",
             "default_rounds",
             "voting_minutes",
+            "ai_mod_enabled",
+            "ai_sensitivity",
+            "ai_confidence_threshold",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         await self.get_guild_settings(guild_id)
@@ -897,31 +995,355 @@ class Database:
         return polls
 
     # ------------------------------------------------------------------
-    # Moderation Warnings
+    # Moderation Warnings, Escalation (3 Warnings -> Mute, 3 Mutes -> Ban)
     # ------------------------------------------------------------------
 
-    async def add_warning(
-        self, guild_id: int, user_id: int, moderator_id: int, reason: str
-    ) -> int:
+    async def claim_event_once(self, event_key: str) -> bool:
+        """Atomically record an event key; returns False if already processed."""
         async with self._lock:
-            await self.conn.execute(
-                """
-                INSERT INTO warnings (guild_id, user_id, moderator_id, reason, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (guild_id, user_id, moderator_id, reason, time.time()),
+            cur = await self.conn.execute(
+                "INSERT OR IGNORE INTO processed_events (event_key, created_at) VALUES (?, ?)",
+                (event_key, time.time()),
             )
             await self.conn.commit()
+            return cur.rowcount > 0
+
+    async def add_warning(
+        self,
+        guild_id: int,
+        user_id: int,
+        moderator_id: int,
+        reason: str,
+        *,
+        username: str = "",
+        category: str = "general",
+        message_id: int | None = None,
+        channel_id: int | None = None,
+        evidence: str = "",
+        severity: int = 0,
+        confidence: float | None = None,
+    ) -> int:
+        """Record a warning and return the member's active warning count."""
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM warnings WHERE guild_id = ? AND user_id = ? AND active = 1",
+                (guild_id, user_id),
+            )
+            active_before = (await cur.fetchone())["cnt"]
+            warning_number = active_before + 1
+            await self.conn.execute(
+                """
+                INSERT INTO warnings (
+                    guild_id, user_id, username, moderator_id, reason, category,
+                    message_id, channel_id, evidence, severity, confidence,
+                    warning_number, active, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    guild_id,
+                    user_id,
+                    username,
+                    moderator_id,
+                    reason,
+                    category,
+                    message_id,
+                    channel_id,
+                    evidence,
+                    severity,
+                    confidence,
+                    warning_number,
+                    time.time(),
+                ),
+            )
+            await self.conn.commit()
+            return warning_number
+
+    async def record_warning_with_escalation(
+        self,
+        *,
+        guild_id: int,
+        user_id: int,
+        username: str,
+        moderator_id: int,
+        reason: str,
+        category: str,
+        message_id: int | None = None,
+        channel_id: int | None = None,
+        evidence: str = "",
+        severity: int = 50,
+        confidence: float | None = None,
+        event_key: str | None = None,
+        warnings_before_mute: int = 3,
+        mutes_before_ban: int = 3,
+        first_mute_duration_hours: int = 24,
+        max_mute_duration_hours: int = 48,
+    ) -> dict[str, Any]:
+        """Atomically record a warning and compute 3-warning mute / 3-mute ban escalation."""
+        now = time.time()
+        async with self._lock:
+            if event_key:
+                cur = await self.conn.execute(
+                    "INSERT OR IGNORE INTO processed_events (event_key, created_at) VALUES (?, ?)",
+                    (event_key, now),
+                )
+                if cur.rowcount == 0:
+                    await self.conn.commit()
+                    return {"duplicate": True}
+
+            cur = await self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM warnings WHERE guild_id = ? AND user_id = ? AND active = 1",
+                (guild_id, user_id),
+            )
+            active_before = (await cur.fetchone())["cnt"]
+            warning_number = active_before + 1
+
+            cur = await self.conn.execute(
+                """
+                INSERT INTO warnings (
+                    guild_id, user_id, username, moderator_id, reason, category,
+                    message_id, channel_id, evidence, severity, confidence,
+                    warning_number, active, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    guild_id,
+                    user_id,
+                    username,
+                    moderator_id,
+                    reason,
+                    category,
+                    message_id,
+                    channel_id,
+                    evidence,
+                    severity,
+                    confidence,
+                    warning_number,
+                    now,
+                ),
+            )
+            warning_id = cur.lastrowid
+
             cur = await self.conn.execute(
                 "SELECT COUNT(*) AS cnt FROM warnings WHERE guild_id = ? AND user_id = ?",
                 (guild_id, user_id),
             )
-            return (await cur.fetchone())["cnt"]
+            total_warnings = (await cur.fetchone())["cnt"]
 
-    async def get_warnings(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
+            cur = await self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM mutes WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            total_mutes = (await cur.fetchone())["cnt"]
+
+            triggered_mute = False
+            mute_id: int | None = None
+            mute_duration_hours = 0
+            triggered_ban = False
+            ban_id: int | None = None
+            active_warnings = warning_number
+
+            if warning_number >= warnings_before_mute:
+                cur = await self.conn.execute(
+                    "SELECT id FROM warnings WHERE guild_id = ? AND user_id = ? AND active = 1 ORDER BY id ASC",
+                    (guild_id, user_id),
+                )
+                cycle_ids = [r["id"] for r in await cur.fetchall()]
+
+                # Reset active warning counter while preserving full warning history
+                await self.conn.execute(
+                    "UPDATE warnings SET active = 0 WHERE guild_id = ? AND user_id = ? AND active = 1",
+                    (guild_id, user_id),
+                )
+                active_warnings = 0
+                triggered_mute = True
+
+                # First mute = first_mute_duration_hours (unless high severity), repeat/serious = up to max
+                if total_mutes == 0 and severity < 85:
+                    mute_duration_hours = first_mute_duration_hours
+                else:
+                    mute_duration_hours = max(first_mute_duration_hours, max_mute_duration_hours)
+
+                mute_reason = f"Reached {warnings_before_mute} active warnings (latest: {reason})"
+                cur = await self.conn.execute(
+                    """
+                    INSERT INTO mutes (
+                        guild_id, user_id, username, moderator_id, reason, category,
+                        duration_hours, severity, trigger_warning_ids, active, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (
+                        guild_id,
+                        user_id,
+                        username,
+                        moderator_id,
+                        mute_reason,
+                        category,
+                        mute_duration_hours,
+                        severity,
+                        json.dumps(cycle_ids),
+                        now,
+                    ),
+                )
+                mute_id = cur.lastrowid
+                total_mutes += 1
+
+                if total_mutes >= mutes_before_ban:
+                    triggered_ban = True
+                    ban_reason = (
+                        f"Accumulated {total_mutes} mute punishments "
+                        f"(latest: {reason})"
+                    )
+                    cur = await self.conn.execute(
+                        """
+                        INSERT INTO bans (
+                            guild_id, user_id, username, moderator_id, reason, mute_count, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            guild_id,
+                            user_id,
+                            username,
+                            moderator_id,
+                            ban_reason,
+                            total_mutes,
+                            now,
+                        ),
+                    )
+                    ban_id = cur.lastrowid
+
+            await self.conn.commit()
+
+        return {
+            "duplicate": False,
+            "warning_id": warning_id,
+            "warning_number": warning_number,
+            "active_warnings": active_warnings,
+            "total_warnings": total_warnings,
+            "triggered_mute": triggered_mute,
+            "mute_id": mute_id,
+            "mute_duration_hours": mute_duration_hours,
+            "total_mutes": total_mutes,
+            "triggered_ban": triggered_ban,
+            "ban_id": ban_id,
+        }
+
+    async def record_direct_mute(
+        self,
+        *,
+        guild_id: int,
+        user_id: int,
+        username: str,
+        moderator_id: int,
+        reason: str,
+        category: str,
+        duration_hours: int,
+        severity: int = 0,
+        mutes_before_ban: int = 3,
+    ) -> dict[str, Any]:
+        """Record a direct/manual mute and evaluate 3-mute ban escalation."""
+        now = time.time()
+        async with self._lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO mutes (
+                    guild_id, user_id, username, moderator_id, reason, category,
+                    duration_hours, severity, trigger_warning_ids, active, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', 1, ?)
+                """,
+                (
+                    guild_id,
+                    user_id,
+                    username,
+                    moderator_id,
+                    reason,
+                    category,
+                    duration_hours,
+                    severity,
+                    now,
+                ),
+            )
+            mute_id = cur.lastrowid
+
+            cur = await self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM mutes WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            total_mutes = (await cur.fetchone())["cnt"]
+
+            triggered_ban = False
+            ban_id: int | None = None
+            if total_mutes >= mutes_before_ban:
+                triggered_ban = True
+                cur = await self.conn.execute(
+                    """
+                    INSERT INTO bans (
+                        guild_id, user_id, username, moderator_id, reason, mute_count, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        guild_id,
+                        user_id,
+                        username,
+                        moderator_id,
+                        f"Accumulated {total_mutes} mute punishments (latest: {reason})",
+                        total_mutes,
+                        now,
+                    ),
+                )
+                ban_id = cur.lastrowid
+
+            await self.conn.commit()
+        return {
+            "mute_id": mute_id,
+            "total_mutes": total_mutes,
+            "triggered_ban": triggered_ban,
+            "ban_id": ban_id,
+        }
+
+    async def get_warnings(
+        self, guild_id: int, user_id: int, *, active_only: bool = False
+    ) -> list[dict[str, Any]]:
+        if active_only:
+            cur = await self.conn.execute(
+                """
+                SELECT * FROM warnings
+                WHERE guild_id = ? AND user_id = ? AND active = 1
+                ORDER BY created_at DESC
+                """,
+                (guild_id, user_id),
+            )
+        else:
+            cur = await self.conn.execute(
+                """
+                SELECT * FROM warnings
+                WHERE guild_id = ? AND user_id = ?
+                ORDER BY created_at DESC
+                """,
+                (guild_id, user_id),
+            )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def clear_warnings(
+        self, guild_id: int, user_id: int, *, active_only: bool = False
+    ) -> int:
+        async with self._lock:
+            if active_only:
+                cur = await self.conn.execute(
+                    "UPDATE warnings SET active = 0 WHERE guild_id = ? AND user_id = ? AND active = 1",
+                    (guild_id, user_id),
+                )
+            else:
+                cur = await self.conn.execute(
+                    "DELETE FROM warnings WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                )
+            await self.conn.commit()
+            return cur.rowcount
+
+    async def get_mutes(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
         cur = await self.conn.execute(
             """
-            SELECT * FROM warnings
+            SELECT * FROM mutes
             WHERE guild_id = ? AND user_id = ?
             ORDER BY created_at DESC
             """,
@@ -929,11 +1351,110 @@ class Database:
         )
         return [dict(r) for r in await cur.fetchall()]
 
-    async def clear_warnings(self, guild_id: int, user_id: int) -> int:
+    async def get_bans(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM bans
+            WHERE guild_id = ? AND user_id = ?
+            ORDER BY created_at DESC
+            """,
+            (guild_id, user_id),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def get_user_punishment_summary(
+        self, guild_id: int, user_id: int
+    ) -> dict[str, int]:
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM warnings WHERE guild_id = ? AND user_id = ? AND active = 1",
+            (guild_id, user_id),
+        )
+        active_warnings = (await cur.fetchone())["cnt"]
+
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM warnings WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        total_warnings = (await cur.fetchone())["cnt"]
+
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM mutes WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        total_mutes = (await cur.fetchone())["cnt"]
+
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM bans WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        total_bans = (await cur.fetchone())["cnt"]
+
+        return {
+            "active_warnings": active_warnings,
+            "total_warnings": total_warnings,
+            "total_mutes": total_mutes,
+            "total_bans": total_bans,
+        }
+
+    async def log_moderation_event(
+        self,
+        *,
+        guild_id: int,
+        user_id: int | None,
+        username: str,
+        action: str,
+        category: str = "",
+        reason: str = "",
+        context_summary: str = "",
+        severity: int = 0,
+        confidence: float = 0.0,
+        channel_id: int | None = None,
+        message_id: int | None = None,
+        evidence: str = "",
+        dm_delivered: bool | None = None,
+        status: str = "completed",
+    ) -> int:
         async with self._lock:
             cur = await self.conn.execute(
-                "DELETE FROM warnings WHERE guild_id = ? AND user_id = ?",
-                (guild_id, user_id),
+                """
+                INSERT INTO moderation_logs (
+                    guild_id, user_id, username, action, category, reason,
+                    context_summary, severity, confidence, channel_id,
+                    message_id, evidence, dm_delivered, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    guild_id,
+                    user_id,
+                    username,
+                    action,
+                    category,
+                    reason,
+                    context_summary,
+                    severity,
+                    confidence,
+                    channel_id,
+                    message_id,
+                    evidence,
+                    None if dm_delivered is None else int(dm_delivered),
+                    status,
+                    time.time(),
+                ),
             )
             await self.conn.commit()
-            return cur.rowcount
+            return cur.lastrowid  # type: ignore[return-value]
+
+    async def get_moderation_log(self, log_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM moderation_logs WHERE id = ?", (log_id,)
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def update_moderation_log_status(self, log_id: int, status: str) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE moderation_logs SET status = ? WHERE id = ?",
+                (status, log_id),
+            )
+            await self.conn.commit()

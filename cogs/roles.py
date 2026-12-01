@@ -195,7 +195,8 @@ class SelfRoleToggleButton(discord.ui.Button):
         self.spec = spec
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        assert isinstance(self.view, SelfRolePickerView)
+        view = self.view
+        assert isinstance(view, SelfRolePickerView)
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
             return
         role = interaction.guild.get_role(self.role_id) if self.role_id else None
@@ -212,6 +213,7 @@ class SelfRoleToggleButton(discord.ui.Button):
             )
             return
 
+        await interaction.response.defer()
         if role in interaction.user.roles:
             await interaction.user.remove_roles(role, reason="Self-assign role toggle")
             note = f"Removed **{role.name}**."
@@ -219,10 +221,10 @@ class SelfRoleToggleButton(discord.ui.Button):
             await interaction.user.add_roles(role, reason="Self-assign role toggle")
             note = f"Added **{role.name}**."
 
-        self.view.rebuild_buttons(interaction.guild, interaction.user)
-        await interaction.response.edit_message(
-            embed=self.view.build_embed(status_note=note),
-            view=self.view,
+        view.rebuild_buttons(interaction.guild, interaction.user)
+        await interaction.edit_original_response(
+            embed=view.build_embed(status_note=note),
+            view=view,
         )
 
 
@@ -425,14 +427,17 @@ class StaffRoleToggleButton(discord.ui.Button):
         self.spec = spec
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        assert isinstance(self.view, StaffAssignView)
+        view = self.view
+        assert isinstance(view, StaffAssignView)
         if not interaction.guild:
             return
-        if interaction.user.id != self.view.staff_id:
-            await interaction.response.send_message("Only the invoking staff member can use this panel.", ephemeral=True)
+        if interaction.user.id != view.staff_id:
+            await interaction.response.send_message(
+                "Only the invoking staff member can use this panel.", ephemeral=True
+            )
             return
 
-        member = interaction.guild.get_member(self.view.target_id)
+        member = interaction.guild.get_member(view.target_id)
         role = interaction.guild.get_role(self.role_id) if self.role_id else None
         if not member or not role:
             await interaction.response.send_message("Member or role not found.", ephemeral=True)
@@ -444,6 +449,7 @@ class StaffRoleToggleButton(discord.ui.Button):
             )
             return
 
+        await interaction.response.defer()
         if role in member.roles:
             await member.remove_roles(role, reason=f"Updated by {interaction.user}")
             note = f"Removed **{role.name}** from {member.mention}."
@@ -451,10 +457,10 @@ class StaffRoleToggleButton(discord.ui.Button):
             await member.add_roles(role, reason=f"Assigned by {interaction.user}")
             note = f"Assigned **{role.name}** to {member.mention}."
 
-        self.view.rebuild(interaction.guild, member)
-        await interaction.response.edit_message(
-            embed=self.view.build_embed(member, note=note),
-            view=self.view,
+        view.rebuild(interaction.guild, member)
+        await interaction.edit_original_response(
+            embed=view.build_embed(member, note=note),
+            view=view,
         )
 
 
@@ -477,18 +483,19 @@ class StaffCategorySwitchButton(discord.ui.Button):
         self.category = category
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        assert isinstance(self.view, StaffAssignView)
-        if interaction.user.id != self.view.staff_id or not interaction.guild:
+        view = self.view
+        assert isinstance(view, StaffAssignView)
+        if interaction.user.id != view.staff_id or not interaction.guild:
             await interaction.response.send_message("Unauthorized.", ephemeral=True)
             return
-        member = interaction.guild.get_member(self.view.target_id)
+        member = interaction.guild.get_member(view.target_id)
         if not member:
             await interaction.response.send_message("Member left the server.", ephemeral=True)
             return
-        self.view.category = self.category
-        self.view.rebuild(interaction.guild, member)
+        view.category = self.category
+        view.rebuild(interaction.guild, member)
         await interaction.response.edit_message(
-            embed=self.view.build_embed(member), view=self.view
+            embed=view.build_embed(member), view=view
         )
 
 

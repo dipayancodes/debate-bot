@@ -11,6 +11,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.embeds import Colors, discord_ts, make_embed
+from utils.mod_actions import apply_escalation_punishments, send_ban_dm
 
 if TYPE_CHECKING:
     from bot import DebateBot
@@ -278,15 +279,46 @@ class ModerationCog(
             )
             return
 
+        mute_outcome = await self.bot.db.record_direct_mute(
+            guild_id=interaction.guild.id,
+            user_id=member.id,
+            username=str(member),
+            moderator_id=interaction.user.id,
+            reason=reason,
+            category="manual_timeout",
+            duration_hours=max(1, round(minutes / 60)),
+            mutes_before_ban=self.bot.config.mutes_before_ban,
+        )
+
+        ban_note = ""
+        if mute_outcome["triggered_ban"]:
+            ban_reason = (
+                f"Accumulated {mute_outcome['total_mutes']}/{self.bot.config.mutes_before_ban} "
+                f"mutes (latest: {reason})"
+            )
+            await send_ban_dm(
+                member,
+                guild_name=interaction.guild.name,
+                reason=ban_reason,
+                mute_count=mute_outcome["total_mutes"],
+            )
+            try:
+                await interaction.guild.ban(member, reason=ban_reason[:500], delete_message_seconds=0)
+                ban_note = f"\n🔨 **3-Mute Escalation:** Member reached `{mute_outcome['total_mutes']}` mutes and was automatically banned."
+            except discord.HTTPException as exc:
+                ban_note = f"\n⚠️ **3-Mute Ban Failed:** {exc}"
+
         embed = make_embed(
             title="⏳ Member Timed Out",
             description=(
                 f"**Member:** {member.mention} (`{member.id}`)\n"
                 f"**Duration:** {minutes} minute(s) (ends {discord_ts(until.timestamp(), 'R')})\n"
                 f"**Moderator:** {interaction.user.mention}\n"
-                f"**Reason:** {reason}"
+                f"**Reason:** {reason}\n"
+                f"**Mute Count:** `{mute_outcome['total_mutes']}/{self.bot.config.mutes_before_ban}`"
+                f"{ban_note}"
             ),
-            color=Colors.WARNING,
+            color=Colors.DANGER if mute_outcome["triggered_ban"] else Colors.WARNING,
         )
         view = discord.ui.View(timeout=None)
         view.add_item(
@@ -301,7 +333,7 @@ class ModerationCog(
         await interaction.followup.send(embed=embed, view=view)
         await self._send_mod_log(interaction.guild, embed)
 
-    @app_commands.command(name="warn", description="Issue a logged warning to a member")
+    @app_commands.command(name="warn", description="Issue a logged warning to a member (3 warnings = 1 mute)")
     @app_commands.describe(member="Member to warn", reason="Warning reason")
     @app_commands.checks.has_permissions(moderate_members=True)
     @app_commands.guild_only()
@@ -313,18 +345,35 @@ class ModerationCog(
     ) -> None:
         assert interaction.guild is not None
         await interaction.response.defer()
-        total = await self.bot.db.add_warning(
-            interaction.guild.id, member.id, interaction.user.id, reason
+        outcome = await apply_escalation_punishments(
+            self.bot,
+            interaction.guild,
+            member,
+            moderator_id=interaction.user.id,
+            reason=reason,
+            explanation=reason,
+            category="manual_warning",
+            severity=50,
+            confidence=1.0,
+            channel_id=interaction.channel_id,
+            action_label="manual_warn",
         )
 
-        dm_note = ""
-        try:
-            await member.send(
-                f"⚠️ You received a warning in **{interaction.guild.name}**:\n> {reason}"
+        dm_note = (
+            "User notified via DM."
+            if outcome.get("dm_delivered")
+            else "Could not DM user (DMs disabled)."
+        )
+        esc_lines = ""
+        if outcome.get("triggered_mute"):
+            esc_lines += (
+                f"\n🔇 **3-Warning Auto-Mute:** Applied `{outcome['mute_duration_hours']}h` timeout "
+                "(active warning cycle reset)."
             )
-            dm_note = "User notified via DM."
-        except discord.HTTPException:
-            dm_note = "Could not DM user (DMs disabled)."
+        if outcome.get("triggered_ban"):
+            esc_lines += (
+                f"\n🔨 **3-Mute Auto-Ban:** Member reached `{outcome['total_mutes']}` mutes and was banned."
+            )
 
         embed = make_embed(
             title="⚠️ Warning Issued",
@@ -332,8 +381,9 @@ class ModerationCog(
                 f"**Member:** {member.mention}\n"
                 f"**Moderator:** {interaction.user.mention}\n"
                 f"**Reason:** {reason}\n"
-                f"**Total Warnings:** `{total}`\n"
-                f"*{dm_note}*"
+                f"**Active Cycle:** `{outcome['active_warnings']}/{self.bot.config.warnings_before_mute}` "
+                f"(Total historical: `{outcome['total_warnings']}` • Mutes: `{outcome['total_mutes']}/{self.bot.config.mutes_before_ban}`)\n"
+                f"*{dm_note}*{esc_lines}"
             ),
             color=Colors.DANGER,
         )
@@ -348,7 +398,6 @@ class ModerationCog(
             )
         )
         await interaction.followup.send(embed=embed, view=view)
-        await self._send_mod_log(interaction.guild, embed)
 
     @app_commands.command(name="warnings", description="View a member's warning history")
     @app_commands.describe(member="Member to inspect")
@@ -360,10 +409,13 @@ class ModerationCog(
         assert interaction.guild is not None
         await interaction.response.defer(ephemeral=True)
         warns = await self.bot.db.get_warnings(interaction.guild.id, member.id)
+        summary = await self.bot.db.get_user_punishment_summary(interaction.guild.id, member.id)
         if not warns:
             embed = make_embed(
                 title=f"📋 Warnings — {member.display_name}",
-                description="This member has a clean record (0 warnings).",
+                description=(
+                    f"This member has a clean record (0 warnings, `{summary['total_mutes']}` mute(s))."
+                ),
                 color=Colors.SUCCESS,
             )
             await interaction.followup.send(embed=embed, ephemeral=True)
@@ -371,13 +423,19 @@ class ModerationCog(
 
         lines = []
         for idx, w in enumerate(warns[:10], start=1):
+            state_badge = "🟡 Active" if w.get("active", 1) else "⚪ Cycled"
+            cat = w.get("category") or "general"
             lines.append(
-                f"**{idx}.** {w['reason']}\n"
+                f"**{idx}. [{state_badge} | `{cat}`]** {w['reason']}\n"
                 f"   ↳ by <@{w['moderator_id']}> • {discord_ts(w['created_at'], 'R')}"
             )
         embed = make_embed(
-            title=f"📋 Warnings — {member.display_name} ({len(warns)})",
-            description="\n\n".join(lines),
+            title=f"📋 Warnings — {member.display_name} ({len(warns)} total)",
+            description=(
+                f"**Active Cycle:** `{summary['active_warnings']}/{self.bot.config.warnings_before_mute}` • "
+                f"**Mutes:** `{summary['total_mutes']}/{self.bot.config.mutes_before_ban}`\n\n"
+                + "\n\n".join(lines)
+            ),
             color=Colors.WARNING,
         )
         view = discord.ui.View(timeout=None)
@@ -390,6 +448,69 @@ class ModerationCog(
                 style=discord.ButtonStyle.danger,
             )
         )
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+    @app_commands.command(name="history", description="View a member's full permanent warning, mute, and ban record")
+    @app_commands.describe(member="Member to inspect")
+    @app_commands.checks.has_permissions(moderate_members=True)
+    @app_commands.guild_only()
+    async def mod_history(
+        self, interaction: discord.Interaction, member: discord.Member
+    ) -> None:
+        assert interaction.guild is not None
+        await interaction.response.defer(ephemeral=True)
+        summary = await self.bot.db.get_user_punishment_summary(interaction.guild.id, member.id)
+        mutes = await self.bot.db.get_mutes(interaction.guild.id, member.id)
+        bans = await self.bot.db.get_bans(interaction.guild.id, member.id)
+        warns = await self.bot.db.get_warnings(interaction.guild.id, member.id)
+
+        mute_lines = [
+            f"• `{m['duration_hours']}h` ({m['category']}) — {m['reason'][:90]} ({discord_ts(m['created_at'], 'R')})"
+            for m in mutes[:5]
+        ]
+        ban_lines = [
+            f"• Mutes={b['mute_count']} — {b['reason'][:90]} ({discord_ts(b['created_at'], 'R')})"
+            for b in bans[:3]
+        ]
+        warn_lines = [
+            f"• {'🟡' if w.get('active', 1) else '⚪'} `{w.get('category', 'general')}` — {w['reason'][:80]} ({discord_ts(w['created_at'], 'R')})"
+            for w in warns[:5]
+        ]
+
+        embed = make_embed(
+            title=f"🗂️ Moderation Record — {member.display_name}",
+            description=(
+                f"**Active Warnings:** `{summary['active_warnings']}/{self.bot.config.warnings_before_mute}`\n"
+                f"**Historical Warnings:** `{summary['total_warnings']}`\n"
+                f"**Total Mutes:** `{summary['total_mutes']}/{self.bot.config.mutes_before_ban}`\n"
+                f"**Bans Recorded:** `{summary['total_bans']}`"
+            ),
+            color=Colors.INFO,
+        )
+        embed.add_field(
+            name="Recent Warnings",
+            value="\n".join(warn_lines) if warn_lines else "*None*",
+            inline=False,
+        )
+        embed.add_field(
+            name="Mute History",
+            value="\n".join(mute_lines) if mute_lines else "*None*",
+            inline=False,
+        )
+        if ban_lines:
+            embed.add_field(name="Ban History", value="\n".join(ban_lines), inline=False)
+
+        view = discord.ui.View(timeout=None)
+        if warns:
+            view.add_item(
+                ModActionButton(
+                    action="clear_warns",
+                    target_id=member.id,
+                    label="Clear Warnings",
+                    emoji="🧹",
+                    style=discord.ButtonStyle.danger,
+                )
+            )
         await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     @app_commands.command(name="slowmode", description="Set channel slowmode with a quick reset button")

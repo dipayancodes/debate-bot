@@ -220,6 +220,7 @@ async def test_bot_loads_all_cogs_and_slash_commands(tmp_path: Path) -> None:
             "roles",
             "channels",
             "mod",
+            "aimod",
             "help",
             "ping",
             "serverinfo",
@@ -291,3 +292,133 @@ def test_channel_blueprint_counts_and_limits() -> None:
     daily = {ch.name: ch for ch in by_name["DAILY DISCUSSION"].channels}
     assert daily["controversial-topics"].kind == "forum"
     assert daily["controversial-topics"].policy == "restricted_debate"
+
+
+@pytest.mark.asyncio
+async def test_role_toggle_button_preserves_view_after_clear_items() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    import discord
+    from cogs.roles import SelfRolePickerView
+
+    role = MagicMock(spec=discord.Role)
+    role.id = 111
+    role.name = "Politics"
+    role.position = 5
+    role.is_default.return_value = False
+    role.managed = False
+
+    bot_top = MagicMock(spec=discord.Role)
+    bot_top.position = 50
+
+    guild = MagicMock(spec=discord.Guild)
+    guild.roles = [role]
+    guild.me = MagicMock()
+    guild.me.top_role = bot_top
+    guild.get_role.return_value = role
+
+    member = MagicMock(spec=discord.Member)
+    member.roles = []
+    member.add_roles = AsyncMock()
+    member.remove_roles = AsyncMock()
+
+    view = SelfRolePickerView(guild, member, "Topic Interest Roles", "📚")
+    politics_btn = next(
+        item for item in view.children if getattr(item, "spec", None) and item.spec.name == "Politics"
+    )
+
+    interaction = MagicMock(spec=discord.Interaction)
+    interaction.guild = guild
+    interaction.user = member
+    interaction.response = MagicMock()
+    interaction.response.defer = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+
+    await politics_btn.callback(interaction)
+
+    interaction.response.defer.assert_awaited_once()
+    member.add_roles.assert_awaited_once()
+    interaction.edit_original_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_mod_clear_warns_button_handles_ephemeral_messages(db: Database) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    import discord
+    from cogs.moderation import ModActionButton
+
+    await db.add_warning(guild_id=10, user_id=20, moderator_id=1, reason="Test warn")
+
+    btn = ModActionButton(action="clear_warns", target_id=20, label="Clear Warnings")
+    bot = MagicMock()
+    bot.db = db
+
+    member = MagicMock(spec=discord.Member)
+    member.guild_permissions = discord.Permissions(moderate_members=True)
+
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = 10
+
+    interaction = MagicMock(spec=discord.Interaction)
+    interaction.guild = guild
+    interaction.user = member
+    interaction.client = bot
+    interaction.message = MagicMock()
+    interaction.message.edit = AsyncMock()
+    interaction.response = MagicMock()
+    interaction.response.defer = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+    interaction.followup = MagicMock()
+    interaction.followup.send = AsyncMock()
+
+    await btn.callback(interaction)
+
+    interaction.response.defer.assert_awaited_once()
+    interaction.message.edit.assert_not_awaited()
+    interaction.edit_original_response.assert_awaited_once()
+    interaction.followup.send.assert_awaited_once()
+    assert await db.get_warnings(10, 20) == []
+
+
+@pytest.mark.asyncio
+async def test_mod_warn_defers_before_sending_dm(db: Database) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    import discord
+    from cogs.moderation import ModerationCog
+
+    bot = MagicMock()
+    bot.db = db
+    bot.config = Config(token="dummy")
+    cog = ModerationCog(bot)
+
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = 10
+    guild.name = "Debate Guild"
+    guild.get_channel.return_value = None
+
+    target = MagicMock(spec=discord.Member)
+    target.id = 42
+    target.mention = "<@42>"
+    target.send = AsyncMock()
+    target.timeout = AsyncMock()
+
+    moderator = MagicMock(spec=discord.Member)
+    moderator.id = 99
+    moderator.mention = "<@99>"
+
+    interaction = MagicMock(spec=discord.Interaction)
+    interaction.guild = guild
+    interaction.channel_id = 55
+    interaction.user = moderator
+    interaction.response = MagicMock()
+    interaction.response.defer = AsyncMock()
+    interaction.followup = MagicMock()
+    interaction.followup.send = AsyncMock()
+
+    await cog.mod_warn.callback(cog, interaction, target, "Keep it civil")
+
+    interaction.response.defer.assert_awaited_once()
+    target.send.assert_awaited_once()
+    interaction.followup.send.assert_awaited_once()

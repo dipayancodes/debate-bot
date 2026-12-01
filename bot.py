@@ -10,6 +10,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from cogs.ai_moderation import EscalationReviewButton
 from cogs.channels import ChannelLockButton
 from cogs.debate import DebateActionButton
 from cogs.moderation import ModActionButton
@@ -25,6 +26,7 @@ EXTENSIONS = (
     "cogs.roles",
     "cogs.channels",
     "cogs.moderation",
+    "cogs.ai_moderation",
     "cogs.utility",
 )
 
@@ -37,6 +39,7 @@ class DebateBot(commands.Bot):
     def __init__(self, config: Config, db: Database) -> None:
         intents = discord.Intents.default()
         intents.members = True
+        intents.message_content = True
         super().__init__(command_prefix=commands.when_mentioned, intents=intents)
         self.config = config
         self.db = db
@@ -50,6 +53,7 @@ class DebateBot(commands.Bot):
             DebateActionButton,
             PollActionButton,
             ModActionButton,
+            EscalationReviewButton,
             SelfRoleHubButton,
             ChannelLockButton,
             AckButton,

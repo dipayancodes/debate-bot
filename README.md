@@ -29,23 +29,34 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - `/channels blueprint` — Interactive category browser showing channel types, limits, and permission policies.
 - `/channels lock` & `/channels unlock` — Lock/unlock channels with persistent toggle buttons.
 
-### 🛡️ Moderation (`/mod`)
-- `/mod purge` — Bulk delete messages (optionally filtered by member).
-- `/mod timeout` — Timeout members with a persistent **Lift Timeout 🔓** button.
-- `/mod warn` & `/mod warnings` — SQLite-backed warning log with **Clear Warnings 🧹** buttons.
-- `/mod slowmode` — Set channel slowmode with a **Reset Slowmode (0s) ⚡** button.
+### 🛡️ Moderation & Groq AI Moderation (`/mod`, `/aimod`)
+- **Context-Aware Groq AI Moderation:** Automatically inspects server messages, replies, edits, Discord Forum posts/titles, uploaded images, animated GIFs/stickers, custom emojis, and embedded media using `openai/gpt-oss-120b` (text/reasoning), `openai/gpt-oss-safeguard-20b` (fallback/safety), and `qwen/qwen3.8-27b` (vision).
+- **Debate-Safe Policy:** Distinguishes discussing, quoting, condemning, or debating sensitive topics (war, racism, crime, sexual violence, hypotheticals) from genuine harassment, threats, and abuse. Low-confidence or ambiguous cases escalate to `#mod-log` with **Warn / Delete & Warn / Mute 24h / Dismiss** buttons.
+- **Automated Escalation:** Persistent SQLite punishment tracking where **3 active warnings = 1 timeout mute** (24h–48h, resetting active cycle while keeping full history) and **3 completed mutes = 1 server ban**, with automatic DM notifications and rich `#mod-log` embeds.
+- `/aimod status`, `/aimod config`, `/aimod scan_history`, `/aimod test` — Manage models, sensitivity, thresholds, channel history seeding, and dry-run testing.
+- `/mod purge`, `/mod timeout` (with **Lift Timeout 🔓**), `/mod warn` & `/mod warnings` (with **Clear Warnings 🧹**), `/mod history`, and `/mod slowmode` (with **Reset Slowmode ⚡**).
 
 ### 🧰 Utilities (`/help`, `/ping`, `/serverinfo`, `/userinfo`, `/announce`, `/sync`)
 - Tabbed `/help` Center, refreshable `/ping`, inspectable `/serverinfo` and `/userinfo`, Modal-powered `/announce` with a persistent **Acknowledge 👍** counter button, and `/sync` for admins.
 
-## Setup & Running
+## Setup & Deployment
 
-1. `.env` already contains `TOKEN=...` (see `.env.example` for optional `GUILD_ID` and `DB_PATH`).
-2. Activate the virtual environment or run directly with it:
+1. Configure `.env` (see [.env.example](.env.example)):
+   - `TOKEN` (or `DISCORD_BOT_TOKEN`) — Your Discord bot token.
+   - `GROQ_API_KEY` — Your Groq API key.
+   - `GROQ_TEXT_MODEL=openai/gpt-oss-120b`, `GROQ_SAFETY_MODEL=openai/gpt-oss-safeguard-20b`, `GROQ_VISION_MODEL=qwen/qwen3.8-27b`.
+   - Optional: `GUILD_ID`, `MODERATION_LOG_CHANNEL_ID`, `WARNINGS_BEFORE_MUTE=3`, `MUTES_BEFORE_BAN=3`, `FIRST_MUTE_DURATION_HOURS=24`, `MAX_MUTE_DURATION_HOURS=48`, `MODERATION_CONFIDENCE_THRESHOLD=0.85`.
+2. Install dependencies:
+   ```powershell
+   .\.venv\Scripts\python.exe -m pip install --use-feature=truststore -r requirements-dev.txt
+   ```
+3. **Discord Developer Portal Requirements:**
+   - Enable **Server Members Intent** AND **Message Content Intent** under *Bot → Privileged Gateway Intents*.
+   - Invite the bot with `bot` + `applications.commands` scopes and permissions: `Manage Roles`, `Manage Channels`, `Manage Messages`, `Manage Threads`, `Moderate Members`, `Ban Members`, `Read Message History`, `Send Messages`, `Embed Links`.
+4. Start the bot:
    ```powershell
    .\.venv\Scripts\python.exe bot.py
    ```
-3. **Discord Developer Portal Note:** Enable the **Server Members Intent** (`Privileged Gateway Intents`) for your bot application so member lookups in moderation/userinfo work smoothly, and invite the bot with `bot` + `applications.commands` scopes.
 
 ## Running Tests
 

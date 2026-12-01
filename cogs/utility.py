@@ -53,14 +53,14 @@ class HelpCenterView(discord.ui.View):
             )
         if section == "moderation":
             return make_embed(
-                title="🛡️ Help — Moderation Tools",
+                title="🛡️ Help — AI & Manual Moderation",
                 description=(
-                    "Modern slash moderation with one-click reversal buttons.\n\n"
-                    "• `/mod purge <amount> [member]` — Clean up messages\n"
-                    "• `/mod timeout <member> <minutes> [reason]` — Timeout with **Lift Timeout** button\n"
-                    "• `/mod warn <member> <reason>` — Log warning with **Clear Warnings** button\n"
-                    "• `/mod warnings <member>` — Inspect a member's record\n"
-                    "• `/mod slowmode <seconds> [channel]` — Set slowmode with **Reset** button"
+                    "Context-aware Groq AI moderation + manual slash tools with escalation (`3 warnings = 1 mute`, `3 mutes = 1 ban`).\n\n"
+                    "• `/aimod status` — Live Groq models, queue stats & toggle buttons\n"
+                    "• `/aimod config` — Sensitivity, confidence threshold & mod-log settings\n"
+                    "• `/aimod scan_history` — Seed channel context history\n"
+                    "• `/aimod test` — Dry-run AI evaluation without punishing\n"
+                    "• `/mod purge`, `/mod timeout`, `/mod warn`, `/mod warnings`, `/mod history`, `/mod slowmode`"
                 ),
                 color=Colors.WARNING,
             )

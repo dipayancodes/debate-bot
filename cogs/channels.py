@@ -91,6 +91,7 @@ class ChannelLockButton(
             await interaction.response.send_message("Channel not found.", ephemeral=True)
             return
 
+        await interaction.response.defer()
         overwrite = channel.overwrites_for(interaction.guild.default_role)
         locking = self.action == "lock"
         overwrite.send_messages = False if locking else None
@@ -120,7 +121,7 @@ class ChannelLockButton(
             ),
             color=Colors.DANGER if locking else Colors.SUCCESS,
         )
-        await interaction.response.edit_message(embed=embed, view=view)
+        await interaction.edit_original_response(embed=embed, view=view)
 
 
 class BlueprintView(discord.ui.View):
@@ -616,6 +617,7 @@ class ChannelsCog(
                 "Only text or forum channels can be locked here.", ephemeral=True
             )
             return
+        await interaction.response.defer()
         overwrite = interaction.channel.overwrites_for(interaction.guild.default_role)
         overwrite.send_messages = False
         overwrite.send_messages_in_threads = False
@@ -640,7 +642,7 @@ class ChannelsCog(
             description=f"{interaction.channel.mention} was locked by {interaction.user.mention}.",
             color=Colors.DANGER,
         )
-        await interaction.response.send_message(embed=embed, view=view)
+        await interaction.followup.send(embed=embed, view=view)
 
     @app_commands.command(name="unlock", description="Unlock the current channel for @everyone with a Lock button")
     @app_commands.checks.has_permissions(manage_channels=True)
@@ -653,6 +655,7 @@ class ChannelsCog(
                 "Only text or forum channels can be unlocked here.", ephemeral=True
             )
             return
+        await interaction.response.defer()
         overwrite = interaction.channel.overwrites_for(interaction.guild.default_role)
         overwrite.send_messages = None
         overwrite.send_messages_in_threads = None
@@ -677,7 +680,7 @@ class ChannelsCog(
             description=f"{interaction.channel.mention} was unlocked by {interaction.user.mention}.",
             color=Colors.SUCCESS,
         )
-        await interaction.response.send_message(embed=embed, view=view)
+        await interaction.followup.send(embed=embed, view=view)
 
 
 async def setup(bot: DebateBot) -> None:
