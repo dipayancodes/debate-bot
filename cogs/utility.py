@@ -75,6 +75,8 @@ class HelpCenterView(discord.ui.View):
                     "• `/channels setup_server` — Create all 15 categories / 179 channels & role permissions\n"
                     "• `/channels blueprint` — Browse channel layout & policies\n"
                     "• `/channels lock` / `/channels unlock` — Lock or unlock channels with toggle buttons\n"
+                    "• `/reportpanel` & `/supportpanel` — Post private Report & Support ticket panels\n"
+                    "• `/rulespanel` & `/guidepanel` — Post server rules & newcomer server guide\n"
                     "• `/help`, `/ping`, `/serverinfo`, `/userinfo`, `/announce`, `/sync`"
                 ),
                 color=Colors.SUCCESS,

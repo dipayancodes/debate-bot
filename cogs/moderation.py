@@ -11,7 +11,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.embeds import Colors, discord_ts, make_embed
-from utils.mod_actions import apply_escalation_punishments, send_ban_dm
+from utils.mod_actions import apply_escalation_punishments, resolve_log_channel, send_ban_dm
 
 if TYPE_CHECKING:
     from bot import DebateBot
@@ -191,12 +191,8 @@ class ModerationCog(
         self.bot = bot
 
     async def _send_mod_log(self, guild: discord.Guild, embed: discord.Embed) -> None:
-        settings = await self.bot.db.get_guild_settings(guild.id)
-        log_channel_id = settings.get("mod_log_channel_id")
-        if not log_channel_id:
-            return
-        channel = guild.get_channel(log_channel_id)
-        if isinstance(channel, discord.TextChannel):
+        channel = await resolve_log_channel(self.bot, guild, "mod_action")
+        if channel is not None:
             try:
                 await channel.send(embed=embed)
             except discord.HTTPException:

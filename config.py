@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -24,6 +24,15 @@ def _parse_int(raw: str | None, default: int, name: str) -> int:
     return int(val)
 
 
+def _parse_opt_int(raw: str | None, name: str) -> int | None:
+    if raw is None or not raw.strip():
+        return None
+    val = raw.strip()
+    if not val.isdigit():
+        raise RuntimeError(f"Invalid {name} '{raw}': expected integer ID.")
+    return int(val)
+
+
 def _parse_float(raw: str | None, default: float, name: str) -> float:
     if raw is None or not raw.strip():
         return default
@@ -33,31 +42,167 @@ def _parse_float(raw: str | None, default: float, name: str) -> float:
         raise RuntimeError(f"Invalid {name} '{raw}': expected float.") from exc
 
 
+def _parse_str_tuple(raw: str | None) -> tuple[str, ...]:
+    if not raw or not raw.strip():
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _parse_int_tuple(raw: str | None, name: str) -> tuple[int, ...]:
+    items = _parse_str_tuple(raw)
+    result: list[int] = []
+    for item in items:
+        if not item.isdigit():
+            raise RuntimeError(f"Invalid ID '{item}' in {name}: expected integer.")
+        result.append(int(item))
+    return tuple(result)
+
+
+def _parse_kv_map(raw: str | None) -> dict[str, str]:
+    if not raw or not raw.strip():
+        return {}
+    mapping: dict[str, str] = {}
+    for pair in raw.split(","):
+        pair = pair.strip()
+        if "=" in pair:
+            k, v = pair.split("=", 1)
+            k_clean = k.strip().casefold()
+            v_clean = v.strip()
+            if k_clean and v_clean:
+                mapping[k_clean] = v_clean
+    return mapping
+
+
 @dataclass(frozen=True, slots=True)
 class Config:
-    """Runtime configuration for the Discord bot and AI moderation system."""
+    """Runtime configuration for the Debate Discord bot and AI moderation."""
 
     token: str
     guild_id: int | None = None
     db_path: Path = Path("data/debate_bot.db")
     log_level: str = "INFO"
 
-    # Groq API & model configuration
+    # Server branding & typography
+    server_name: str = "Debate"
+    bot_timezone: str = "UTC"
+    embed_color_hex: str = "#1E3A5F"
+    embed_footer_text: str = "Debate | English-only community"
+    font_path: str = ""
+    font_bold_path: str = ""
+
+    # Groq & Debate AI & Tavily
     groq_api_key: str = ""
     groq_text_model: str = "openai/gpt-oss-120b"
     groq_safety_model: str = "openai/gpt-oss-safeguard-20b"
     groq_vision_model: str = "qwen/qwen3.8-27b"
+    ai_api_key: str = ""
+    ai_model: str = ""
+    tavily_api_key: str = ""
 
-    # Moderation & escalation defaults
+    # Tickets & Guest Rooms
+    report_category_id: int | None = None
+    guest_rooms_category_id: int | None = None
+
+    # Role IDs (None = fall back to role name lookup)
+    administrator_role_id: int | None = None
+    head_moderator_role_id: int | None = None
+    moderator_role_id: int | None = None
+    guest_mod_role_id: int | None = None
+    topic_of_the_day_role_id: int | None = None
+    judge_role_id: int | None = None
+    chief_adjudicator_role_id: int | None = None
+    head_judge_role_id: int | None = None
+    timekeeper_role_id: int | None = None
+    fact_checker_role_id: int | None = None
+    tournament_director_role_id: int | None = None
+    coach_role_id: int | None = None
+    mentor_role_id: int | None = None
+    rank_role_ids: tuple[str, ...] = (
+        "Newcomer",
+        "Debater",
+        "Advocate",
+        "Orator",
+        "Rhetorician",
+        "Strategist",
+        "Veteran",
+        "Grandmaster",
+    )
+    topic_interest_role_ids: tuple[str, ...] = ()
+    specialist_role_ids: tuple[str, ...] = ()
+    moderation_exempt_role_ids: tuple[int, ...] = ()
+
+    # Key channel IDs & overrides
+    channel_ids: dict[str, int] = field(default_factory=dict)
+    forum_ids: dict[str, int] = field(default_factory=dict)
+    channel_overrides: dict[str, str] = field(default_factory=dict)
+    topic_category_forum_map: dict[str, str] = field(default_factory=dict)
+    channel_name_prefix_strip: bool = True
+
+    # Separate Moderation & Bot Log Channels
     moderation_log_channel_id: int | None = None
+    warning_log_channel_id: int | None = None
+    deletion_log_channel_id: int | None = None
+    mute_log_channel_id: int | None = None
+    ban_log_channel_id: int | None = None
+    visual_mod_log_channel_id: int | None = None
+    language_mod_log_channel_id: int | None = None
+    ai_review_log_channel_id: int | None = None
+    promotion_log_channel_id: int | None = None
+    mod_actions_log_channel_id: int | None = None
+    bot_log_channel_id: int | None = None
+
+    # English-only & Exemptions
+    english_only_enabled: bool = True
+    allowed_language_channel_ids: tuple[int, ...] = ()
+    additional_language_forum_id: int | None = None
+    additional_language_channel_ids: tuple[int, ...] = ()
+    moderation_exempt_channel_ids: tuple[int, ...] = ()
+    moderation_exempt_category_ids: tuple[int, ...] = ()
+
+    # Moderation & Escalation Behavior
     moderation_enabled: bool = True
     ai_moderation_enabled: bool = True
+    text_violation_delete_delay_seconds: int = 10
+    warning_active_minutes: int = 60
     warnings_before_mute: int = 3
     mutes_before_ban: int = 3
+    mute_duration_rules: str = ""
     first_mute_duration_hours: int = 24
     max_mute_duration_hours: int = 48
     moderation_confidence_threshold: float = 0.85
-    ai_context_window_messages: int = 15
+    ai_context_window_messages: int = 20
+
+    # Server Promotion Moderation (Strict)
+    promotion_moderation_enabled: bool = True
+    own_server_invite_codes: tuple[str, ...] = ()
+    promotion_exempt_channel_ids: tuple[int, ...] = ()
+    promotion_exempt_category_ids: tuple[int, ...] = ()
+    promotion_mute_duration_hours: int = 48
+    promotion_strike_reset_days: int | None = None
+    promotion_scan_nicknames: bool = True
+    promotion_scan_custom_status: bool = False
+
+    # Web Search (Tavily)
+    tavily_search_depth: str = "basic"
+    tavily_max_results: int = 5
+    search_cache_hours: int = 6
+    search_user_cooldown_seconds: int = 60
+    search_user_daily_cap: int = 5
+    search_global_monthly_budget: int = 900
+
+    # Topic Schedules
+    topic_daily_time_utc: str = "00:00"
+    topic_weekly_time_utc: str = "00:00"
+    topic_weekly_day: str = "Monday"
+    topic_thread_archive_delay_hours: int = 24
+
+    @property
+    def effective_ai_api_key(self) -> str:
+        return self.ai_api_key or self.groq_api_key
+
+    @property
+    def effective_ai_model(self) -> str:
+        return self.ai_model or self.groq_text_model
 
 
 def load_config(env_file: str | Path | None = None) -> Config:
@@ -70,21 +215,97 @@ def load_config(env_file: str | Path | None = None) -> Config:
             "Missing Discord bot token. Set TOKEN or DISCORD_BOT_TOKEN in .env or environment variables."
         )
 
-    raw_guild_id = os.getenv("GUILD_ID", "").strip()
-    guild_id: int | None = None
-    if raw_guild_id:
-        if not raw_guild_id.isdigit():
-            raise RuntimeError(f"Invalid GUILD_ID '{raw_guild_id}': expected integer ID.")
-        guild_id = int(raw_guild_id)
+    guild_id = _parse_opt_int(os.getenv("GUILD_ID"), "GUILD_ID")
+    mod_log_id = _parse_opt_int(
+        os.getenv("MOD_LOG_CHANNEL_ID") or os.getenv("MODERATION_LOG_CHANNEL_ID"),
+        "MOD_LOG_CHANNEL_ID",
+    )
 
-    raw_mod_log_id = os.getenv("MODERATION_LOG_CHANNEL_ID", "").strip()
-    mod_log_channel_id: int | None = None
-    if raw_mod_log_id:
-        if not raw_mod_log_id.isdigit():
-            raise RuntimeError(
-                f"Invalid MODERATION_LOG_CHANNEL_ID '{raw_mod_log_id}': expected integer ID."
-            )
-        mod_log_channel_id = int(raw_mod_log_id)
+    channel_env_keys = {
+        "rules": "CHANNEL_RULES",
+        "server-guide": "CHANNEL_SERVER_GUIDE",
+        "roles": "CHANNEL_ROLES",
+        "bot-commands": "CHANNEL_BOT_COMMANDS",
+        "topic-of-the-day": "CHANNEL_TOPIC_OF_THE_DAY",
+        "topic-of-the-week": "CHANNEL_TOPIC_OF_THE_WEEK",
+        "topic-requests": "CHANNEL_TOPIC_REQUESTS",
+        "controversial-topics": "CHANNEL_CONTROVERSIAL",
+        "challenge-board": "CHANNEL_CHALLENGE_BOARD",
+        "debate-registration": "CHANNEL_DEBATE_REGISTRATION",
+        "debate-schedule": "CHANNEL_DEBATE_SCHEDULE",
+        "live-debates": "CHANNEL_LIVE_DEBATES",
+        "results-and-scores": "CHANNEL_RESULTS_AND_SCORES",
+        "leaderboard": "CHANNEL_LEADERBOARD",
+        "debate-archive": "CHANNEL_DEBATE_ARCHIVE",
+        "tournament-announcements": "CHANNEL_TOURNAMENT_ANNOUNCEMENTS",
+        "brackets": "CHANNEL_BRACKETS",
+        "hall-of-champions": "CHANNEL_HALL_OF_CHAMPIONS",
+        "report-a-user": "CHANNEL_REPORT_A_USER",
+        "create-ticket": "CHANNEL_CREATE_TICKET",
+        "appeals": "CHANNEL_APPEALS",
+    }
+    channel_ids: dict[str, int] = {}
+    for canonical, env_name in channel_env_keys.items():
+        val = _parse_opt_int(os.getenv(env_name), env_name)
+        if val is not None:
+            channel_ids[canonical] = val
+
+    forum_env_keys = {
+        "politics-and-government": "FORUM_POLITICS",
+        "law-and-justice": "FORUM_LAW",
+        "economics-and-business": "FORUM_ECONOMICS",
+        "philosophy-and-ethics": "FORUM_PHILOSOPHY",
+        "religion-and-belief": "FORUM_RELIGION",
+        "science-and-technology": "FORUM_SCIENCE",
+        "artificial-intelligence": "FORUM_AI",
+        "environment-and-climate": "FORUM_ENVIRONMENT",
+        "health-and-medicine": "FORUM_HEALTH",
+        "history": "FORUM_HISTORY",
+        "education": "FORUM_EDUCATION",
+        "international-relations": "FORUM_INTERNATIONAL",
+        "society-and-culture": "FORUM_SOCIETY",
+        "sports": "FORUM_SPORTS",
+        "entertainment-and-media": "FORUM_ENTERTAINMENT",
+        "open-topics": "FORUM_OPEN_TOPICS",
+    }
+    forum_ids: dict[str, int] = {}
+    for canonical, env_name in forum_env_keys.items():
+        val = _parse_opt_int(os.getenv(env_name), env_name)
+        if val is not None:
+            forum_ids[canonical] = val
+
+    text_model = (
+        os.getenv("GROQ_TEXT_MODEL") or os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b"
+    ).strip() or "openai/gpt-oss-120b"
+
+    warnings_for_mute = max(
+        1,
+        _parse_int(
+            os.getenv("WARNINGS_FOR_MUTE") or os.getenv("WARNINGS_BEFORE_MUTE"),
+            3,
+            "WARNINGS_FOR_MUTE",
+        ),
+    )
+    mutes_for_ban = max(
+        1,
+        _parse_int(
+            os.getenv("MUTES_FOR_BAN") or os.getenv("MUTES_BEFORE_BAN"),
+            3,
+            "MUTES_FOR_BAN",
+        ),
+    )
+    context_window = max(
+        5,
+        min(
+            40,
+            _parse_int(
+                os.getenv("CONTEXT_MESSAGES_TO_ANALYZE")
+                or os.getenv("AI_CONTEXT_WINDOW_MESSAGES"),
+                20,
+                "CONTEXT_MESSAGES_TO_ANALYZE",
+            ),
+        ),
+    )
 
     db_path = Path(os.getenv("DB_PATH", "data/debate_bot.db").strip() or "data/debate_bot.db")
     log_level = os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO"
@@ -94,11 +315,17 @@ def load_config(env_file: str | Path | None = None) -> Config:
         guild_id=guild_id,
         db_path=db_path,
         log_level=log_level,
-        groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
-        groq_text_model=(
-            os.getenv("GROQ_TEXT_MODEL", "openai/gpt-oss-120b").strip()
-            or "openai/gpt-oss-120b"
+        server_name=os.getenv("SERVER_NAME", "Debate").strip() or "Debate",
+        bot_timezone=os.getenv("BOT_TIMEZONE", "UTC").strip() or "UTC",
+        embed_color_hex=os.getenv("EMBED_COLOR_HEX", "#1E3A5F").strip() or "#1E3A5F",
+        embed_footer_text=(
+            os.getenv("EMBED_FOOTER_TEXT", "Debate | English-only community").strip()
+            or "Debate | English-only community"
         ),
+        font_path=os.getenv("FONT_PATH", "").strip(),
+        font_bold_path=os.getenv("FONT_BOLD_PATH", "").strip(),
+        groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
+        groq_text_model=text_model,
         groq_safety_model=(
             os.getenv("GROQ_SAFETY_MODEL", "openai/gpt-oss-safeguard-20b").strip()
             or "openai/gpt-oss-safeguard-20b"
@@ -107,15 +334,123 @@ def load_config(env_file: str | Path | None = None) -> Config:
             os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b").strip()
             or "qwen/qwen3.8-27b"
         ),
-        moderation_log_channel_id=mod_log_channel_id,
+        ai_api_key=os.getenv("AI_API_KEY", "").strip(),
+        ai_model=os.getenv("AI_MODEL", "").strip(),
+        tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
+        report_category_id=_parse_opt_int(os.getenv("REPORT_CATEGORY_ID"), "REPORT_CATEGORY_ID"),
+        guest_rooms_category_id=_parse_opt_int(
+            os.getenv("GUEST_ROOMS_CATEGORY_ID"), "GUEST_ROOMS_CATEGORY_ID"
+        ),
+        administrator_role_id=_parse_opt_int(
+            os.getenv("ADMINISTRATOR_ROLE_ID"), "ADMINISTRATOR_ROLE_ID"
+        ),
+        head_moderator_role_id=_parse_opt_int(
+            os.getenv("HEAD_MODERATOR_ROLE_ID"), "HEAD_MODERATOR_ROLE_ID"
+        ),
+        moderator_role_id=_parse_opt_int(os.getenv("MODERATOR_ROLE_ID"), "MODERATOR_ROLE_ID"),
+        guest_mod_role_id=_parse_opt_int(os.getenv("GUEST_MOD_ROLE_ID"), "GUEST_MOD_ROLE_ID"),
+        topic_of_the_day_role_id=_parse_opt_int(
+            os.getenv("TOPIC_OF_THE_DAY_ROLE_ID"), "TOPIC_OF_THE_DAY_ROLE_ID"
+        ),
+        judge_role_id=_parse_opt_int(os.getenv("JUDGE_ROLE_ID"), "JUDGE_ROLE_ID"),
+        chief_adjudicator_role_id=_parse_opt_int(
+            os.getenv("CHIEF_ADJUDICATOR_ROLE_ID"), "CHIEF_ADJUDICATOR_ROLE_ID"
+        ),
+        head_judge_role_id=_parse_opt_int(os.getenv("HEAD_JUDGE_ROLE_ID"), "HEAD_JUDGE_ROLE_ID"),
+        timekeeper_role_id=_parse_opt_int(os.getenv("TIMEKEEPER_ROLE_ID"), "TIMEKEEPER_ROLE_ID"),
+        fact_checker_role_id=_parse_opt_int(
+            os.getenv("FACT_CHECKER_ROLE_ID"), "FACT_CHECKER_ROLE_ID"
+        ),
+        tournament_director_role_id=_parse_opt_int(
+            os.getenv("TOURNAMENT_DIRECTOR_ROLE_ID"), "TOURNAMENT_DIRECTOR_ROLE_ID"
+        ),
+        coach_role_id=_parse_opt_int(os.getenv("COACH_ROLE_ID"), "COACH_ROLE_ID"),
+        mentor_role_id=_parse_opt_int(os.getenv("MENTOR_ROLE_ID"), "MENTOR_ROLE_ID"),
+        rank_role_ids=_parse_str_tuple(os.getenv("RANK_ROLE_IDS"))
+        or (
+            "Newcomer",
+            "Debater",
+            "Advocate",
+            "Orator",
+            "Rhetorician",
+            "Strategist",
+            "Veteran",
+            "Grandmaster",
+        ),
+        topic_interest_role_ids=_parse_str_tuple(os.getenv("TOPIC_INTEREST_ROLE_IDS")),
+        specialist_role_ids=_parse_str_tuple(os.getenv("SPECIALIST_ROLE_IDS")),
+        moderation_exempt_role_ids=_parse_int_tuple(
+            os.getenv("MODERATION_EXEMPT_ROLE_IDS"), "MODERATION_EXEMPT_ROLE_IDS"
+        ),
+        channel_ids=channel_ids,
+        forum_ids=forum_ids,
+        channel_overrides=_parse_kv_map(os.getenv("CHANNEL_OVERRIDES")),
+        topic_category_forum_map=_parse_kv_map(os.getenv("TOPIC_CATEGORY_FORUM_MAP")),
+        channel_name_prefix_strip=_parse_bool(os.getenv("CHANNEL_NAME_PREFIX_STRIP"), True),
+        moderation_log_channel_id=mod_log_id,
+        warning_log_channel_id=_parse_opt_int(
+            os.getenv("WARNING_LOG_CHANNEL_ID"), "WARNING_LOG_CHANNEL_ID"
+        ),
+        deletion_log_channel_id=_parse_opt_int(
+            os.getenv("DELETION_LOG_CHANNEL_ID"), "DELETION_LOG_CHANNEL_ID"
+        ),
+        mute_log_channel_id=_parse_opt_int(
+            os.getenv("MUTE_LOG_CHANNEL_ID"), "MUTE_LOG_CHANNEL_ID"
+        ),
+        ban_log_channel_id=_parse_opt_int(
+            os.getenv("BAN_LOG_CHANNEL_ID"), "BAN_LOG_CHANNEL_ID"
+        ),
+        visual_mod_log_channel_id=_parse_opt_int(
+            os.getenv("VISUAL_MOD_LOG_CHANNEL_ID"), "VISUAL_MOD_LOG_CHANNEL_ID"
+        ),
+        language_mod_log_channel_id=_parse_opt_int(
+            os.getenv("LANGUAGE_MOD_LOG_CHANNEL_ID"), "LANGUAGE_MOD_LOG_CHANNEL_ID"
+        ),
+        ai_review_log_channel_id=_parse_opt_int(
+            os.getenv("AI_REVIEW_LOG_CHANNEL_ID"), "AI_REVIEW_LOG_CHANNEL_ID"
+        ),
+        promotion_log_channel_id=_parse_opt_int(
+            os.getenv("PROMOTION_LOG_CHANNEL_ID"), "PROMOTION_LOG_CHANNEL_ID"
+        ),
+        mod_actions_log_channel_id=_parse_opt_int(
+            os.getenv("MOD_ACTIONS_LOG_CHANNEL_ID"), "MOD_ACTIONS_LOG_CHANNEL_ID"
+        ),
+        bot_log_channel_id=_parse_opt_int(
+            os.getenv("BOT_LOG_CHANNEL_ID"), "BOT_LOG_CHANNEL_ID"
+        ),
+        english_only_enabled=_parse_bool(os.getenv("ENGLISH_ONLY_ENABLED"), True),
+        allowed_language_channel_ids=_parse_int_tuple(
+            os.getenv("ALLOWED_LANGUAGE_CHANNEL_IDS"), "ALLOWED_LANGUAGE_CHANNEL_IDS"
+        ),
+        additional_language_forum_id=_parse_opt_int(
+            os.getenv("ADDITIONAL_LANGUAGE_FORUM_ID"), "ADDITIONAL_LANGUAGE_FORUM_ID"
+        ),
+        additional_language_channel_ids=_parse_int_tuple(
+            os.getenv("ADDITIONAL_LANGUAGE_CHANNEL_IDS"), "ADDITIONAL_LANGUAGE_CHANNEL_IDS"
+        ),
+        moderation_exempt_channel_ids=_parse_int_tuple(
+            os.getenv("MODERATION_EXEMPT_CHANNEL_IDS"), "MODERATION_EXEMPT_CHANNEL_IDS"
+        ),
+        moderation_exempt_category_ids=_parse_int_tuple(
+            os.getenv("MODERATION_EXEMPT_CATEGORY_IDS"), "MODERATION_EXEMPT_CATEGORY_IDS"
+        ),
         moderation_enabled=_parse_bool(os.getenv("MODERATION_ENABLED"), True),
         ai_moderation_enabled=_parse_bool(os.getenv("AI_MODERATION_ENABLED"), True),
-        warnings_before_mute=max(
-            1, _parse_int(os.getenv("WARNINGS_BEFORE_MUTE"), 3, "WARNINGS_BEFORE_MUTE")
+        text_violation_delete_delay_seconds=max(
+            0,
+            _parse_int(
+                os.getenv("TEXT_VIOLATION_DELETE_DELAY_SECONDS"),
+                10,
+                "TEXT_VIOLATION_DELETE_DELAY_SECONDS",
+            ),
         ),
-        mutes_before_ban=max(
-            1, _parse_int(os.getenv("MUTES_BEFORE_BAN"), 3, "MUTES_BEFORE_BAN")
+        warning_active_minutes=max(
+            1,
+            _parse_int(os.getenv("WARNING_ACTIVE_MINUTES"), 60, "WARNING_ACTIVE_MINUTES"),
         ),
+        warnings_before_mute=warnings_for_mute,
+        mutes_before_ban=mutes_for_ban,
+        mute_duration_rules=os.getenv("MUTE_DURATION_RULES", "").strip(),
         first_mute_duration_hours=max(
             1,
             _parse_int(
@@ -139,15 +474,71 @@ def load_config(env_file: str | Path | None = None) -> Config:
                 ),
             ),
         ),
-        ai_context_window_messages=max(
-            5,
-            min(
-                40,
-                _parse_int(
-                    os.getenv("AI_CONTEXT_WINDOW_MESSAGES"),
-                    15,
-                    "AI_CONTEXT_WINDOW_MESSAGES",
-                ),
+        ai_context_window_messages=context_window,
+        promotion_moderation_enabled=_parse_bool(
+            os.getenv("PROMOTION_MODERATION_ENABLED"), True
+        ),
+        own_server_invite_codes=tuple(
+            c.lower() for c in _parse_str_tuple(os.getenv("OWN_SERVER_INVITE_CODES"))
+        ),
+        promotion_exempt_channel_ids=_parse_int_tuple(
+            os.getenv("PROMOTION_EXEMPT_CHANNEL_IDS"), "PROMOTION_EXEMPT_CHANNEL_IDS"
+        ),
+        promotion_exempt_category_ids=_parse_int_tuple(
+            os.getenv("PROMOTION_EXEMPT_CATEGORY_IDS"), "PROMOTION_EXEMPT_CATEGORY_IDS"
+        ),
+        promotion_mute_duration_hours=max(
+            1,
+            _parse_int(
+                os.getenv("PROMOTION_MUTE_DURATION_HOURS"),
+                48,
+                "PROMOTION_MUTE_DURATION_HOURS",
+            ),
+        ),
+        promotion_strike_reset_days=_parse_opt_int(
+            os.getenv("PROMOTION_STRIKE_RESET_DAYS"), "PROMOTION_STRIKE_RESET_DAYS"
+        ),
+        promotion_scan_nicknames=_parse_bool(os.getenv("PROMOTION_SCAN_NICKNAMES"), True),
+        promotion_scan_custom_status=_parse_bool(
+            os.getenv("PROMOTION_SCAN_CUSTOM_STATUS"), False
+        ),
+        tavily_search_depth=(
+            os.getenv("TAVILY_SEARCH_DEPTH", "basic").strip().lower() or "basic"
+        ),
+        tavily_max_results=max(
+            1, _parse_int(os.getenv("TAVILY_MAX_RESULTS"), 5, "TAVILY_MAX_RESULTS")
+        ),
+        search_cache_hours=max(
+            1, _parse_int(os.getenv("SEARCH_CACHE_HOURS"), 6, "SEARCH_CACHE_HOURS")
+        ),
+        search_user_cooldown_seconds=max(
+            0,
+            _parse_int(
+                os.getenv("SEARCH_USER_COOLDOWN_SECONDS"),
+                60,
+                "SEARCH_USER_COOLDOWN_SECONDS",
+            ),
+        ),
+        search_user_daily_cap=max(
+            1, _parse_int(os.getenv("SEARCH_USER_DAILY_CAP"), 5, "SEARCH_USER_DAILY_CAP")
+        ),
+        search_global_monthly_budget=max(
+            1,
+            _parse_int(
+                os.getenv("SEARCH_GLOBAL_MONTHLY_BUDGET"),
+                900,
+                "SEARCH_GLOBAL_MONTHLY_BUDGET",
+            ),
+        ),
+        topic_daily_time_utc=os.getenv("TOPIC_DAILY_TIME_UTC", "00:00").strip() or "00:00",
+        topic_weekly_time_utc=os.getenv("TOPIC_WEEKLY_TIME_UTC", "00:00").strip() or "00:00",
+        topic_weekly_day=os.getenv("TOPIC_WEEKLY_DAY", "Monday").strip() or "Monday",
+        topic_thread_archive_delay_hours=max(
+            1,
+            _parse_int(
+                os.getenv("TOPIC_THREAD_ARCHIVE_DELAY_HOURS"),
+                24,
+                "TOPIC_THREAD_ARCHIVE_DELAY_HOURS",
             ),
         ),
     )

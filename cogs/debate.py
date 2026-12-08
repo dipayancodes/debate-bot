@@ -1304,26 +1304,40 @@ class DebateCog(
         view = DebateListView(self.bot, interaction.guild_id)
         await interaction.response.send_message(embed=await view.build_embed(), view=view)
 
-    @app_commands.command(name="profile", description="View a member's debate ELO and match stats")
+    @app_commands.command(name="profile", description="View a member's PNG debate profile card")
     @app_commands.describe(member="Member to inspect (defaults to you)")
     @app_commands.guild_only()
     async def debate_profile(
         self, interaction: discord.Interaction, member: discord.Member | None = None
     ) -> None:
-        assert interaction.guild_id is not None
+        from cogs.rankings import ProfileCardView, build_profile_attachment
+
+        assert interaction.guild is not None
         target = member or interaction.user
         if not isinstance(target, discord.Member):
             await interaction.response.send_message("Member not found.", ephemeral=True)
             return
-        view = ProfileView(self.bot, interaction.guild_id, target)
-        await interaction.response.send_message(embed=await view.build_embed(), view=view)
+        await interaction.response.defer()
+        file, embed = await build_profile_attachment(self.bot, interaction.guild.id, target)
+        view = ProfileCardView(self.bot, interaction.guild, target)
+        if file:
+            await interaction.followup.send(file=file, view=view)
+        else:
+            await interaction.followup.send(embed=embed, view=view)
 
-    @app_commands.command(name="leaderboard", description="View the server's debate rankings")
+    @app_commands.command(name="leaderboard", description="View the server's PNG debate leaderboard")
     @app_commands.guild_only()
     async def debate_leaderboard(self, interaction: discord.Interaction) -> None:
-        assert interaction.guild_id is not None
-        view = LeaderboardView(self.bot, interaction.guild_id)
-        await interaction.response.send_message(embed=await view.build_embed(), view=view)
+        from cogs.rankings import ImageLeaderboardView
+
+        assert interaction.guild is not None
+        await interaction.response.defer()
+        view = ImageLeaderboardView(self.bot, interaction.guild)
+        file, embed = await view.render_payload()
+        if file:
+            await interaction.followup.send(file=file, view=view)
+        else:
+            await interaction.followup.send(embed=embed, view=view)
 
     @app_commands.command(name="setup", description="Configure debate channels and default timers")
     @app_commands.describe(

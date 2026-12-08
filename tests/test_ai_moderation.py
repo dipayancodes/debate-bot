@@ -24,10 +24,12 @@ from database import Database
 from utils.groq_moderator import (
     GroqModerator,
     ModerationDecision,
+    extract_promotion_candidates,
+    looks_non_english_candidate,
     parse_moderation_decision,
     prepare_visual_frames,
 )
-from utils.mod_actions import apply_escalation_punishments
+from utils.mod_actions import apply_escalation_punishments, apply_promotion_strike
 
 
 @pytest_asyncio.fixture
@@ -236,18 +238,27 @@ async def test_api_failure_never_crashes_moderation_engine() -> None:
 async def test_escalation_enforcement_dm_fallback_and_review_buttons(db: Database) -> None:
     bot = MagicMock()
     bot.db = db
-    bot.config = Config(token="dummy", warnings_before_mute=3, mutes_before_ban=3)
+    bot.config = Config(
+        token="dummy",
+        warnings_before_mute=3,
+        mutes_before_ban=3,
+        bot_log_channel_id=889,
+    )
     bot.user = MagicMock()
     bot.user.id = 777
 
     log_channel = MagicMock(spec=discord.TextChannel)
+    log_channel.id = 888
     log_channel.send = AsyncMock()
+    bot_log_channel = MagicMock(spec=discord.TextChannel)
+    bot_log_channel.id = 889
+    bot_log_channel.send = AsyncMock()
 
     guild = MagicMock(spec=discord.Guild)
     guild.id = 1
     guild.name = "Debate Arena"
     await db.update_guild_settings(1, mod_log_channel_id=888)
-    guild.get_channel.return_value = log_channel
+    guild.get_channel.side_effect = lambda cid: log_channel if cid == 888 else (bot_log_channel if cid == 889 else None)
     guild.ban = AsyncMock()
 
     target = MagicMock(spec=discord.Member)
@@ -281,6 +292,7 @@ async def test_escalation_enforcement_dm_fallback_and_review_buttons(db: Databas
     assert outcome["mute_applied"] is True
     target.timeout.assert_awaited_once()
     assert log_channel.send.await_count == 3
+    assert bot_log_channel.send.await_count == 3
 
     # Verify persistent EscalationReviewButton template
     assert re.fullmatch(EscalationReviewButton.__discord_ui_compiled_template__, "aimod:delwarn:42")  # type: ignore[attr-defined]
@@ -417,3 +429,185 @@ def test_context_store_rolling_summary_and_reply_tracking() -> None:
     assert msgs[0]["id"] == "3"
     assert "Point number 1" in summary
     assert "Point number 2" in summary
+
+
+@pytest.mark.asyncio
+async def test_rolling_60min_warning_expiry_prevents_stale_mute(db: Database) -> None:
+    t0 = 1_700_000_000.0
+    # Warning 1 at t0 (expires at t0 + 3600)
+    w1 = await db.record_warning_with_escalation(
+        guild_id=1,
+        user_id=88,
+        username="u88",
+        moderator_id=9,
+        reason="Warn 1",
+        category="harassment",
+        issued_at=t0,
+        warning_active_minutes=60,
+    )
+    assert w1["active_warnings"] == 1
+
+    # Warning 2 at t0 + 65 min -> Warning 1 already expired! Active count must be 1, not 2
+    w2 = await db.record_warning_with_escalation(
+        guild_id=1,
+        user_id=88,
+        username="u88",
+        moderator_id=9,
+        reason="Warn 2",
+        category="harassment",
+        issued_at=t0 + 65 * 60,
+        warning_active_minutes=60,
+    )
+    assert w2["active_warnings"] == 1
+    assert w2["triggered_mute"] is False
+
+    # Warning 3 at t0 + 130 min -> Warning 2 also expired! Active count must be 1, NO mute
+    w3 = await db.record_warning_with_escalation(
+        guild_id=1,
+        user_id=88,
+        username="u88",
+        moderator_id=9,
+        reason="Warn 3",
+        category="harassment",
+        issued_at=t0 + 130 * 60,
+        warning_active_minutes=60,
+    )
+    assert w3["active_warnings"] == 1
+    assert w3["triggered_mute"] is False
+    assert w3["total_warnings"] == 3
+    assert w3["total_mutes"] == 0
+
+
+@pytest.mark.asyncio
+async def test_server_promotion_strikes_and_ban_escalation(db: Database) -> None:
+    bot = MagicMock()
+    bot.db = db
+    bot.config = Config(
+        token="dummy",
+        promotion_mute_duration_hours=48,
+        mutes_before_ban=3,
+        promotion_log_channel_id=701,
+        mute_log_channel_id=702,
+        ban_log_channel_id=702,
+        bot_log_channel_id=703,
+    )
+    promo_ch = MagicMock(spec=discord.TextChannel)
+    promo_ch.id = 701
+    promo_ch.send = AsyncMock()
+    mute_ch = MagicMock(spec=discord.TextChannel)
+    mute_ch.id = 702
+    mute_ch.send = AsyncMock()
+
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = 1
+    guild.name = "Debate"
+    guild.ban = AsyncMock()
+    guild.get_channel.side_effect = lambda cid: promo_ch if cid == 701 else (mute_ch if cid == 702 else None)
+
+    member = MagicMock(spec=discord.Member)
+    member.id = 303
+    member.mention = "<@303>"
+    member.__str__ = lambda self: "Promoter#0001"
+    member.send = AsyncMock()
+    member.timeout = AsyncMock()
+
+    # Strike 1: Final warning, NO mute, does NOT count toward active warnings
+    s1 = await apply_promotion_strike(
+        bot,
+        guild,
+        member,
+        moderator_id=999,
+        object_id="m1",
+        source_type="message",
+        content_excerpt="Join my server discord.gg/abc",
+        reason="External server invite",
+        event_key="promo:msg:m1",
+        channel_id=11,
+        message_id=101,
+        removed_item_desc="Message 101",
+    )
+    assert s1["strike_number"] == 1
+    assert s1["triggered_mute"] is False
+    assert (await db.get_user_punishment_summary(1, 303))["active_warnings"] == 0
+    assert "final warning" in member.send.call_args.args[0].lower()
+
+    # Duplicate event_key -> ignored
+    dup = await apply_promotion_strike(
+        bot,
+        guild,
+        member,
+        moderator_id=999,
+        object_id="m1",
+        source_type="message",
+        content_excerpt="Join my server discord.gg/abc",
+        reason="External server invite",
+        event_key="promo:msg:m1",
+    )
+    assert dup["duplicate"] is True
+
+    # Strike 2, 3, 4 -> 48h mutes; 3rd mute (strike 4) triggers ban
+    for i in range(2, 5):
+        res = await apply_promotion_strike(
+            bot,
+            guild,
+            member,
+            moderator_id=999,
+            object_id=f"m{i}",
+            source_type="message",
+            content_excerpt="come to my server",
+            reason="Repeat server promotion",
+            event_key=f"promo:msg:m{i}",
+        )
+        assert res["triggered_mute"] is True
+        assert res["mute_duration_hours"] == 48
+
+    assert res["total_mutes"] == 3
+    assert res["triggered_ban"] is True
+    guild.ban.assert_awaited_once()
+
+
+def test_promotion_candidate_extractor_and_language_prefilter() -> None:
+    # Own invite code allowed
+    has_link, has_phrase, _ = extract_promotion_candidates(
+        "Share our server: discord.gg/debatehome", own_invite_codes=("debatehome",)
+    )
+    assert not has_link and not has_phrase
+
+    # Obfuscated external invite caught
+    has_link, _, snippets = extract_promotion_candidates(
+        "hey check out discord . gg / OtherSrv", own_invite_codes=("debatehome",)
+    )
+    assert has_link and snippets
+
+    # Phrase candidate caught
+    _, has_phrase, _ = extract_promotion_candidates("Come join my Discord server everyone!")
+    assert has_phrase
+
+    # Language pre-filter: English with loanwords/URLs/code allowed, non-English flagged for Groq check
+    assert looks_non_english_candidate("That argument is a classic deja vu in philosophy https://example.com") is False
+    assert looks_non_english_candidate("नमस्ते दोस्तों आप सब कैसे हो आज?") is True
+    assert looks_non_english_candidate("Hola amigos, como estan todos en este servidor hoy?") is True
+
+
+def test_language_allowed_channels_recognizes_forum_threads() -> None:
+    cfg = Config(
+        token="dummy",
+        additional_language_forum_id=1576308833784176841,
+        additional_language_channel_ids=(1576850717602349096, 1576850755653206178),
+    )
+    bot = MagicMock()
+    bot.config = cfg
+    cog = AIModerationCog(bot, groq=GroqModerator(cfg))
+
+    thread_in_lang_forum = MagicMock(spec=discord.Thread)
+    thread_in_lang_forum.id = 999
+    thread_in_lang_forum.parent_id = 1576308833784176841
+    assert cog._is_language_allowed_channel(thread_in_lang_forum) is True
+
+    ch_lang = MagicMock(spec=discord.TextChannel)
+    ch_lang.id = 1576850717602349096
+    assert cog._is_language_allowed_channel(ch_lang) is True
+
+    ch_general = MagicMock(spec=discord.TextChannel)
+    ch_general.id = 123456
+    assert cog._is_language_allowed_channel(ch_general) is False

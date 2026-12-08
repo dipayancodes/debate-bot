@@ -16,6 +16,7 @@ from cogs.debate import DebateActionButton
 from cogs.moderation import ModActionButton
 from cogs.polls import PollActionButton
 from cogs.roles import SelfRoleHubButton
+from cogs.tickets import TicketControlButton, TicketOpenButton
 from cogs.utility import AckButton
 from config import Config, load_config
 from database import Database
@@ -27,6 +28,9 @@ EXTENSIONS = (
     "cogs.channels",
     "cogs.moderation",
     "cogs.ai_moderation",
+    "cogs.tickets",
+    "cogs.panels",
+    "cogs.rankings",
     "cogs.utility",
 )
 
@@ -56,6 +60,8 @@ class DebateBot(commands.Bot):
             EscalationReviewButton,
             SelfRoleHubButton,
             ChannelLockButton,
+            TicketOpenButton,
+            TicketControlButton,
             AckButton,
         )
 

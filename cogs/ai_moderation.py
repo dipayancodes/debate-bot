@@ -11,11 +11,21 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from utils.embeds import Colors, make_embed
-from utils.groq_moderator import GroqModerator, ModerationDecision
-from utils.mod_actions import apply_escalation_punishments, post_mod_log_embed
+from utils.groq_moderator import (
+    GroqModerator,
+    ModerationDecision,
+    extract_promotion_candidates,
+    looks_non_english_candidate,
+)
+from utils.mod_actions import (
+    apply_escalation_punishments,
+    apply_promotion_strike,
+    post_bot_log,
+    post_mod_log_embed,
+)
 
 if TYPE_CHECKING:
     from bot import DebateBot
@@ -400,12 +410,14 @@ class AIModerationCog(
 
     async def cog_load(self) -> None:
         await self.groq.start()
+        self.expire_warnings_task.start()
         for idx in range(3):
             self._workers.append(
                 asyncio.create_task(self._worker_loop(), name=f"ai_mod_worker_{idx}")
             )
 
     async def cog_unload(self) -> None:
+        self.expire_warnings_task.cancel()
         for task in self._workers:
             task.cancel()
         if self._workers:
@@ -413,23 +425,95 @@ class AIModerationCog(
         self._workers.clear()
         await self.groq.close()
 
+    @tasks.loop(minutes=1)
+    async def expire_warnings_task(self) -> None:
+        try:
+            await self.bot.db.expire_warnings()
+        except Exception as exc:
+            log.debug("Periodic warning expiry error: %s", exc)
+
+    @expire_warnings_task.before_loop
+    async def before_expire_warnings(self) -> None:
+        await self.bot.wait_until_ready()
+
     def _is_exempt_channel(self, channel: discord.abc.GuildChannel | discord.Thread) -> bool:
+        cfg = self.bot.config
+        if channel.id in cfg.moderation_exempt_channel_ids:
+            return True
+        if isinstance(channel, discord.Thread) and channel.parent_id in cfg.moderation_exempt_channel_ids:
+            return True
+        log_ids = {
+            cfg.moderation_log_channel_id,
+            cfg.warning_log_channel_id,
+            cfg.deletion_log_channel_id,
+            cfg.mute_log_channel_id,
+            cfg.ban_log_channel_id,
+            cfg.visual_mod_log_channel_id,
+            cfg.language_mod_log_channel_id,
+            cfg.ai_review_log_channel_id,
+            cfg.promotion_log_channel_id,
+            cfg.mod_actions_log_channel_id,
+            cfg.bot_log_channel_id,
+        }
+        if channel.id in log_ids:
+            return True
         name = (getattr(channel, "name", "") or "").casefold()
         if name in EXEMPT_CHANNEL_NAMES:
             return True
         cat = getattr(channel, "category", None)
         if cat is None and isinstance(channel, discord.Thread) and channel.parent:
             cat = channel.parent.category
-        if cat and cat.name.casefold() == "staff":
+        if cat:
+            if cat.id in cfg.moderation_exempt_category_ids:
+                return True
+            if cat.name.casefold() == "staff":
+                return True
+        return False
+
+    def _is_language_allowed_channel(
+        self, channel: discord.abc.GuildChannel | discord.Thread
+    ) -> bool:
+        cfg = self.bot.config
+        if channel.id in cfg.allowed_language_channel_ids:
+            return True
+        if channel.id in cfg.additional_language_channel_ids:
+            return True
+        if isinstance(channel, discord.Thread):
+            if channel.parent_id == cfg.additional_language_forum_id:
+                return True
+            if channel.parent_id in cfg.allowed_language_channel_ids:
+                return True
+            if channel.parent_id in cfg.additional_language_channel_ids:
+                return True
+        elif cfg.additional_language_forum_id and channel.id == cfg.additional_language_forum_id:
             return True
         return False
+
+    def _is_promotion_exempt_channel(
+        self, channel: discord.abc.GuildChannel | discord.Thread
+    ) -> bool:
+        cfg = self.bot.config
+        if channel.id in cfg.promotion_exempt_channel_ids:
+            return True
+        if isinstance(channel, discord.Thread) and channel.parent_id in cfg.promotion_exempt_channel_ids:
+            return True
+        cat = getattr(channel, "category", None)
+        if cat is None and isinstance(channel, discord.Thread) and channel.parent:
+            cat = channel.parent.category
+        if cat and cat.id in cfg.promotion_exempt_category_ids:
+            return True
+        return self._is_exempt_channel(channel)
 
     def _is_exempt_member(self, member: discord.Member | discord.User) -> bool:
         if member.bot:
             return True
         if isinstance(member, discord.Member):
             perms = member.guild_permissions
-            return perms.administrator or perms.manage_messages
+            if perms.administrator or perms.manage_messages:
+                return True
+            exempt_roles = set(self.bot.config.moderation_exempt_role_ids)
+            if exempt_roles and any(r.id in exempt_roles for r in member.roles):
+                return True
         return False
 
     def _collect_visual_items(self, message: discord.Message) -> tuple[tuple[str, str, str], ...]:
@@ -545,6 +629,19 @@ class AIModerationCog(
         event_stamp = int((message.edited_at or message.created_at).timestamp() * 1000)
         event_key = f"msg:{message.id}:{int(is_edit)}:{event_stamp}"
 
+        # Include embed text for promotion scanning without breaking message content
+        embed_texts = []
+        for emb in message.embeds:
+            for part in (emb.title, emb.description, getattr(emb.url, "strip", lambda: emb.url)()):
+                if part:
+                    embed_texts.append(str(part))
+        if embed_texts and content:
+            content_for_job = f"{content}\n" + "\n".join(embed_texts)
+        elif embed_texts:
+            content_for_job = "\n".join(embed_texts)
+        else:
+            content_for_job = content
+
         job = ModerationJob(
             kind="forum_thread" if forum_title else "message",
             guild_id=message.guild.id,
@@ -552,7 +649,7 @@ class AIModerationCog(
             message_id=message.id,
             author_id=message.author.id,
             author_name=message.author.display_name,
-            content=content,
+            content=content_for_job,
             is_edit=is_edit,
             forum_title=forum_title,
             thread_id=message.channel.id if isinstance(message.channel, discord.Thread) else None,
@@ -623,16 +720,29 @@ class AIModerationCog(
 
     @commands.Cog.listener()
     async def on_thread_update(self, before: discord.Thread, after: discord.Thread) -> None:
-        if not isinstance(after.parent, discord.ForumChannel):
-            return
         if before.name == after.name or self._is_exempt_channel(after):
             return
-        try:
-            starter = after.starter_message or await after.fetch_message(after.id)
-        except discord.HTTPException:
-            return
-        if starter and not self._is_exempt_member(starter.author):
-            await self._enqueue_message(starter, is_edit=True, forum_title=after.name)
+        if isinstance(after.parent, discord.ForumChannel):
+            try:
+                starter = after.starter_message or await after.fetch_message(after.id)
+            except discord.HTTPException:
+                starter = None
+            if starter and not self._is_exempt_member(starter.author):
+                await self._enqueue_message(starter, is_edit=True, forum_title=after.name)
+                return
+
+        if not self._is_promotion_exempt_channel(after):
+            owner = after.owner or after.guild.get_member(after.owner_id)
+            await self._check_surface_promotion(
+                guild=after.guild,
+                member=owner if isinstance(owner, discord.Member) else None,
+                text=after.name,
+                source_type="thread_rename",
+                object_id=str(after.id),
+                event_key=f"promo:thread:{after.id}:{after.name}",
+                revert_cb=lambda: after.edit(name=before.name, reason="Removed server promotion thread name"),
+                channel_id=after.id,
+            )
 
     async def _worker_loop(self) -> None:
         while True:
@@ -666,11 +776,52 @@ class AIModerationCog(
         threshold = settings.get("ai_confidence_threshold") or self.bot.config.moderation_confidence_threshold
         sensitivity = settings.get("ai_sensitivity", "balanced")
 
-        # 1. Visual Moderation first (strict on explicit/gore media)
+        # 0. Strict Server Promotion Check (separate track, immediate delete)
+        if self.bot.config.promotion_moderation_enabled:
+            combined_promo_text = f"{job.forum_title or ''}\n{job.content}".strip()
+            ch_obj = guild.get_channel_or_thread(job.channel_id)
+            promo_exempt = ch_obj is not None and self._is_promotion_exempt_channel(ch_obj)
+            if combined_promo_text and not promo_exempt:
+                has_link, has_phrase, snippets = extract_promotion_candidates(
+                    combined_promo_text, self.bot.config.own_server_invite_codes
+                )
+                if has_link or has_phrase:
+                    ctx_msgs, _ = self.context_store.get_snapshot(
+                        job.channel_id, exclude_message_id=job.message_id
+                    )
+                    promo_res = await self.groq.evaluate_promotion_intent(
+                        text=combined_promo_text,
+                        source_type=job.kind,
+                        candidates=snippets,
+                        context_messages=ctx_msgs,
+                    )
+                    if promo_res["verdict"] == "promote":
+                        await self._enforce_promotion_message(
+                            guild, member, job, promo_res["reason"], combined_promo_text
+                        )
+                        return
+                    if promo_res["verdict"] == "unclear":
+                        await self._handle_escalation_only(
+                            guild,
+                            member,
+                            job,
+                            ModerationDecision(
+                                action="escalate",
+                                severity=55,
+                                category="unclear_server_promotion",
+                                targeted_user=None,
+                                reason=promo_res["reason"],
+                                context_summary=f"Promotion candidate in #{job.channel_name}: {', '.join(snippets[:3])}",
+                                confidence=promo_res["confidence"],
+                                evidence=[str(job.message_id)],
+                                source="promotion",
+                            ),
+                        )
+
+        # 1. Visual Moderation (strict on explicit/gore media, immediate delete)
         for media_kind, filename, url in job.visual_items:
             raw_bytes = await self.groq.download_media(url)
             if raw_bytes is None:
-                # Could not download/inspect -> escalate rather than guessing
                 await self._handle_escalation_only(
                     guild,
                     member,
@@ -705,12 +856,45 @@ class AIModerationCog(
                     job,
                     v_decision,
                     removed_item_label=f"{media_kind} (`{filename}`)",
+                    log_type="visual",
+                    dm_kind="visual",
+                    immediate_delete=True,
                 )
-                return  # Message/thread removed; stop further checks on it
+                return
             if v_decision.action == "escalate":
                 await self._handle_escalation_only(guild, member, job, v_decision)
 
-        # 2. Contextual Text & Forum Evaluation
+        # 2. English-Only Enforcement (exempts designated language channels & forum)
+        if self.bot.config.english_only_enabled and job.content:
+            ch_obj = guild.get_channel_or_thread(job.channel_id)
+            lang_allowed = ch_obj is not None and self._is_language_allowed_channel(ch_obj)
+            if not lang_allowed and looks_non_english_candidate(job.content):
+                lang_res = await self.groq.evaluate_language(job.content)
+                if not lang_res["is_english"] and lang_res["confidence"] >= 0.85:
+                    lang_decision = ModerationDecision(
+                        action="delete_warn",
+                        severity=45,
+                        category=f"non_english:{lang_res['detected_language']}",
+                        targeted_user=None,
+                        reason=f"Non-English message ({lang_res['detected_language']}) outside approved language spaces. {lang_res['reason']}",
+                        context_summary=f"Channel #{job.channel_name} requires English.",
+                        confidence=lang_res["confidence"],
+                        evidence=[str(job.message_id)],
+                        source="language",
+                    )
+                    await self._enforce_decision(
+                        guild,
+                        member,
+                        job,
+                        lang_decision,
+                        removed_item_label=f"Non-English message in <#{job.channel_id}>",
+                        log_type="language",
+                        dm_kind="language",
+                        immediate_delete=True,
+                    )
+                    return
+
+        # 3. Contextual Text & Forum Evaluation
         if not job.content and not job.forum_title:
             return
 
@@ -739,23 +923,47 @@ class AIModerationCog(
             is_edit=job.is_edit,
         )
 
+        if decision.error:
+            # Fail OPEN and log to AI_REVIEW_LOG_CHANNEL_ID
+            await post_mod_log_embed(
+                self.bot,
+                guild,
+                target=member,
+                action_label="ai_api_fail_open",
+                category=decision.category,
+                explanation=decision.reason,
+                context_summary=f"Message allowed safely due to AI error: {decision.error}",
+                severity=0,
+                confidence=0.0,
+                channel_id=job.channel_id,
+                message_id=job.message_id,
+                evidence=str(job.message_id),
+                dm_delivered=None,
+                log_type="ai_review",
+            )
+            return
+
         if decision.action == "allow":
             return
         if decision.action == "escalate":
             await self._handle_escalation_only(guild, member, job, decision)
             return
 
+        will_delete = decision.action in ("delete_warn", "mute_recommendation")
         removed_label = (
             f"Forum post `{job.forum_title}`"
-            if (job.kind == "forum_thread" and decision.action in ("delete_warn", "mute_recommendation"))
-            else (
-                f"Message in <#{job.channel_id}>"
-                if decision.action in ("delete_warn", "mute_recommendation")
-                else None
-            )
+            if (job.kind == "forum_thread" and will_delete)
+            else (f"Message in <#{job.channel_id}>" if will_delete else None)
         )
         await self._enforce_decision(
-            guild, member, job, decision, removed_item_label=removed_label
+            guild,
+            member,
+            job,
+            decision,
+            removed_item_label=removed_label,
+            log_type="warning",
+            dm_kind="warning",
+            immediate_delete=(job.kind == "forum_thread"),
         )
 
     async def _handle_escalation_only(
@@ -784,6 +992,7 @@ class AIModerationCog(
             message_id=job.message_id,
             evidence=evidence_str,
             dm_delivered=None,
+            log_type="ai_review",
             status="escalated",
         )
         await post_mod_log_embed(
@@ -801,7 +1010,59 @@ class AIModerationCog(
             evidence=evidence_str,
             dm_delivered=None,
             log_id=log_id,
+            log_type="ai_review",
             view=build_escalation_view(log_id),
+        )
+
+    async def _enforce_promotion_message(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+        job: ModerationJob,
+        reason: str,
+        excerpt: str,
+    ) -> None:
+        ch = guild.get_channel_or_thread(job.channel_id)
+        deleted_label = f"Message `{job.message_id}` in <#{job.channel_id}>"
+        if job.kind == "forum_thread" and isinstance(ch, discord.Thread):
+            try:
+                await ch.delete(reason=f"Server promotion: {reason[:150]}")
+                deleted_label = f"Forum post `{job.forum_title}`"
+            except discord.HTTPException as exc:
+                await post_bot_log(
+                    self.bot,
+                    guild,
+                    title="⚠️ Promotion Thread Delete Failed",
+                    description=f"Failed to delete forum thread `{ch.id}`: {exc}",
+                )
+        elif isinstance(ch, (discord.TextChannel, discord.Thread)):
+            try:
+                msg = await ch.fetch_message(job.message_id)
+                await msg.delete()
+            except discord.NotFound:
+                pass
+            except discord.HTTPException as exc:
+                await post_bot_log(
+                    self.bot,
+                    guild,
+                    title="⚠️ Promotion Message Delete Failed",
+                    description=f"Failed to delete message `{job.message_id}`: {exc}",
+                )
+
+        bot_id = self.bot.user.id if self.bot.user else 0
+        await apply_promotion_strike(
+            self.bot,
+            guild,
+            member,
+            moderator_id=bot_id,
+            object_id=str(job.message_id),
+            source_type=job.kind,
+            content_excerpt=excerpt,
+            reason=reason,
+            event_key=f"promo:msg:{job.message_id}",
+            channel_id=job.channel_id,
+            message_id=job.message_id,
+            removed_item_desc=deleted_label,
         )
 
     async def _enforce_decision(
@@ -812,33 +1073,43 @@ class AIModerationCog(
         decision: ModerationDecision,
         *,
         removed_item_label: str | None = None,
+        log_type: str = "warning",
+        dm_kind: str = "warning",
+        immediate_delete: bool = False,
     ) -> None:
-        # Delete offending content if delete_warn or mute_recommendation
-        deleted_ok = False
-        delete_err: str | None = None
-        if decision.action in ("delete_warn", "mute_recommendation"):
-            ch = guild.get_channel_or_thread(job.channel_id)
-            if job.kind == "forum_thread" and isinstance(ch, discord.Thread):
-                try:
-                    await ch.delete(reason=f"AI Mod ({decision.category}): {decision.reason[:180]}")
-                    deleted_ok = True
-                except discord.HTTPException as exc:
-                    delete_err = str(exc)
-            elif isinstance(ch, (discord.TextChannel, discord.Thread)):
-                try:
-                    msg = await ch.fetch_message(job.message_id)
-                    await msg.delete()
-                    deleted_ok = True
-                except discord.NotFound:
-                    deleted_ok = True
-                except discord.HTTPException as exc:
-                    delete_err = str(exc)
+        will_delete = decision.action in ("delete_warn", "mute_recommendation")
+        delay_secs = 0
+        actual_removed: str | None = None
 
-        actual_removed = (
-            removed_item_label
-            if deleted_ok
-            else (f"{removed_item_label} (delete failed: {delete_err})" if delete_err else None)
-        )
+        if will_delete:
+            if immediate_delete or self.bot.config.text_violation_delete_delay_seconds == 0:
+                deleted_ok = False
+                delete_err: str | None = None
+                ch = guild.get_channel_or_thread(job.channel_id)
+                if job.kind == "forum_thread" and isinstance(ch, discord.Thread):
+                    try:
+                        await ch.delete(reason=f"AI Mod ({decision.category}): {decision.reason[:180]}")
+                        deleted_ok = True
+                    except discord.HTTPException as exc:
+                        delete_err = str(exc)
+                elif isinstance(ch, (discord.TextChannel, discord.Thread)):
+                    try:
+                        msg = await ch.fetch_message(job.message_id)
+                        await msg.delete()
+                        deleted_ok = True
+                    except discord.NotFound:
+                        deleted_ok = True
+                    except discord.HTTPException as exc:
+                        delete_err = str(exc)
+                actual_removed = (
+                    removed_item_label
+                    if deleted_ok
+                    else (f"{removed_item_label} (delete failed: {delete_err})" if delete_err else None)
+                )
+            else:
+                delay_secs = self.bot.config.text_violation_delete_delay_seconds
+                actual_removed = f"{removed_item_label} (scheduled deletion in {delay_secs}s)"
+
         evidence_str = ", ".join(decision.evidence) or str(job.message_id)
         bot_id = self.bot.user.id if self.bot.user else 0
 
@@ -859,11 +1130,164 @@ class AIModerationCog(
             removed_item_desc=actual_removed,
             context_summary=decision.context_summary,
             action_label=decision.action,
-            override_timeout_seconds=(
-                decision.recommended_timeout
-                if decision.action == "mute_recommendation"
-                else 0
-            ),
+            log_type=log_type,
+            dm_kind=dm_kind,
+            delay_delete_seconds=delay_secs,
+        )
+
+    # ------------------------------------------------------------------
+    # Non-Message Server Promotion Listeners (Channels, Events, Nicknames)
+    # ------------------------------------------------------------------
+
+    async def _check_surface_promotion(
+        self,
+        *,
+        guild: discord.Guild,
+        member: discord.Member | None,
+        text: str,
+        source_type: str,
+        object_id: str,
+        event_key: str,
+        revert_cb,
+        channel_id: int | None = None,
+    ) -> None:
+        if not self.bot.config.promotion_moderation_enabled or not text.strip():
+            return
+        if member and self._is_exempt_member(member):
+            return
+        has_link, has_phrase, snippets = extract_promotion_candidates(
+            text, self.bot.config.own_server_invite_codes
+        )
+        if not (has_link or has_phrase):
+            return
+        res = await self.groq.evaluate_promotion_intent(
+            text=text, source_type=source_type, candidates=snippets
+        )
+        if res["verdict"] == "unclear":
+            await post_mod_log_embed(
+                self.bot,
+                guild,
+                target=member,
+                action_label="escalate",
+                category="unclear_server_promotion",
+                explanation=res["reason"],
+                context_summary=f"Surface: {source_type} (`{object_id}`)",
+                severity=50,
+                confidence=res["confidence"],
+                channel_id=channel_id,
+                message_id=None,
+                evidence=text[:250],
+                dm_delivered=None,
+                log_type="ai_review",
+            )
+            return
+        if res["verdict"] != "promote":
+            return
+
+        try:
+            await revert_cb()
+        except discord.HTTPException as exc:
+            await post_bot_log(
+                self.bot,
+                guild,
+                title="⚠️ Promotion Surface Revert Failed",
+                description=f"Could not revert `{source_type}` `{object_id}`: {exc}",
+            )
+
+        if member is not None:
+            bot_id = self.bot.user.id if self.bot.user else 0
+            await apply_promotion_strike(
+                self.bot,
+                guild,
+                member,
+                moderator_id=bot_id,
+                object_id=object_id,
+                source_type=source_type,
+                content_excerpt=text,
+                reason=res["reason"],
+                event_key=event_key,
+                channel_id=channel_id,
+                removed_item_desc=f"{source_type} (`{object_id}`)",
+            )
+
+    @commands.Cog.listener()
+    async def on_guild_channel_update(
+        self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel
+    ) -> None:
+        if self._is_promotion_exempt_channel(after):
+            return
+        changed_parts = []
+        if before.name != after.name:
+            changed_parts.append(after.name)
+        if isinstance(after, discord.StageChannel) and getattr(before, "topic", None) != after.topic:
+            if after.topic:
+                changed_parts.append(after.topic)
+        if not changed_parts:
+            return
+
+        async def _revert() -> None:
+            kwargs: dict[str, Any] = {"reason": "Removed server promotion text"}
+            if before.name != after.name:
+                kwargs["name"] = before.name
+            if isinstance(after, discord.StageChannel) and getattr(before, "topic", None) != after.topic:
+                kwargs["topic"] = getattr(before, "topic", None)
+            await after.edit(**kwargs)
+
+        await self._check_surface_promotion(
+            guild=after.guild,
+            member=None,
+            text="\n".join(changed_parts),
+            source_type="channel_update",
+            object_id=str(after.id),
+            event_key=f"promo:chan:{after.id}:{hash(tuple(changed_parts))}",
+            revert_cb=_revert,
+            channel_id=after.id,
+        )
+
+    @commands.Cog.listener()
+    async def on_scheduled_event_create(self, event: discord.ScheduledEvent) -> None:
+        text = f"{event.name}\n{event.description or ''}\n{event.location or ''}"
+        creator = event.creator or (event.guild.get_member(event.creator_id) if event.creator_id else None)
+        await self._check_surface_promotion(
+            guild=event.guild,
+            member=creator if isinstance(creator, discord.Member) else None,
+            text=text,
+            source_type="scheduled_event",
+            object_id=str(event.id),
+            event_key=f"promo:event:{event.id}:create",
+            revert_cb=lambda: event.delete(reason="Removed server promotion event"),
+        )
+
+    @commands.Cog.listener()
+    async def on_scheduled_event_update(
+        self, before: discord.ScheduledEvent, after: discord.ScheduledEvent
+    ) -> None:
+        text = f"{after.name}\n{after.description or ''}\n{after.location or ''}"
+        creator = after.creator or (after.guild.get_member(after.creator_id) if after.creator_id else None)
+        await self._check_surface_promotion(
+            guild=after.guild,
+            member=creator if isinstance(creator, discord.Member) else None,
+            text=text,
+            source_type="scheduled_event",
+            object_id=str(after.id),
+            event_key=f"promo:event:{after.id}:{hash(text)}",
+            revert_cb=lambda: after.delete(reason="Removed server promotion event"),
+        )
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
+        if not self.bot.config.promotion_scan_nicknames:
+            return
+        if before.display_name == after.display_name:
+            return
+        await self._check_surface_promotion(
+            guild=after.guild,
+            member=after,
+            text=after.display_name,
+            source_type="member_nickname",
+            object_id=str(after.id),
+            event_key=f"promo:nick:{after.id}:{after.display_name}",
+            revert_cb=lambda: after.edit(nick=before.nick, reason="Removed server promotion nickname"),
         )
 
     # ------------------------------------------------------------------

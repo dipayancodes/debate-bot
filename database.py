@@ -112,7 +112,40 @@ class Database:
                     debates_joined INTEGER NOT NULL DEFAULT 0,
                     votes_cast INTEGER NOT NULL DEFAULT 0,
                     elo INTEGER NOT NULL DEFAULT 1000,
+                    current_streak INTEGER NOT NULL DEFAULT 0,
+                    best_streak INTEGER NOT NULL DEFAULT 0,
+                    favorite_topic TEXT NOT NULL DEFAULT 'Open Topics',
+                    favorite_format TEXT NOT NULL DEFAULT '1v1',
+                    provisional_matches INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (guild_id, user_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS rating_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    elo INTEGER NOT NULL,
+                    recorded_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_achievements (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    code TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    unlocked_at REAL NOT NULL,
+                    PRIMARY KEY (guild_id, user_id, code)
+                );
+
+                CREATE TABLE IF NOT EXISTS seasons (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    season_number INTEGER NOT NULL DEFAULT 1,
+                    name TEXT NOT NULL,
+                    started_at REAL NOT NULL,
+                    ends_at REAL,
+                    active INTEGER NOT NULL DEFAULT 1
                 );
 
                 CREATE TABLE IF NOT EXISTS polls (
@@ -151,7 +184,34 @@ class Database:
                     confidence REAL,
                     warning_number INTEGER NOT NULL DEFAULT 1,
                     active INTEGER NOT NULL DEFAULT 1,
+                    expires_at REAL,
                     created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS promotion_strikes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    strike_number INTEGER NOT NULL DEFAULT 1,
+                    object_id TEXT NOT NULL DEFAULT '',
+                    source_type TEXT NOT NULL DEFAULT 'message',
+                    content_excerpt TEXT NOT NULL DEFAULT '',
+                    action_taken TEXT NOT NULL DEFAULT 'final_warning',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS tickets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    opener_id INTEGER NOT NULL,
+                    ticket_type TEXT NOT NULL CHECK(ticket_type IN ('report', 'support')),
+                    reported_user_id INTEGER,
+                    claimed_by INTEGER,
+                    status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'closed')),
+                    created_at REAL NOT NULL,
+                    closed_at REAL
                 );
 
                 CREATE TABLE IF NOT EXISTS mutes (
@@ -195,6 +255,7 @@ class Database:
                     message_id INTEGER,
                     evidence TEXT NOT NULL DEFAULT '',
                     dm_delivered INTEGER,
+                    log_type TEXT NOT NULL DEFAULT 'general',
                     status TEXT NOT NULL DEFAULT 'completed',
                     created_at REAL NOT NULL
                 );
@@ -210,6 +271,10 @@ class Database:
                     ON polls (closed, ends_at);
                 CREATE INDEX IF NOT EXISTS idx_warnings_guild_user
                     ON warnings (guild_id, user_id);
+                CREATE INDEX IF NOT EXISTS idx_promotion_guild_user
+                    ON promotion_strikes (guild_id, user_id);
+                CREATE INDEX IF NOT EXISTS idx_tickets_open_lookup
+                    ON tickets (guild_id, opener_id, ticket_type, status);
                 CREATE INDEX IF NOT EXISTS idx_mutes_guild_user
                     ON mutes (guild_id, user_id);
                 CREATE INDEX IF NOT EXISTS idx_bans_guild_user
@@ -219,6 +284,12 @@ class Database:
                 """
             )
             await self._migrate_columns()
+            # Existing databases may predate warnings.expires_at. Create this
+            # index only after the column migration has run.
+            await self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_warnings_active_expiry "
+                "ON warnings (active, expires_at)"
+            )
             await self.conn.commit()
 
     async def _migrate_columns(self) -> None:
@@ -239,6 +310,17 @@ class Database:
                 "confidence": "REAL",
                 "warning_number": "INTEGER NOT NULL DEFAULT 1",
                 "active": "INTEGER NOT NULL DEFAULT 1",
+                "expires_at": "REAL",
+            },
+            "moderation_logs": {
+                "log_type": "TEXT NOT NULL DEFAULT 'general'",
+            },
+            "user_stats": {
+                "current_streak": "INTEGER NOT NULL DEFAULT 0",
+                "best_streak": "INTEGER NOT NULL DEFAULT 0",
+                "favorite_topic": "TEXT NOT NULL DEFAULT 'Open Topics'",
+                "favorite_format": "TEXT NOT NULL DEFAULT '1v1'",
+                "provisional_matches": "INTEGER NOT NULL DEFAULT 0",
             },
         }
         for table, columns in migrations.items():
@@ -803,20 +885,163 @@ class Database:
     async def _apply_match_result(
         self, guild_id: int, user_id: int, score: float, new_elo: int
     ) -> None:
+        now = time.time()
         if score == 1.0:
-            col = "wins"
+            await self.conn.execute(
+                """
+                UPDATE user_stats
+                SET wins = wins + 1,
+                    elo = ?,
+                    current_streak = current_streak + 1,
+                    best_streak = MAX(best_streak, current_streak + 1),
+                    provisional_matches = provisional_matches + 1
+                WHERE guild_id = ? AND user_id = ?
+                """,
+                (new_elo, guild_id, user_id),
+            )
         elif score == 0.0:
-            col = "losses"
+            await self.conn.execute(
+                """
+                UPDATE user_stats
+                SET losses = losses + 1,
+                    elo = ?,
+                    current_streak = 0,
+                    provisional_matches = provisional_matches + 1
+                WHERE guild_id = ? AND user_id = ?
+                """,
+                (new_elo, guild_id, user_id),
+            )
         else:
-            col = "draws"
+            await self.conn.execute(
+                """
+                UPDATE user_stats
+                SET draws = draws + 1,
+                    elo = ?,
+                    provisional_matches = provisional_matches + 1
+                WHERE guild_id = ? AND user_id = ?
+                """,
+                (new_elo, guild_id, user_id),
+            )
         await self.conn.execute(
-            f"""
-            UPDATE user_stats
-            SET {col} = {col} + 1, elo = ?
-            WHERE guild_id = ? AND user_id = ?
-            """,
-            (new_elo, guild_id, user_id),
+            "INSERT INTO rating_history (guild_id, user_id, elo, recorded_at) VALUES (?, ?, ?, ?)",
+            (guild_id, user_id, new_elo, now),
         )
+        # Unlock automatic milestone achievements in DB
+        cur = await self.conn.execute(
+            "SELECT wins, best_streak, debates_joined, elo FROM user_stats WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        st = await cur.fetchone()
+        if st:
+            milestones = [
+                (st["wins"] >= 1, "first_win", "First Victory", "Won your first debate."),
+                (st["best_streak"] >= 3, "streak_3", "On Fire", "Reached a 3-win streak."),
+                (st["debates_joined"] >= 5, "veteran_5", "Regular Debater", "Joined 5 debates."),
+                (st["elo"] >= 1400, "orator_tier", "Silver Tongue", "Reached 1400+ ELO."),
+                (st["elo"] >= 1900, "grandmaster", "Grandmaster", "Reached 1900+ ELO."),
+            ]
+            for cond, code, title, desc in milestones:
+                if cond:
+                    await self.conn.execute(
+                        """
+                        INSERT OR IGNORE INTO user_achievements (guild_id, user_id, code, title, description, unlocked_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (guild_id, user_id, code, title, desc, now),
+                    )
+
+    async def get_rating_history(
+        self, guild_id: int, user_id: int, limit: int = 20
+    ) -> list[int]:
+        cur = await self.conn.execute(
+            """
+            SELECT elo FROM rating_history
+            WHERE guild_id = ? AND user_id = ?
+            ORDER BY id DESC LIMIT ?
+            """,
+            (guild_id, user_id, limit),
+        )
+        rows = [r["elo"] for r in await cur.fetchall()]
+        rows.reverse()
+        return rows
+
+    async def get_user_achievements(
+        self, guild_id: int, user_id: int
+    ) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM user_achievements
+            WHERE guild_id = ? AND user_id = ?
+            ORDER BY unlocked_at DESC
+            """,
+            (guild_id, user_id),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def award_achievement(
+        self, guild_id: int, user_id: int, code: str, title: str, description: str
+    ) -> bool:
+        async with self._lock:
+            cur = await self.conn.execute(
+                """
+                INSERT OR IGNORE INTO user_achievements (guild_id, user_id, code, title, description, unlocked_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (guild_id, user_id, code, title, description, time.time()),
+            )
+            await self.conn.commit()
+            return cur.rowcount > 0
+
+    async def get_head_to_head(
+        self, guild_id: int, user_a: int, user_b: int
+    ) -> dict[str, int]:
+        cur = await self.conn.execute(
+            """
+            SELECT d.winner_side, pa.side AS side_a, pb.side AS side_b
+            FROM debates d
+            JOIN debate_participants pa ON pa.debate_id = d.id AND pa.user_id = ?
+            JOIN debate_participants pb ON pb.debate_id = d.id AND pb.user_id = ?
+            WHERE d.guild_id = ? AND d.status = 'finished' AND pa.side != pb.side
+            """,
+            (user_a, user_b, guild_id),
+        )
+        a_wins = b_wins = draws = 0
+        for row in await cur.fetchall():
+            w = row["winner_side"]
+            if w == row["side_a"]:
+                a_wins += 1
+            elif w == row["side_b"]:
+                b_wins += 1
+            else:
+                draws += 1
+        return {
+            "a_wins": a_wins,
+            "b_wins": b_wins,
+            "draws": draws,
+            "total": a_wins + b_wins + draws,
+        }
+
+    async def get_or_create_active_season(self, guild_id: int) -> dict[str, Any]:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT * FROM seasons WHERE guild_id = ? AND active = 1 ORDER BY id DESC LIMIT 1",
+                (guild_id,),
+            )
+            row = await cur.fetchone()
+            if row:
+                return dict(row)
+            now = time.time()
+            cur = await self.conn.execute(
+                """
+                INSERT INTO seasons (guild_id, season_number, name, started_at, ends_at, active)
+                VALUES (?, 1, 'Season 1', ?, ?, 1)
+                """,
+                (guild_id, now, now + 90 * 86400),
+            )
+            sid = cur.lastrowid
+            await self.conn.commit()
+            cur = await self.conn.execute("SELECT * FROM seasons WHERE id = ?", (sid,))
+            return dict(await cur.fetchone())
 
     async def get_user_stats(self, guild_id: int, user_id: int) -> dict[str, Any]:
         async with self._lock:
@@ -1008,6 +1233,17 @@ class Database:
             await self.conn.commit()
             return cur.rowcount > 0
 
+    async def expire_warnings(self, now: float | None = None) -> int:
+        """Deactivate any active warnings whose individual 60-minute window has passed."""
+        ts = now if now is not None else time.time()
+        async with self._lock:
+            cur = await self.conn.execute(
+                "UPDATE warnings SET active = 0 WHERE active = 1 AND expires_at IS NOT NULL AND expires_at <= ?",
+                (ts,),
+            )
+            await self.conn.commit()
+            return cur.rowcount
+
     async def add_warning(
         self,
         guild_id: int,
@@ -1022,9 +1258,17 @@ class Database:
         evidence: str = "",
         severity: int = 0,
         confidence: float | None = None,
+        warning_active_minutes: int = 60,
+        issued_at: float | None = None,
     ) -> int:
-        """Record a warning and return the member's active warning count."""
+        """Record a warning with its own expiry and return the member's active count."""
+        now = issued_at if issued_at is not None else time.time()
+        expires_at = now + (warning_active_minutes * 60)
         async with self._lock:
+            await self.conn.execute(
+                "UPDATE warnings SET active = 0 WHERE guild_id = ? AND user_id = ? AND active = 1 AND expires_at IS NOT NULL AND expires_at <= ?",
+                (guild_id, user_id, now),
+            )
             cur = await self.conn.execute(
                 "SELECT COUNT(*) AS cnt FROM warnings WHERE guild_id = ? AND user_id = ? AND active = 1",
                 (guild_id, user_id),
@@ -1036,8 +1280,8 @@ class Database:
                 INSERT INTO warnings (
                     guild_id, user_id, username, moderator_id, reason, category,
                     message_id, channel_id, evidence, severity, confidence,
-                    warning_number, active, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    warning_number, active, expires_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     guild_id,
@@ -1052,7 +1296,8 @@ class Database:
                     severity,
                     confidence,
                     warning_number,
-                    time.time(),
+                    expires_at,
+                    now,
                 ),
             )
             await self.conn.commit()
@@ -1077,9 +1322,12 @@ class Database:
         mutes_before_ban: int = 3,
         first_mute_duration_hours: int = 24,
         max_mute_duration_hours: int = 48,
+        warning_active_minutes: int = 60,
+        issued_at: float | None = None,
     ) -> dict[str, Any]:
-        """Atomically record a warning and compute 3-warning mute / 3-mute ban escalation."""
-        now = time.time()
+        """Atomically record a rolling-window warning and compute 3-warning mute / 3-mute ban escalation."""
+        now = issued_at if issued_at is not None else time.time()
+        expires_at = now + (warning_active_minutes * 60)
         async with self._lock:
             if event_key:
                 cur = await self.conn.execute(
@@ -1089,6 +1337,12 @@ class Database:
                 if cur.rowcount == 0:
                     await self.conn.commit()
                     return {"duplicate": True}
+
+            # Expire any prior warnings whose individual window has passed (never extend them)
+            await self.conn.execute(
+                "UPDATE warnings SET active = 0 WHERE guild_id = ? AND user_id = ? AND active = 1 AND expires_at IS NOT NULL AND expires_at <= ?",
+                (guild_id, user_id, now),
+            )
 
             cur = await self.conn.execute(
                 "SELECT COUNT(*) AS cnt FROM warnings WHERE guild_id = ? AND user_id = ? AND active = 1",
@@ -1102,8 +1356,8 @@ class Database:
                 INSERT INTO warnings (
                     guild_id, user_id, username, moderator_id, reason, category,
                     message_id, channel_id, evidence, severity, confidence,
-                    warning_number, active, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    warning_number, active, expires_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     guild_id,
@@ -1118,6 +1372,7 @@ class Database:
                     severity,
                     confidence,
                     warning_number,
+                    expires_at,
                     now,
                 ),
             )
@@ -1300,17 +1555,155 @@ class Database:
             "ban_id": ban_id,
         }
 
+    async def record_promotion_strike(
+        self,
+        *,
+        guild_id: int,
+        user_id: int,
+        username: str,
+        moderator_id: int,
+        object_id: str,
+        source_type: str,
+        content_excerpt: str,
+        event_key: str,
+        mute_duration_hours: int = 48,
+        mutes_before_ban: int = 3,
+        reset_days: int | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Atomically record a server-promotion strike (1st = final warning, 2nd+ = mute, 3 mutes = ban)."""
+        now = now_ts if now_ts is not None else time.time()
+        async with self._lock:
+            cur = await self.conn.execute(
+                "INSERT OR IGNORE INTO processed_events (event_key, created_at) VALUES (?, ?)",
+                (event_key, now),
+            )
+            if cur.rowcount == 0:
+                await self.conn.commit()
+                return {"duplicate": True}
+
+            if reset_days is not None and reset_days > 0:
+                cutoff = now - (reset_days * 86400)
+                cur = await self.conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM promotion_strikes WHERE guild_id = ? AND user_id = ? AND created_at > ?",
+                    (guild_id, user_id, cutoff),
+                )
+            else:
+                cur = await self.conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM promotion_strikes WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                )
+            prior_strikes = (await cur.fetchone())["cnt"]
+            strike_number = prior_strikes + 1
+            action_taken = "final_warning" if strike_number == 1 else "mute"
+
+            cur = await self.conn.execute(
+                """
+                INSERT INTO promotion_strikes (
+                    guild_id, user_id, username, strike_number, object_id,
+                    source_type, content_excerpt, action_taken, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    guild_id,
+                    user_id,
+                    username,
+                    strike_number,
+                    object_id,
+                    source_type,
+                    content_excerpt[:300],
+                    action_taken,
+                    now,
+                ),
+            )
+            strike_id = cur.lastrowid
+
+            cur = await self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM mutes WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            total_mutes = (await cur.fetchone())["cnt"]
+            triggered_mute = strike_number >= 2
+            triggered_ban = False
+            mute_id: int | None = None
+            ban_id: int | None = None
+
+            if triggered_mute:
+                cur = await self.conn.execute(
+                    """
+                    INSERT INTO mutes (
+                        guild_id, user_id, username, moderator_id, reason, category,
+                        duration_hours, severity, trigger_warning_ids, active, created_at
+                    ) VALUES (?, ?, ?, ?, ?, 'server_promotion', ?, 90, '[]', 1, ?)
+                    """,
+                    (
+                        guild_id,
+                        user_id,
+                        username,
+                        moderator_id,
+                        f"Server promotion repeat offense (strike #{strike_number})",
+                        mute_duration_hours,
+                        now,
+                    ),
+                )
+                mute_id = cur.lastrowid
+                total_mutes += 1
+
+                if total_mutes >= mutes_before_ban:
+                    triggered_ban = True
+                    cur = await self.conn.execute(
+                        """
+                        INSERT INTO bans (
+                            guild_id, user_id, username, moderator_id, reason, mute_count, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            guild_id,
+                            user_id,
+                            username,
+                            moderator_id,
+                            f"Accumulated {total_mutes} mutes (latest: server promotion strike #{strike_number})",
+                            total_mutes,
+                            now,
+                        ),
+                    )
+                    ban_id = cur.lastrowid
+
+            await self.conn.commit()
+
+        return {
+            "duplicate": False,
+            "strike_id": strike_id,
+            "strike_number": strike_number,
+            "action_taken": action_taken,
+            "triggered_mute": triggered_mute,
+            "mute_duration_hours": mute_duration_hours if triggered_mute else 0,
+            "mute_id": mute_id,
+            "total_mutes": total_mutes,
+            "triggered_ban": triggered_ban,
+            "ban_id": ban_id,
+        }
+
+    async def get_promotion_strikes(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT * FROM promotion_strikes WHERE guild_id = ? AND user_id = ? ORDER BY created_at DESC",
+            (guild_id, user_id),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
     async def get_warnings(
-        self, guild_id: int, user_id: int, *, active_only: bool = False
+        self, guild_id: int, user_id: int, *, active_only: bool = False, now: float | None = None
     ) -> list[dict[str, Any]]:
+        ts = now if now is not None else time.time()
         if active_only:
             cur = await self.conn.execute(
                 """
                 SELECT * FROM warnings
                 WHERE guild_id = ? AND user_id = ? AND active = 1
+                  AND (expires_at IS NULL OR expires_at > ?)
                 ORDER BY created_at DESC
                 """,
-                (guild_id, user_id),
+                (guild_id, user_id, ts),
             )
         else:
             cur = await self.conn.execute(
@@ -1363,11 +1756,16 @@ class Database:
         return [dict(r) for r in await cur.fetchall()]
 
     async def get_user_punishment_summary(
-        self, guild_id: int, user_id: int
+        self, guild_id: int, user_id: int, now: float | None = None
     ) -> dict[str, int]:
+        ts = now if now is not None else time.time()
         cur = await self.conn.execute(
-            "SELECT COUNT(*) AS cnt FROM warnings WHERE guild_id = ? AND user_id = ? AND active = 1",
-            (guild_id, user_id),
+            """
+            SELECT COUNT(*) AS cnt FROM warnings
+            WHERE guild_id = ? AND user_id = ? AND active = 1
+              AND (expires_at IS NULL OR expires_at > ?)
+            """,
+            (guild_id, user_id, ts),
         )
         active_warnings = (await cur.fetchone())["cnt"]
 
@@ -1389,11 +1787,18 @@ class Database:
         )
         total_bans = (await cur.fetchone())["cnt"]
 
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM promotion_strikes WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        promotion_strikes = (await cur.fetchone())["cnt"]
+
         return {
             "active_warnings": active_warnings,
             "total_warnings": total_warnings,
             "total_mutes": total_mutes,
             "total_bans": total_bans,
+            "promotion_strikes": promotion_strikes,
         }
 
     async def log_moderation_event(
@@ -1412,6 +1817,7 @@ class Database:
         message_id: int | None = None,
         evidence: str = "",
         dm_delivered: bool | None = None,
+        log_type: str = "general",
         status: str = "completed",
     ) -> int:
         async with self._lock:
@@ -1420,8 +1826,8 @@ class Database:
                 INSERT INTO moderation_logs (
                     guild_id, user_id, username, action, category, reason,
                     context_summary, severity, confidence, channel_id,
-                    message_id, evidence, dm_delivered, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    message_id, evidence, dm_delivered, log_type, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     guild_id,
@@ -1437,6 +1843,7 @@ class Database:
                     message_id,
                     evidence,
                     None if dm_delivered is None else int(dm_delivered),
+                    log_type,
                     status,
                     time.time(),
                 ),
@@ -1456,5 +1863,79 @@ class Database:
             await self.conn.execute(
                 "UPDATE moderation_logs SET status = ? WHERE id = ?",
                 (status, log_id),
+            )
+            await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Tickets (Report & Support)
+    # ------------------------------------------------------------------
+
+    async def get_open_ticket(
+        self, guild_id: int, opener_id: int, ticket_type: str
+    ) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM tickets
+            WHERE guild_id = ? AND opener_id = ? AND ticket_type = ? AND status = 'open'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (guild_id, opener_id, ticket_type),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def get_ticket_by_channel(self, channel_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM tickets WHERE channel_id = ? ORDER BY id DESC LIMIT 1",
+            (channel_id,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def create_ticket(
+        self,
+        *,
+        guild_id: int,
+        channel_id: int,
+        opener_id: int,
+        ticket_type: str,
+        reported_user_id: int | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        async with self._lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO tickets (
+                    guild_id, channel_id, opener_id, ticket_type,
+                    reported_user_id, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, 'open', ?)
+                """,
+                (guild_id, channel_id, opener_id, ticket_type, reported_user_id, now),
+            )
+            tid = cur.lastrowid
+            await self.conn.commit()
+        cur = await self.conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,))
+        return dict(await cur.fetchone())
+
+    async def claim_ticket(self, channel_id: int, staff_id: int) -> bool:
+        async with self._lock:
+            cur = await self.conn.execute(
+                """
+                UPDATE tickets SET claimed_by = ?
+                WHERE channel_id = ? AND status = 'open' AND claimed_by IS NULL
+                """,
+                (staff_id, channel_id),
+            )
+            await self.conn.commit()
+            return cur.rowcount > 0
+
+    async def close_ticket(self, channel_id: int) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                """
+                UPDATE tickets SET status = 'closed', closed_at = ?
+                WHERE channel_id = ? AND status = 'open'
+                """,
+                (time.time(), channel_id),
             )
             await self.conn.commit()
