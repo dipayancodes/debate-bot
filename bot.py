@@ -27,6 +27,7 @@ EXTENSIONS = (
     "cogs.roles",
     "cogs.channels",
     "cogs.moderation",
+    "cogs.mute",
     "cogs.ai_moderation",
     "cogs.tickets",
     "cogs.panels",
