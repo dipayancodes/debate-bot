@@ -141,19 +141,9 @@ async def send_ban_dm(member: discord.abc.User) -> bool:
         return False
 
 
-async def send_role_mute_dm(
-    member: discord.abc.User,
-    *,
-    guild_name: str,
-    reason: str,
-) -> bool:
-    """Tell a member why they received Muted and that their roles are saved for unmute."""
-    body = (
-        f"You have been muted in **{guild_name}** with the server's Muted role.\n\n"
-        f"**Reason:** {reason or 'No reason provided'}\n\n"
-        "Your previous role list has been saved, and your other assignable roles have been removed while you are muted. "
-        "A moderator can restore them with `/unmute`."
-    )
+async def send_role_mute_dm(member: discord.abc.User) -> bool:
+    """Send the requested minimal mute notice without disclosing moderation details."""
+    body = "You've been muted."
     try:
         await member.send(body)
         return True
@@ -291,7 +281,7 @@ async def apply_escalation_punishments(
                     moderator_id=moderator_id,
                     reason=reason,
                     category=category,
-                    duration_hours=0,
+                    duration_hours=24,
                     severity=severity,
                     mutes_before_ban=cfg.mutes_before_ban,
                 )
@@ -300,7 +290,7 @@ async def apply_escalation_punishments(
 
         if mute_applied:
             dm_delivered = await send_role_mute_dm(
-                target, guild_name=guild.name, reason=explanation or reason
+                target
             )
         else:
             dm_delivered = await send_warning_dm(
@@ -525,7 +515,7 @@ async def apply_promotion_strike(
 
         if mute_applied:
             dm_delivered = await send_role_mute_dm(
-                target, guild_name=guild.name, reason=reason
+                target
             )
         else:
             dm_delivered = await send_promotion_dm(target, is_mute=False)

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import time
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from utils.embeds import Colors, make_embed
 from utils.mod_actions import get_user_lock, send_ban_dm, send_role_mute_dm
@@ -22,6 +23,80 @@ log = logging.getLogger("debate_bot.mute")
 
 class MuteCog(commands.Cog):
     """Commands for assigning the Muted role and hiding channels from it."""
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+
+    async def cog_load(self) -> None:
+        self.expire_role_mutes.start()
+
+    async def cog_unload(self) -> None:
+        self.expire_role_mutes.cancel()
+
+    @tasks.loop(seconds=30)
+    async def expire_role_mutes(self) -> None:
+        try:
+            due_members = await self.bot.db.get_expired_muted_members()
+            for entry in due_members:
+                guild = self.bot.get_guild(entry["guild_id"])
+                if guild is None:
+                    continue
+
+                async with get_user_lock(guild.id, entry["user_id"]):
+                    expires_at = await self.bot.db.get_muted_member_expiry(
+                        guild.id, entry["user_id"]
+                    )
+                    if expires_at is None or expires_at > time.time():
+                        continue
+
+                    member = guild.get_member(entry["user_id"])
+                    if member is None:
+                        try:
+                            member = await guild.fetch_member(entry["user_id"])
+                        except discord.NotFound:
+                            await self.bot.db.clear_muted_member_roles(
+                                guild.id, entry["user_id"]
+                            )
+                            await self.bot.db.end_active_mutes(guild.id, entry["user_id"])
+                            await self.bot.db.clear_warnings(
+                                guild.id, entry["user_id"], active_only=True
+                            )
+                            continue
+                        except discord.HTTPException:
+                            continue
+
+                    try:
+                        _, skipped = await restore_role_mute(
+                            self.bot.db,
+                            guild,
+                            member,
+                            reason="24-hour mute expired",
+                        )
+                        if skipped:
+                            await self.bot.db.set_muted_member_expiry(
+                                guild.id, member.id, time.time() + 300
+                            )
+                            log.warning(
+                                "Mute expired for %s in %s, but roles remain above the bot hierarchy: %s",
+                                member.id,
+                                guild.id,
+                                ", ".join(skipped),
+                            )
+                    except RoleMuteError:
+                        await self.bot.db.set_muted_member_expiry(
+                            guild.id, member.id, time.time() + 300
+                        )
+                        log.exception(
+                            "Could not automatically unmute %s in guild %s",
+                            member.id,
+                            guild.id,
+                        )
+        except Exception:
+            log.exception("Role-mute expiry task failed")
+
+    @expire_role_mutes.before_loop
+    async def before_expire_role_mutes(self) -> None:
+        await self.bot.wait_until_ready()
 
     mute_group = app_commands.Group(
         name="mute", description="Assign and configure the server Muted role"
@@ -109,12 +184,12 @@ class MuteCog(commands.Cog):
                 moderator_id=interaction.user.id,
                 reason=mute_reason,
                 category="manual_role_mute",
-                duration_hours=0,
+                duration_hours=24,
                 mutes_before_ban=bot.config.mutes_before_ban,
             )
 
         dm_delivered = await send_role_mute_dm(
-            member, guild_name=guild.name, reason=mute_reason
+            member
         )
         ban_note = ""
         if mute_outcome["triggered_ban"]:
@@ -267,4 +342,4 @@ class MuteCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    await bot.add_cog(MuteCog())
+    await bot.add_cog(MuteCog(bot))

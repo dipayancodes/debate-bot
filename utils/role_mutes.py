@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import time
+
 import discord
 
 MUTED_ROLE_ID = 1576227359814721547
+MUTE_DURATION_SECONDS = 24 * 60 * 60
 
 
 class RoleMuteError(RuntimeError):
@@ -37,6 +40,9 @@ async def apply_role_mute(
         raise RoleMuteError("The Muted role must be below the bot's highest role.")
 
     if muted_role in member.roles and await db.get_muted_member_roles(guild.id, member.id) is not None:
+        await db.set_muted_member_expiry(
+            guild.id, member.id, time.time() + MUTE_DURATION_SECONDS
+        )
         return False
 
     roles_to_remove = [
@@ -54,7 +60,12 @@ async def apply_role_mute(
     saved_role_ids = [
         role.id for role in member.roles if not role.is_default() and role.id != muted_role.id
     ]
-    inserted_snapshot = await db.save_muted_member_roles(guild.id, member.id, saved_role_ids)
+    inserted_snapshot = await db.save_muted_member_roles(
+        guild.id,
+        member.id,
+        saved_role_ids,
+        expires_at=time.time() + MUTE_DURATION_SECONDS,
+    )
     muted_assigned = muted_role in member.roles
     try:
         if not muted_assigned:
@@ -113,4 +124,5 @@ async def restore_role_mute(
     if not skipped:
         await db.clear_muted_member_roles(guild.id, member.id)
     await db.end_active_mutes(guild.id, member.id)
+    await db.clear_warnings(guild.id, member.id, active_only=True)
     return saved_ids is not None, skipped

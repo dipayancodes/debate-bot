@@ -234,6 +234,7 @@ class Database:
                     user_id INTEGER NOT NULL,
                     role_ids_json TEXT NOT NULL,
                     saved_at REAL NOT NULL,
+                    expires_at REAL,
                     PRIMARY KEY (guild_id, user_id)
                 );
 
@@ -330,6 +331,9 @@ class Database:
                 "favorite_format": "TEXT NOT NULL DEFAULT '1v1'",
                 "provisional_matches": "INTEGER NOT NULL DEFAULT 0",
             },
+            "muted_member_roles": {
+                "expires_at": "REAL",
+            },
         }
         for table, columns in migrations.items():
             cur = await self.conn.execute(f"PRAGMA table_info({table})")
@@ -339,6 +343,9 @@ class Database:
                     await self.conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}"
                     )
+        await self.conn.execute(
+            "UPDATE muted_member_roles SET expires_at = saved_at + 86400 WHERE expires_at IS NULL"
+        )
 
     # ------------------------------------------------------------------
     # Guild Settings
@@ -1420,12 +1427,8 @@ class Database:
                 active_warnings = 0
                 triggered_mute = True
 
-                # Keep the old escalation policy value for compatibility in the
-                # returned outcome; role mutes themselves do not expire by time.
-                if total_mutes == 0 and severity < 85:
-                    mute_duration_hours = first_mute_duration_hours
-                else:
-                    mute_duration_hours = max(first_mute_duration_hours, max_mute_duration_hours)
+                # Role mutes all use a fixed 24-hour duration.
+                mute_duration_hours = 24
 
                 mute_reason = f"Reached {warnings_before_mute} active warnings (latest: {reason})"
                 cur = await self.conn.execute(
@@ -1442,7 +1445,7 @@ class Database:
                         moderator_id,
                         mute_reason,
                         category,
-                        0,
+                        24,
                         severity,
                         json.dumps(cycle_ids),
                         now,
@@ -1651,7 +1654,7 @@ class Database:
                         username,
                         moderator_id,
                         f"Server promotion repeat offense (strike #{strike_number})",
-                        0,
+                        24,
                         now,
                     ),
                 )
@@ -1686,7 +1689,7 @@ class Database:
             "strike_number": strike_number,
             "action_taken": action_taken,
             "triggered_mute": triggered_mute,
-            "mute_duration_hours": mute_duration_hours if triggered_mute else 0,
+            "mute_duration_hours": 24 if triggered_mute else 0,
             "mute_id": mute_id,
             "total_mutes": total_mutes,
             "triggered_ban": triggered_ban,
@@ -1754,20 +1757,62 @@ class Database:
         return [dict(r) for r in await cur.fetchall()]
 
     async def save_muted_member_roles(
-        self, guild_id: int, user_id: int, role_ids: list[int]
+        self,
+        guild_id: int,
+        user_id: int,
+        role_ids: list[int],
+        *,
+        expires_at: float,
     ) -> bool:
-        """Save a member's pre-mute roles once; preserve them until unmute completes."""
+        """Save pre-mute roles once and set/refresh the 24-hour expiry."""
         async with self._lock:
             cur = await self.conn.execute(
                 """
                 INSERT OR IGNORE INTO muted_member_roles (
-                    guild_id, user_id, role_ids_json, saved_at
-                ) VALUES (?, ?, ?, ?)
+                    guild_id, user_id, role_ids_json, saved_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?)
                 """,
-                (guild_id, user_id, json.dumps(role_ids), time.time()),
+                (guild_id, user_id, json.dumps(role_ids), time.time(), expires_at),
+            )
+            inserted = cur.rowcount > 0
+            if not inserted:
+                await self.conn.execute(
+                    "UPDATE muted_member_roles SET expires_at = ? WHERE guild_id = ? AND user_id = ?",
+                    (expires_at, guild_id, user_id),
+                )
+            await self.conn.commit()
+            return inserted
+
+    async def set_muted_member_expiry(
+        self, guild_id: int, user_id: int, expires_at: float
+    ) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE muted_member_roles SET expires_at = ? WHERE guild_id = ? AND user_id = ?",
+                (expires_at, guild_id, user_id),
             )
             await self.conn.commit()
-            return cur.rowcount > 0
+
+    async def get_muted_member_expiry(
+        self, guild_id: int, user_id: int
+    ) -> float | None:
+        cur = await self.conn.execute(
+            "SELECT expires_at FROM muted_member_roles WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        row = await cur.fetchone()
+        return float(row["expires_at"]) if row and row["expires_at"] is not None else None
+
+    async def get_expired_muted_members(
+        self, now: float | None = None
+    ) -> list[dict[str, int]]:
+        ts = now if now is not None else time.time()
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT guild_id, user_id FROM muted_member_roles WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                (ts,),
+            )
+            return [dict(row) for row in await cur.fetchall()]
 
     async def get_muted_member_roles(
         self, guild_id: int, user_id: int
@@ -1796,7 +1841,7 @@ class Database:
         """Mark role mutes as ended while keeping them in the moderation history."""
         async with self._lock:
             await self.conn.execute(
-                "UPDATE mutes SET active = 0 WHERE guild_id = ? AND user_id = ? AND active = 1 AND duration_hours = 0",
+                "UPDATE mutes SET active = 0 WHERE guild_id = ? AND user_id = ? AND active = 1 AND category != 'manual_timeout'",
                 (guild_id, user_id),
             )
             await self.conn.commit()
