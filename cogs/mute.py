@@ -23,6 +23,9 @@ log = logging.getLogger("debate_bot.mute")
 class MuteCog(commands.Cog):
     """Commands for assigning the Muted role and hiding channels from it."""
 
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+
     mute_group = app_commands.Group(
         name="mute", description="Assign and configure the server Muted role"
     )
@@ -265,4 +268,4 @@ class MuteCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    await bot.add_cog(MuteCog())
+    await bot.add_cog(MuteCog(bot))
