@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import discord
 
 from utils.embeds import Colors, make_embed
+from utils.role_mutes import RoleMuteError, apply_role_mute
 
 if TYPE_CHECKING:
     from bot import DebateBot
@@ -105,7 +105,8 @@ async def send_warning_dm(
     """Send a short, friendly, professional moderation DM without internal AI details."""
     if triggered_mute:
         body = (
-            f"Hey! You've been muted for {mute_hours} hours due to repeated rule violations."
+            "You've received the server's Muted role due to repeated rule violations. "
+            "Your previous roles were saved and can be restored by a moderator with `/unmute`."
         )
     elif dm_kind == "visual":
         body = (
@@ -140,6 +141,26 @@ async def send_ban_dm(member: discord.abc.User) -> bool:
         return False
 
 
+async def send_role_mute_dm(
+    member: discord.abc.User,
+    *,
+    guild_name: str,
+    reason: str,
+) -> bool:
+    """Tell a member why they received Muted and that their roles are saved for unmute."""
+    body = (
+        f"You have been muted in **{guild_name}** with the server's Muted role.\n\n"
+        f"**Reason:** {reason or 'No reason provided'}\n\n"
+        "Your previous role list has been saved, and your other assignable roles have been removed while you are muted. "
+        "A moderator can restore them with `/unmute`."
+    )
+    try:
+        await member.send(body)
+        return True
+    except discord.HTTPException:
+        return False
+
+
 async def send_promotion_dm(
     member: discord.abc.User,
     *,
@@ -149,8 +170,8 @@ async def send_promotion_dm(
     """Send a short, friendly server-promotion DM."""
     if is_mute:
         body = (
-            f"Hey! You've been muted for {mute_hours} hours for promoting another server "
-            "after a final warning."
+            "You've received the server's Muted role for promoting another server after a final warning. "
+            "Your saved roles can be restored by a moderator with `/unmute`."
         )
     else:
         body = (
@@ -214,7 +235,7 @@ async def apply_escalation_punishments(
     log_type: str = "warning",
     dm_kind: str = "warning",
     delay_delete_seconds: int = 0,
-    override_timeout_seconds: int = 0,
+    force_role_mute: bool = False,
 ) -> dict[str, Any]:
     """Record rolling-window warning, apply 3-warning mute / 3-mute ban, DM user, and route logs."""
     cfg = bot.config
@@ -246,38 +267,48 @@ async def apply_escalation_punishments(
         ban_applied = False
         ban_error: str | None = None
 
-        effective_hours = outcome["mute_duration_hours"]
-        if not outcome["triggered_mute"] and override_timeout_seconds > 0:
-            effective_hours = max(1, round(override_timeout_seconds / 3600))
-
-        if outcome["triggered_mute"]:
-            until = discord.utils.utcnow() + timedelta(hours=effective_hours)
+        mute_requested = outcome["triggered_mute"] or force_role_mute
+        if mute_requested:
             try:
-                await target.timeout(
-                    until,
-                    reason=f"Auto-mute ({cfg.warnings_before_mute} active warnings): {reason[:200]}",
+                mute_applied = await apply_role_mute(
+                    bot.db,
+                    guild,
+                    target,
+                    reason=f"{reason[:200]} (moderation by {moderator_id})",
                 )
-                mute_applied = True
-            except discord.HTTPException as exc:
+            except RoleMuteError as exc:
                 mute_error = str(exc)
-                log.warning("Failed to apply timeout to %s in %s: %s", target.id, guild.id, exc)
-        elif override_timeout_seconds > 0:
-            capped_secs = min(override_timeout_seconds, cfg.max_mute_duration_hours * 3600)
-            until = discord.utils.utcnow() + timedelta(seconds=capped_secs)
-            try:
-                await target.timeout(until, reason=f"Moderation mute: {reason[:200]}")
-                mute_applied = True
-            except discord.HTTPException as exc:
-                mute_error = str(exc)
+                mute_applied = exc.muted_assigned
+                log.warning("Failed to apply Muted role to %s in %s: %s", target.id, guild.id, exc)
 
-        dm_delivered = await send_warning_dm(
-            target,
-            active_warnings=outcome["active_warnings"],
-            warnings_before_mute=cfg.warnings_before_mute,
-            dm_kind=dm_kind,
-            triggered_mute=outcome["triggered_mute"],
-            mute_hours=effective_hours,
-        )
+            # A staff review can force a role mute before the normal warning
+            # threshold; add that punishment to the same permanent mute history.
+            if mute_applied and force_role_mute and not outcome["triggered_mute"]:
+                direct_mute = await bot.db.record_direct_mute(
+                    guild_id=guild.id,
+                    user_id=target.id,
+                    username=str(target),
+                    moderator_id=moderator_id,
+                    reason=reason,
+                    category=category,
+                    duration_hours=0,
+                    severity=severity,
+                    mutes_before_ban=cfg.mutes_before_ban,
+                )
+                outcome["total_mutes"] = direct_mute["total_mutes"]
+                outcome["triggered_ban"] = outcome["triggered_ban"] or direct_mute["triggered_ban"]
+
+        if mute_applied:
+            dm_delivered = await send_role_mute_dm(
+                target, guild_name=guild.name, reason=explanation or reason
+            )
+        else:
+            dm_delivered = await send_warning_dm(
+                target,
+                active_warnings=outcome["active_warnings"],
+                warnings_before_mute=cfg.warnings_before_mute,
+                dm_kind=dm_kind,
+            )
 
         if not dm_delivered:
             await post_bot_log(
@@ -481,21 +512,23 @@ async def apply_promotion_strike(
         ban_error: str | None = None
 
         if outcome["triggered_mute"]:
-            until = discord.utils.utcnow() + timedelta(hours=outcome["mute_duration_hours"])
             try:
-                await target.timeout(
-                    until,
+                mute_applied = await apply_role_mute(
+                    bot.db,
+                    guild,
+                    target,
                     reason=f"Server promotion repeat offense (strike #{outcome['strike_number']})",
                 )
-                mute_applied = True
-            except discord.HTTPException as exc:
+            except RoleMuteError as exc:
                 mute_error = str(exc)
+                mute_applied = exc.muted_assigned
 
-        dm_delivered = await send_promotion_dm(
-            target,
-            is_mute=outcome["triggered_mute"],
-            mute_hours=outcome["mute_duration_hours"],
-        )
+        if mute_applied:
+            dm_delivered = await send_role_mute_dm(
+                target, guild_name=guild.name, reason=reason
+            )
+        else:
+            dm_delivered = await send_promotion_dm(target, is_mute=False)
         if not dm_delivered:
             await post_bot_log(
                 bot,
@@ -702,7 +735,7 @@ async def post_mod_log_embed(
             )
         if outcome.get("triggered_mute"):
             status_txt = (
-                f"Applied **{outcome['mute_duration_hours']}h** timeout"
+                "Assigned the Muted role and saved previous roles"
                 if mute_applied
                 else f"FAILED ({mute_error})"
             )
@@ -712,15 +745,15 @@ async def post_mod_log_embed(
             hist_line += f"\n🔨 **Ban Escalation:** {status_txt}"
         desc_lines.append(f"\n**Punishment History:**\n{hist_line}")
 
-    if view is None and outcome and (outcome.get("triggered_mute") or mute_applied) and target:
+    if view is None and mute_applied and target:
         from cogs.moderation import ModActionButton
 
         view = discord.ui.View(timeout=None)
         view.add_item(
             ModActionButton(
-                action="untimeout",
+                action="unmute_role",
                 target_id=target.id,
-                label="Lift Timeout",
+                label="Unmute + Restore Roles",
                 emoji="🔓",
                 style=discord.ButtonStyle.success,
             )

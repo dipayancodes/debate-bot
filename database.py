@@ -229,6 +229,14 @@ class Database:
                     created_at REAL NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS muted_member_roles (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    role_ids_json TEXT NOT NULL,
+                    saved_at REAL NOT NULL,
+                    PRIMARY KEY (guild_id, user_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS bans (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     guild_id INTEGER NOT NULL,
@@ -1412,7 +1420,8 @@ class Database:
                 active_warnings = 0
                 triggered_mute = True
 
-                # First mute = first_mute_duration_hours (unless high severity), repeat/serious = up to max
+                # Keep the old escalation policy value for compatibility in the
+                # returned outcome; role mutes themselves do not expire by time.
                 if total_mutes == 0 and severity < 85:
                     mute_duration_hours = first_mute_duration_hours
                 else:
@@ -1433,7 +1442,7 @@ class Database:
                         moderator_id,
                         mute_reason,
                         category,
-                        mute_duration_hours,
+                        0,
                         severity,
                         json.dumps(cycle_ids),
                         now,
@@ -1642,7 +1651,7 @@ class Database:
                         username,
                         moderator_id,
                         f"Server promotion repeat offense (strike #{strike_number})",
-                        mute_duration_hours,
+                        0,
                         now,
                     ),
                 )
@@ -1743,6 +1752,54 @@ class Database:
             (guild_id, user_id),
         )
         return [dict(r) for r in await cur.fetchall()]
+
+    async def save_muted_member_roles(
+        self, guild_id: int, user_id: int, role_ids: list[int]
+    ) -> bool:
+        """Save a member's pre-mute roles once; preserve them until unmute completes."""
+        async with self._lock:
+            cur = await self.conn.execute(
+                """
+                INSERT OR IGNORE INTO muted_member_roles (
+                    guild_id, user_id, role_ids_json, saved_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (guild_id, user_id, json.dumps(role_ids), time.time()),
+            )
+            await self.conn.commit()
+            return cur.rowcount > 0
+
+    async def get_muted_member_roles(
+        self, guild_id: int, user_id: int
+    ) -> list[int] | None:
+        cur = await self.conn.execute(
+            "SELECT role_ids_json FROM muted_member_roles WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        try:
+            return [int(role_id) for role_id in json.loads(row["role_ids_json"])]
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return []
+
+    async def clear_muted_member_roles(self, guild_id: int, user_id: int) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "DELETE FROM muted_member_roles WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            await self.conn.commit()
+
+    async def end_active_mutes(self, guild_id: int, user_id: int) -> None:
+        """Mark role mutes as ended while keeping them in the moderation history."""
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE mutes SET active = 0 WHERE guild_id = ? AND user_id = ? AND active = 1 AND duration_hours = 0",
+                (guild_id, user_id),
+            )
+            await self.conn.commit()
 
     async def get_bans(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
         cur = await self.conn.execute(

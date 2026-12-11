@@ -260,7 +260,6 @@ class EscalationReviewButton(
                 except discord.HTTPException:
                     pass
 
-        override_secs = 86400 if self.action == "mute24" else 0
         await apply_escalation_punishments(
             bot,
             interaction.guild,
@@ -278,7 +277,7 @@ class EscalationReviewButton(
             removed_item_desc=removed_desc,
             context_summary=entry.get("context_summary") or "",
             action_label=f"staff_{self.action}",
-            override_timeout_seconds=override_secs,
+            force_role_mute=self.action == "mute24",
         )
         await bot.db.update_moderation_log_status(self.log_id, "approved")
         await interaction.edit_original_response(
@@ -305,7 +304,7 @@ def build_escalation_view(log_id: int, *, disabled: bool = False) -> discord.ui.
     )
     view.add_item(
         EscalationReviewButton(
-            "mute24", log_id, label="Mute 24h", emoji="🔇", style=discord.ButtonStyle.danger, disabled=disabled
+            "mute24", log_id, label="Apply Muted Role", emoji="🔇", style=discord.ButtonStyle.danger, disabled=disabled
         )
     )
     view.add_item(
@@ -342,8 +341,7 @@ class AIConfigView(discord.ui.View):
                 f"**Vision Model:** `{groq.active_vision_model}`\n"
                 f"**Sensitivity:** `{sensitivity}` • **Confidence Threshold:** `{threshold:.2f}`\n"
                 f"**Mod Log Channel:** {f'<#{mod_ch}>' if mod_ch else '*Not set*'}\n"
-                f"**Escalation Rules:** `{self.cog.bot.config.warnings_before_mute}` warnings → mute "
-                f"(`{self.cog.bot.config.first_mute_duration_hours}h–{self.cog.bot.config.max_mute_duration_hours}h`), "
+                f"**Escalation Rules:** `{self.cog.bot.config.warnings_before_mute}` active warnings → Muted role "
                 f"`{self.cog.bot.config.mutes_before_ban}` mutes → ban\n\n"
                 f"**Queue & Cache Telemetry:**\n"
                 f"Queue Size: `{self.cog.queue.qsize()}` • Text Calls: `{groq.stats['text_calls']}` • "

@@ -9,17 +9,15 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.embeds import Colors, make_embed
+from utils.mod_actions import get_user_lock, send_ban_dm, send_role_mute_dm
+from utils.role_mutes import (
+    RoleMuteError,
+    apply_role_mute,
+    get_muted_role,
+    restore_role_mute,
+)
 
 log = logging.getLogger("debate_bot.mute")
-
-MUTED_ROLE_ID = 1576227359814721547
-
-
-def _get_muted_role(guild: discord.Guild) -> discord.Role | None:
-    role = guild.get_role(MUTED_ROLE_ID)
-    if role is not None:
-        return role
-    return discord.utils.get(guild.roles, name="Muted")
 
 
 class MuteCog(commands.Cog):
@@ -46,7 +44,7 @@ class MuteCog(commands.Cog):
         guild = interaction.guild
         assert guild is not None
 
-        role = _get_muted_role(guild)
+        role = get_muted_role(guild)
         if role is None:
             await interaction.response.send_message(
                 "The **Muted** role was not found. Create it or run `/roles setup_server` first.",
@@ -78,34 +76,67 @@ class MuteCog(commands.Cog):
             )
             return
 
-        if role in member.roles:
-            await interaction.response.send_message(
-                f"{member.mention} already has the Muted role.", ephemeral=True
-            )
-            return
-
         await interaction.response.defer(ephemeral=True)
-        try:
-            await member.add_roles(
-                role,
-                reason=f"{reason or 'No reason provided'} (assigned by {interaction.user})",
-            )
-        except discord.Forbidden:
-            await interaction.followup.send(
-                "I could not assign the Muted role. Check my role position and Manage Roles permission.",
-                ephemeral=True,
-            )
-            return
-        except discord.HTTPException:
-            log.exception("Failed to assign Muted role to member %s", member.id)
-            await interaction.followup.send(
-                "Discord rejected the role update. Please try again.", ephemeral=True
-            )
-            return
+        mute_reason = reason or "No reason provided"
+        role_update_error: str | None = None
+        async with get_user_lock(guild.id, member.id):
+            try:
+                applied = await apply_role_mute(
+                    self.bot.db,
+                    guild,
+                    member,
+                    reason=f"{mute_reason} (assigned by {interaction.user})",
+                )
+            except RoleMuteError as exc:
+                if not exc.muted_assigned:
+                    await interaction.followup.send(str(exc), ephemeral=True)
+                    return
+                applied = True
+                role_update_error = str(exc)
 
+            if not applied:
+                await interaction.followup.send(
+                    f"{member.mention} already has the Muted role and saved roles.",
+                    ephemeral=True,
+                )
+                return
+
+            mute_outcome = await self.bot.db.record_direct_mute(
+                guild_id=guild.id,
+                user_id=member.id,
+                username=str(member),
+                moderator_id=interaction.user.id,
+                reason=mute_reason,
+                category="manual_role_mute",
+                duration_hours=0,
+                mutes_before_ban=self.bot.config.mutes_before_ban,
+            )
+
+        dm_delivered = await send_role_mute_dm(
+            member, guild_name=guild.name, reason=mute_reason
+        )
+        ban_note = ""
+        if mute_outcome["triggered_ban"]:
+            ban_reason = (
+                f"Accumulated {mute_outcome['total_mutes']} mutes (latest: {mute_reason})"
+            )
+            await send_ban_dm(member)
+            try:
+                await guild.ban(member, reason=ban_reason[:500], delete_message_seconds=0)
+                ban_note = " They also reached the server's mute limit and were banned."
+            except discord.HTTPException as exc:
+                log.exception("Failed to ban member %s after role mute escalation", member.id)
+                ban_note = f" The automatic ban failed: {exc}"
+
+        dm_note = "A DM was sent." if dm_delivered else "I could not DM them (DMs may be disabled)."
+        role_note = (
+            f" Some existing roles may not have been removed: {role_update_error}"
+            if role_update_error
+            else ""
+        )
         await interaction.followup.send(
-            f"🔇 Added the Muted role to {member.mention}."
-            + (f"\n**Reason:** {reason}" if reason else ""),
+            f"🔇 Added the Muted role to {member.mention} and saved their previous roles. "
+            f"{dm_note}{role_note}{ban_note}",
             ephemeral=True,
         )
 
@@ -120,7 +151,7 @@ class MuteCog(commands.Cog):
         guild = interaction.guild
         assert guild is not None
 
-        role = _get_muted_role(guild)
+        role = get_muted_role(guild)
         if role is None:
             await interaction.response.send_message(
                 "The **Muted** role was not found. Create it or run `/roles setup_server` first.",
@@ -177,6 +208,60 @@ class MuteCog(commands.Cog):
             ),
             ephemeral=True,
         )
+
+    @app_commands.command(name="unmute", description="Remove Muted and restore a member's saved roles")
+    @app_commands.describe(member="Member to unmute")
+    @app_commands.checks.has_permissions(moderate_members=True)
+    @app_commands.checks.bot_has_permissions(manage_roles=True)
+    @app_commands.guild_only()
+    async def unmute_member(
+        self, interaction: discord.Interaction, member: discord.Member
+    ) -> None:
+        guild = interaction.guild
+        assert guild is not None
+        muted_role = get_muted_role(guild)
+        if muted_role is None:
+            await interaction.response.send_message(
+                "The **Muted** role was not found.", ephemeral=True
+            )
+            return
+
+        had_muted_role = muted_role in member.roles
+        saved_roles = await self.bot.db.get_muted_member_roles(guild.id, member.id)
+        if not had_muted_role and saved_roles is None:
+            await interaction.response.send_message(
+                f"{member.mention} is not muted by the bot.", ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            async with get_user_lock(guild.id, member.id):
+                has_saved_roles, skipped = await restore_role_mute(
+                    self.bot.db,
+                    guild,
+                    member,
+                    reason=f"Unmuted by {interaction.user}",
+                )
+        except RoleMuteError as exc:
+            await interaction.followup.send(str(exc), ephemeral=True)
+            return
+
+        if skipped:
+            skipped_list = ", ".join(f"`{name}`" for name in skipped[:8])
+            extra = f" and {len(skipped) - 8} more" if len(skipped) > 8 else ""
+            result = (
+                f"Removed Muted and restored the available saved roles for {member.mention}. "
+                f"Could not restore {skipped_list}{extra} because they are at or above my role. "
+                "The saved role list is retained so you can retry after adjusting the bot's role position."
+            )
+        else:
+            result = (
+                f"✅ Unmuted {member.mention} and restored their saved roles."
+                if has_saved_roles
+                else f"✅ Removed the Muted role from {member.mention}; there were no saved roles to restore."
+            )
+        await interaction.followup.send(result, ephemeral=True)
 
 
 async def setup(bot: commands.Bot) -> None:

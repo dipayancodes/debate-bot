@@ -11,7 +11,12 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.embeds import Colors, discord_ts, make_embed
-from utils.mod_actions import apply_escalation_punishments, resolve_log_channel, send_ban_dm
+from utils.mod_actions import (
+    apply_escalation_punishments,
+    get_user_lock,
+    resolve_log_channel,
+    send_ban_dm,
+)
 
 if TYPE_CHECKING:
     from bot import DebateBot
@@ -19,7 +24,7 @@ if TYPE_CHECKING:
 
 class ModActionButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"mod:(?P<action>untimeout|clear_warns|reset_slowmode):(?P<target_id>\d+)",
+    template=r"mod:(?P<action>untimeout|unmute_role|clear_warns|reset_slowmode):(?P<target_id>\d+)",
 ):
     """Persistent moderation button for quick undo/reset actions."""
 
@@ -95,6 +100,47 @@ class ModActionButton(
             await interaction.followup.send(
                 f"Removed timeout from {member.mention}.", ephemeral=True
             )
+
+        elif self.action == "unmute_role":
+            if not interaction.user.guild_permissions.moderate_members:
+                await interaction.response.send_message(
+                    "You need **Moderate Members** permission to unmute.",
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.defer()
+            member = interaction.guild.get_member(self.target_id)
+            if not member:
+                await interaction.followup.send(
+                    "Member is no longer in this server.", ephemeral=True
+                )
+                return
+            from utils.role_mutes import RoleMuteError, restore_role_mute
+
+            try:
+                async with get_user_lock(interaction.guild.id, member.id):
+                    _, skipped = await restore_role_mute(
+                        bot.db,
+                        interaction.guild,
+                        member,
+                        reason=f"Unmuted by {interaction.user}",
+                    )
+            except RoleMuteError as exc:
+                await interaction.followup.send(str(exc), ephemeral=True)
+                return
+            self.item.disabled = True
+            self.item.label = "Unmuted"
+            await self._update_source_view(interaction)
+            if skipped:
+                await interaction.followup.send(
+                    "Removed the Muted role, but some saved roles could not be restored because they are above my role. Use `/unmute` after fixing the role hierarchy.",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.followup.send(
+                    f"Removed Muted and restored saved roles for {member.mention}.",
+                    ephemeral=True,
+                )
 
         elif self.action == "clear_warns":
             if not interaction.user.guild_permissions.moderate_members:
@@ -362,10 +408,10 @@ class ModerationCog(
         )
         esc_lines = ""
         if outcome.get("triggered_mute"):
-            esc_lines += (
-                f"\n🔇 **3-Warning Auto-Mute:** Applied `{outcome['mute_duration_hours']}h` timeout "
-                "(active warning cycle reset)."
-            )
+            if outcome.get("mute_applied"):
+                esc_lines += "\n🔇 **3-Warning Auto-Mute:** Muted role assigned and previous roles saved (active warning cycle reset)."
+            else:
+                esc_lines += f"\n🔇 **3-Warning Auto-Mute:** Failed to assign Muted role ({outcome.get('mute_error') or 'unknown error'})."
         if outcome.get("triggered_ban"):
             esc_lines += (
                 f"\n🔨 **3-Mute Auto-Ban:** Member reached `{outcome['total_mutes']}` mutes and was banned."
@@ -460,10 +506,17 @@ class ModerationCog(
         bans = await self.bot.db.get_bans(interaction.guild.id, member.id)
         warns = await self.bot.db.get_warnings(interaction.guild.id, member.id)
 
-        mute_lines = [
-            f"• `{m['duration_hours']}h` ({m['category']}) — {m['reason'][:90]} ({discord_ts(m['created_at'], 'R')})"
-            for m in mutes[:5]
-        ]
+        mute_lines = []
+        for mute in mutes[:5]:
+            duration = (
+                "Role mute (until unmuted)"
+                if not mute["duration_hours"]
+                else f"{mute['duration_hours']}h"
+            )
+            mute_lines.append(
+                f"• {duration} ({mute['category']}) — {mute['reason'][:90]} "
+                f"({discord_ts(mute['created_at'], 'R')})"
+            )
         ban_lines = [
             f"• Mutes={b['mute_count']} — {b['reason'][:90]} ({discord_ts(b['created_at'], 'R')})"
             for b in bans[:3]
