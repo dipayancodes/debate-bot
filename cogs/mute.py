@@ -23,9 +23,6 @@ log = logging.getLogger("debate_bot.mute")
 class MuteCog(commands.Cog):
     """Commands for assigning the Muted role and hiding channels from it."""
 
-    def __init__(self, bot: commands.Bot) -> None:
-        self.bot = bot
-
     mute_group = app_commands.Group(
         name="mute", description="Assign and configure the server Muted role"
     )
@@ -46,6 +43,7 @@ class MuteCog(commands.Cog):
     ) -> None:
         guild = interaction.guild
         assert guild is not None
+        bot = interaction.client
 
         role = get_muted_role(guild)
         if role is None:
@@ -85,7 +83,7 @@ class MuteCog(commands.Cog):
         async with get_user_lock(guild.id, member.id):
             try:
                 applied = await apply_role_mute(
-                    self.bot.db,
+                    bot.db,
                     guild,
                     member,
                     reason=f"{mute_reason} (assigned by {interaction.user})",
@@ -104,7 +102,7 @@ class MuteCog(commands.Cog):
                 )
                 return
 
-            mute_outcome = await self.bot.db.record_direct_mute(
+            mute_outcome = await bot.db.record_direct_mute(
                 guild_id=guild.id,
                 user_id=member.id,
                 username=str(member),
@@ -112,7 +110,7 @@ class MuteCog(commands.Cog):
                 reason=mute_reason,
                 category="manual_role_mute",
                 duration_hours=0,
-                mutes_before_ban=self.bot.config.mutes_before_ban,
+                mutes_before_ban=bot.config.mutes_before_ban,
             )
 
         dm_delivered = await send_role_mute_dm(
@@ -222,6 +220,7 @@ class MuteCog(commands.Cog):
     ) -> None:
         guild = interaction.guild
         assert guild is not None
+        bot = interaction.client
         muted_role = get_muted_role(guild)
         if muted_role is None:
             await interaction.response.send_message(
@@ -230,7 +229,7 @@ class MuteCog(commands.Cog):
             return
 
         had_muted_role = muted_role in member.roles
-        saved_roles = await self.bot.db.get_muted_member_roles(guild.id, member.id)
+        saved_roles = await bot.db.get_muted_member_roles(guild.id, member.id)
         if not had_muted_role and saved_roles is None:
             await interaction.response.send_message(
                 f"{member.mention} is not muted by the bot.", ephemeral=True
@@ -241,7 +240,7 @@ class MuteCog(commands.Cog):
         try:
             async with get_user_lock(guild.id, member.id):
                 has_saved_roles, skipped = await restore_role_mute(
-                    self.bot.db,
+                    bot.db,
                     guild,
                     member,
                     reason=f"Unmuted by {interaction.user}",
@@ -268,4 +267,4 @@ class MuteCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    await bot.add_cog(MuteCog(bot))
+    await bot.add_cog(MuteCog())
