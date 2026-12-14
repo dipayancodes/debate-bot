@@ -254,9 +254,21 @@ async def test_escalation_enforcement_dm_fallback_and_review_buttons(db: Databas
     bot_log_channel.id = 889
     bot_log_channel.send = AsyncMock()
 
+    muted_role = MagicMock(spec=discord.Role)
+    muted_role.id = 1576227359814721547
+    muted_role.name = "Muted"
+    muted_role.__ge__ = lambda self, other: False
+
+    top_role = MagicMock(spec=discord.Role)
+    top_role.position = 50
+
     guild = MagicMock(spec=discord.Guild)
     guild.id = 1
     guild.name = "Debate Arena"
+    guild.roles = [muted_role]
+    guild.me = MagicMock()
+    guild.me.top_role = top_role
+    guild.get_role.return_value = muted_role
     await db.update_guild_settings(1, mod_log_channel_id=888)
     guild.get_channel.side_effect = lambda cid: log_channel if cid == 888 else (bot_log_channel if cid == 889 else None)
     guild.ban = AsyncMock()
@@ -265,6 +277,9 @@ async def test_escalation_enforcement_dm_fallback_and_review_buttons(db: Databas
     target.id = 222
     target.mention = "<@222>"
     target.__str__ = lambda self: "Offender#0001"
+    target.roles = []
+    target.add_roles = AsyncMock()
+    target.remove_roles = AsyncMock()
     target.timeout = AsyncMock()
     # Simulate user with DMs disabled
     target.send = AsyncMock(side_effect=discord.Forbidden(MagicMock(), "Cannot send messages to this user"))
@@ -290,7 +305,7 @@ async def test_escalation_enforcement_dm_fallback_and_review_buttons(db: Databas
     assert outcome["dm_delivered"] is False
     assert outcome["triggered_mute"] is True
     assert outcome["mute_applied"] is True
-    target.timeout.assert_awaited_once()
+    target.add_roles.assert_awaited_once()
     assert log_channel.send.await_count == 3
     assert bot_log_channel.send.await_count == 3
 
@@ -498,9 +513,21 @@ async def test_server_promotion_strikes_and_ban_escalation(db: Database) -> None
     mute_ch.id = 702
     mute_ch.send = AsyncMock()
 
+    muted_role = MagicMock(spec=discord.Role)
+    muted_role.id = 1576227359814721547
+    muted_role.name = "Muted"
+    muted_role.__ge__ = lambda self, other: False
+
+    top_role = MagicMock(spec=discord.Role)
+    top_role.position = 50
+
     guild = MagicMock(spec=discord.Guild)
     guild.id = 1
     guild.name = "Debate"
+    guild.roles = [muted_role]
+    guild.me = MagicMock()
+    guild.me.top_role = top_role
+    guild.get_role.return_value = muted_role
     guild.ban = AsyncMock()
     guild.get_channel.side_effect = lambda cid: promo_ch if cid == 701 else (mute_ch if cid == 702 else None)
 
@@ -508,6 +535,9 @@ async def test_server_promotion_strikes_and_ban_escalation(db: Database) -> None
     member.id = 303
     member.mention = "<@303>"
     member.__str__ = lambda self: "Promoter#0001"
+    member.roles = []
+    member.add_roles = AsyncMock()
+    member.remove_roles = AsyncMock()
     member.send = AsyncMock()
     member.timeout = AsyncMock()
 
@@ -545,7 +575,7 @@ async def test_server_promotion_strikes_and_ban_escalation(db: Database) -> None
     )
     assert dup["duplicate"] is True
 
-    # Strike 2, 3, 4 -> 48h mutes; 3rd mute (strike 4) triggers ban
+    # Strike 2, 3, 4 -> 24h role-based mutes; 3rd mute (strike 4) triggers ban
     for i in range(2, 5):
         res = await apply_promotion_strike(
             bot,
@@ -559,7 +589,7 @@ async def test_server_promotion_strikes_and_ban_escalation(db: Database) -> None
             event_key=f"promo:msg:m{i}",
         )
         assert res["triggered_mute"] is True
-        assert res["mute_duration_hours"] == 48
+        assert res["mute_duration_hours"] == 24
 
     assert res["total_mutes"] == 3
     assert res["triggered_ban"] is True

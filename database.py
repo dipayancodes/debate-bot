@@ -148,6 +148,155 @@ class Database:
                     active INTEGER NOT NULL DEFAULT 1
                 );
 
+                CREATE TABLE IF NOT EXISTS topics_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    category TEXT NOT NULL,
+                    motion TEXT NOT NULL,
+                    difficulty TEXT NOT NULL DEFAULT 'intermediate',
+                    format_name TEXT NOT NULL DEFAULT 'Oxford',
+                    background TEXT NOT NULL DEFAULT '',
+                    args_for_json TEXT NOT NULL DEFAULT '[]',
+                    args_against_json TEXT NOT NULL DEFAULT '[]',
+                    key_terms_json TEXT NOT NULL DEFAULT '[]',
+                    sources_json TEXT NOT NULL DEFAULT '[]',
+                    is_live INTEGER NOT NULL DEFAULT 0,
+                    sensitive INTEGER NOT NULL DEFAULT 0,
+                    source_type TEXT NOT NULL DEFAULT 'random',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS topic_suggestions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    author_id INTEGER NOT NULL,
+                    category TEXT NOT NULL,
+                    motion TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    reviewer_id INTEGER,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS topic_schedules (
+                    guild_id INTEGER NOT NULL,
+                    schedule_kind TEXT NOT NULL CHECK(schedule_kind IN ('daily', 'weekly')),
+                    last_period_key TEXT NOT NULL,
+                    message_id INTEGER,
+                    channel_id INTEGER,
+                    thread_ids_json TEXT NOT NULL DEFAULT '{}',
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    posted_at REAL NOT NULL,
+                    PRIMARY KEY (guild_id, schedule_kind)
+                );
+
+                CREATE TABLE IF NOT EXISTS search_usage (
+                    period_month TEXT NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    last_search_at REAL NOT NULL DEFAULT 0,
+                    daily_date TEXT NOT NULL DEFAULT '',
+                    daily_count INTEGER NOT NULL DEFAULT 0,
+                    monthly_total INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (period_month, user_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS search_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    response_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS debate_timers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    message_id INTEGER,
+                    format_name TEXT NOT NULL,
+                    phase_name TEXT NOT NULL,
+                    seconds_left INTEGER NOT NULL,
+                    paused INTEGER NOT NULL DEFAULT 0,
+                    side TEXT NOT NULL DEFAULT 'For',
+                    ends_at REAL,
+                    warned_30 INTEGER NOT NULL DEFAULT 0,
+                    warned_10 INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS judge_ballots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    debate_id INTEGER NOT NULL,
+                    judge_id INTEGER NOT NULL,
+                    for_score INTEGER NOT NULL,
+                    against_score INTEGER NOT NULL,
+                    winner_side TEXT NOT NULL,
+                    feedback TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS tournaments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    format_type TEXT NOT NULL DEFAULT 'single_elim',
+                    debate_format TEXT NOT NULL DEFAULT 'Oxford',
+                    status TEXT NOT NULL DEFAULT 'open',
+                    current_round INTEGER NOT NULL DEFAULT 0,
+                    winner_id INTEGER,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS tournament_participants (
+                    tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+                    user_id INTEGER NOT NULL,
+                    seed INTEGER NOT NULL DEFAULT 0,
+                    points REAL NOT NULL DEFAULT 0,
+                    wins INTEGER NOT NULL DEFAULT 0,
+                    losses INTEGER NOT NULL DEFAULT 0,
+                    eliminated INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (tournament_id, user_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS tournament_matches (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+                    round_number INTEGER NOT NULL,
+                    match_index INTEGER NOT NULL,
+                    player1_id INTEGER NOT NULL,
+                    player2_id INTEGER,
+                    winner_id INTEGER,
+                    thread_id INTEGER,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                );
+
+                CREATE TABLE IF NOT EXISTS matchmaking_queue (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    format_name TEXT NOT NULL DEFAULT '1v1',
+                    joined_at REAL NOT NULL,
+                    PRIMARY KEY (guild_id, user_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS debate_archives (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    debate_id INTEGER,
+                    topic TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'open-topics',
+                    format_name TEXT NOT NULL DEFAULT 'Oxford',
+                    summary TEXT NOT NULL DEFAULT '',
+                    winner_side TEXT NOT NULL DEFAULT 'draw',
+                    channel_id INTEGER,
+                    thread_id INTEGER,
+                    archived_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_preferences (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    dm_reminders INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (guild_id, user_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS polls (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     guild_id INTEGER NOT NULL,
@@ -2041,3 +2190,372 @@ class Database:
                 (time.time(), channel_id),
             )
             await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Topics, Search Cache/Budget, Schedules
+    # ------------------------------------------------------------------
+
+    async def save_topic_history(
+        self,
+        *,
+        guild_id: int,
+        category: str,
+        motion: str,
+        difficulty: str = "intermediate",
+        format_name: str = "Oxford",
+        background: str = "",
+        args_for: list[str] | None = None,
+        args_against: list[str] | None = None,
+        key_terms: list[str] | None = None,
+        sources: list[dict[str, Any]] | None = None,
+        is_live: bool = False,
+        sensitive: bool = False,
+        source_type: str = "random",
+    ) -> int:
+        async with self._lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO topics_history (
+                    guild_id, category, motion, difficulty, format_name, background,
+                    args_for_json, args_against_json, key_terms_json, sources_json,
+                    is_live, sensitive, source_type, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    guild_id,
+                    category,
+                    motion,
+                    difficulty,
+                    format_name,
+                    background,
+                    json.dumps(args_for or []),
+                    json.dumps(args_against or []),
+                    json.dumps(key_terms or []),
+                    json.dumps(sources or []),
+                    int(is_live),
+                    int(sensitive),
+                    source_type,
+                    time.time(),
+                ),
+            )
+            await self.conn.commit()
+            return cur.lastrowid  # type: ignore[return-value]
+
+    async def get_recent_motions(self, guild_id: int, limit: int = 30) -> list[str]:
+        cur = await self.conn.execute(
+            "SELECT motion FROM topics_history WHERE guild_id = ? ORDER BY id DESC LIMIT ?",
+            (guild_id, limit),
+        )
+        return [r["motion"] for r in await cur.fetchall()]
+
+    async def get_topic_history_rows(self, guild_id: int, limit: int = 15) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT * FROM topics_history WHERE guild_id = ? ORDER BY id DESC LIMIT ?",
+            (guild_id, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def get_topic_by_id(self, topic_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute("SELECT * FROM topics_history WHERE id = ?", (topic_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def create_topic_suggestion(
+        self, guild_id: int, author_id: int, category: str, motion: str, reason: str
+    ) -> int:
+        async with self._lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO topic_suggestions (guild_id, author_id, category, motion, reason, status, created_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (guild_id, author_id, category, motion, reason, time.time()),
+            )
+            await self.conn.commit()
+            return cur.lastrowid  # type: ignore[return-value]
+
+    async def update_topic_suggestion(
+        self, suggestion_id: int, status: str, reviewer_id: int
+    ) -> dict[str, Any] | None:
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE topic_suggestions SET status = ?, reviewer_id = ? WHERE id = ?",
+                (status, reviewer_id, suggestion_id),
+            )
+            await self.conn.commit()
+            cur = await self.conn.execute(
+                "SELECT * FROM topic_suggestions WHERE id = ?", (suggestion_id,)
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_topic_schedule(self, guild_id: int, schedule_kind: str) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM topic_schedules WHERE guild_id = ? AND schedule_kind = ?",
+            (guild_id, schedule_kind),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def upsert_topic_schedule(
+        self,
+        *,
+        guild_id: int,
+        schedule_kind: str,
+        last_period_key: str,
+        message_id: int,
+        channel_id: int,
+        thread_ids: dict[str, int] | None = None,
+        archived: bool = False,
+    ) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                """
+                INSERT INTO topic_schedules (
+                    guild_id, schedule_kind, last_period_key, message_id, channel_id,
+                    thread_ids_json, archived, posted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, schedule_kind) DO UPDATE SET
+                    last_period_key = excluded.last_period_key,
+                    message_id = excluded.message_id,
+                    channel_id = excluded.channel_id,
+                    thread_ids_json = excluded.thread_ids_json,
+                    archived = excluded.archived,
+                    posted_at = excluded.posted_at
+                """,
+                (
+                    guild_id,
+                    schedule_kind,
+                    last_period_key,
+                    message_id,
+                    channel_id,
+                    json.dumps(thread_ids or {}),
+                    int(archived),
+                    time.time(),
+                ),
+            )
+            await self.conn.commit()
+
+    async def get_search_cache(self, cache_key: str, max_age_seconds: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT response_json, created_at FROM search_cache WHERE cache_key = ?",
+            (cache_key,),
+        )
+        row = await cur.fetchone()
+        if not row or (time.time() - row["created_at"]) > max_age_seconds:
+            return None
+        return json.loads(row["response_json"])
+
+    async def set_search_cache(self, cache_key: str, payload: dict[str, Any]) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                """
+                INSERT INTO search_cache (cache_key, response_json, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    response_json = excluded.response_json,
+                    created_at = excluded.created_at
+                """,
+                (cache_key, json.dumps(payload), time.time()),
+            )
+            await self.conn.commit()
+
+    async def check_and_consume_search_budget(
+        self,
+        *,
+        user_id: int,
+        period_month: str,
+        today_str: str,
+        cooldown_seconds: int,
+        daily_cap: int,
+        global_monthly_budget: int,
+        is_scheduled: bool = False,
+    ) -> tuple[bool, str]:
+        now = time.time()
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT COALESCE(SUM(monthly_total), 0) AS total FROM search_usage WHERE period_month = ?",
+                (period_month,),
+            )
+            global_total = (await cur.fetchone())["total"]
+
+            if not is_scheduled:
+                # Reserve 50 credits for scheduled daily/weekly posts
+                effective_member_cap = max(1, global_monthly_budget - 50)
+                if global_total >= effective_member_cap:
+                    return False, "Monthly member web-search budget reached; using AI knowledge."
+
+                cur = await self.conn.execute(
+                    "SELECT * FROM search_usage WHERE period_month = ? AND user_id = ?",
+                    (period_month, user_id),
+                )
+                row = await cur.fetchone()
+                if row:
+                    if cooldown_seconds > 0 and (now - row["last_search_at"]) < cooldown_seconds:
+                        wait_s = int(cooldown_seconds - (now - row["last_search_at"])) + 1
+                        return False, f"Search cooldown active ({wait_s}s remaining)."
+                    day_cnt = row["daily_count"] if row["daily_date"] == today_str else 0
+                    if day_cnt >= daily_cap:
+                        return False, f"Daily web-search limit ({daily_cap}/day) reached."
+
+            await self.conn.execute(
+                """
+                INSERT INTO search_usage (period_month, user_id, last_search_at, daily_date, daily_count, monthly_total)
+                VALUES (?, ?, ?, ?, 1, 1)
+                ON CONFLICT(period_month, user_id) DO UPDATE SET
+                    last_search_at = excluded.last_search_at,
+                    daily_count = CASE
+                        WHEN search_usage.daily_date = excluded.daily_date THEN search_usage.daily_count + 1
+                        ELSE 1
+                    END,
+                    daily_date = excluded.daily_date,
+                    monthly_total = search_usage.monthly_total + 1
+                """,
+                (period_month, user_id, now, today_str),
+            )
+            await self.conn.commit()
+            return True, "OK"
+
+    # ------------------------------------------------------------------
+    # Timers, Ballots, Tournaments, Matchmaking & Archives
+    # ------------------------------------------------------------------
+
+    async def create_or_update_timer(
+        self,
+        *,
+        guild_id: int,
+        channel_id: int,
+        message_id: int | None,
+        format_name: str,
+        phase_name: str,
+        seconds_left: int,
+        paused: bool = False,
+        side: str = "For",
+    ) -> dict[str, Any]:
+        now = time.time()
+        ends_at = None if paused else now + seconds_left
+        async with self._lock:
+            await self.conn.execute("DELETE FROM debate_timers WHERE channel_id = ?", (channel_id,))
+            cur = await self.conn.execute(
+                """
+                INSERT INTO debate_timers (
+                    guild_id, channel_id, message_id, format_name, phase_name,
+                    seconds_left, paused, side, ends_at, warned_30, warned_10, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                """,
+                (guild_id, channel_id, message_id, format_name, phase_name, seconds_left, int(paused), side, ends_at, now),
+            )
+            tid = cur.lastrowid
+            await self.conn.commit()
+            cur = await self.conn.execute("SELECT * FROM debate_timers WHERE id = ?", (tid,))
+            return dict(await cur.fetchone())
+
+    async def get_timer_by_channel(self, channel_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute("SELECT * FROM debate_timers WHERE channel_id = ?", (channel_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def list_active_timers(self) -> list[dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM debate_timers WHERE paused = 0")
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def delete_timer(self, timer_id: int) -> None:
+        async with self._lock:
+            await self.conn.execute("DELETE FROM debate_timers WHERE id = ?", (timer_id,))
+            await self.conn.commit()
+
+    async def save_judge_ballot(
+        self, debate_id: int, judge_id: int, for_score: int, against_score: int, winner_side: str, feedback: str
+    ) -> int:
+        async with self._lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO judge_ballots (debate_id, judge_id, for_score, against_score, winner_side, feedback, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (debate_id, judge_id, for_score, against_score, winner_side, feedback, time.time()),
+            )
+            await self.conn.commit()
+            return cur.lastrowid  # type: ignore[return-value]
+
+    async def create_tournament(
+        self, guild_id: int, name: str, format_type: str, debate_format: str
+    ) -> dict[str, Any]:
+        async with self._lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO tournaments (guild_id, name, format_type, debate_format, status, current_round, created_at)
+                VALUES (?, ?, ?, ?, 'open', 0, ?)
+                """,
+                (guild_id, name, format_type, debate_format, time.time()),
+            )
+            tid = cur.lastrowid
+            await self.conn.commit()
+            cur = await self.conn.execute("SELECT * FROM tournaments WHERE id = ?", (tid,))
+            return dict(await cur.fetchone())
+
+    async def get_active_tournament(self, guild_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM tournaments WHERE guild_id = ? AND status IN ('open', 'active') ORDER BY id DESC LIMIT 1",
+            (guild_id,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def save_debate_archive(
+        self,
+        *,
+        guild_id: int,
+        debate_id: int | None,
+        topic: str,
+        category: str,
+        format_name: str,
+        summary: str,
+        winner_side: str,
+        channel_id: int | None,
+        thread_id: int | None,
+    ) -> int:
+        async with self._lock:
+            cur = await self.conn.execute(
+                """
+                INSERT INTO debate_archives (
+                    guild_id, debate_id, topic, category, format_name, summary,
+                    winner_side, channel_id, thread_id, archived_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (guild_id, debate_id, topic, category, format_name, summary, winner_side, channel_id, thread_id, time.time()),
+            )
+            await self.conn.commit()
+            return cur.lastrowid  # type: ignore[return-value]
+
+    async def search_archives(self, guild_id: int, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        like = f"%{query}%"
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM debate_archives
+            WHERE guild_id = ? AND (topic LIKE ? OR category LIKE ? OR summary LIKE ?)
+            ORDER BY archived_at DESC LIMIT ?
+            """,
+            (guild_id, like, like, like, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def set_dm_reminders(self, guild_id: int, user_id: int, enabled: bool) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                """
+                INSERT INTO user_preferences (guild_id, user_id, dm_reminders)
+                VALUES (?, ?, ?)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET dm_reminders = excluded.dm_reminders
+                """,
+                (guild_id, user_id, int(enabled)),
+            )
+            await self.conn.commit()
+
+    async def get_dm_reminders(self, guild_id: int, user_id: int) -> bool:
+        cur = await self.conn.execute(
+            "SELECT dm_reminders FROM user_preferences WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        row = await cur.fetchone()
+        return bool(row["dm_reminders"]) if row else True

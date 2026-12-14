@@ -29,13 +29,28 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - `/channels blueprint` — Interactive category browser showing channel types, limits, and permission policies.
 - `/channels lock` & `/channels unlock` — Lock/unlock channels with persistent toggle buttons.
 
-### 🛡️ Moderation & Groq AI Moderation (`/mod`, `/aimod`)
+### 🛡️ Moderation & Groq AI Moderation (`/mod`, `/aimod`, `/mute`, `/unmute`)
 - **Context-Aware Groq AI Moderation:** Automatically inspects server messages, replies, edits, Discord Forum posts/titles, uploaded images, animated GIFs/stickers, custom emojis, and embedded media using `openai/gpt-oss-120b` (text/reasoning), `openai/gpt-oss-safeguard-20b` (fallback/safety), and `qwen/qwen3.8-27b` (vision).
-- **Debate-Safe Policy:** Distinguishes discussing, quoting, condemning, or debating sensitive topics (war, racism, crime, sexual violence, hypotheticals) from genuine harassment, threats, and abuse. Low-confidence or ambiguous cases escalate to `#mod-log` with **Warn / Delete & Warn / Apply Muted Role / Dismiss** buttons.
-- **Automated Escalation:** Persistent SQLite punishment tracking where **3 active warnings = a 24-hour role-based mute** (resetting the active warning cycle while keeping full history) and **3 completed mutes = 1 server ban**, with automatic DM notifications and rich `#mod-log` embeds. The bot saves and removes the member's roles while muted, then restores them automatically after 24 hours; `/unmute` restores them sooner.
-- `/mute add` assigns the Muted role, `/mute config` hides all current categories and channels from it, and `/unmute` removes it and restores saved roles.
-- `/aimod status`, `/aimod config`, `/aimod scan_history`, `/aimod test` — Manage models, sensitivity, thresholds, channel history seeding, and dry-run testing.
-- `/mod purge`, `/mod timeout` (with **Lift Timeout 🔓**), `/mod warn` & `/mod warnings` (with **Clear Warnings 🧹**), `/mod history`, and `/mod slowmode` (with **Reset Slowmode ⚡**).
+- **Debate-Safe Policy & Separate Log Routing:** Distinguishes discussing, quoting, condemning, or debating sensitive topics from genuine harassment, threats, and abuse. Routes events to dedicated channels (`mod log`, `warnings and deletions`, `mutes and bans`, `media mod logs`, `ai escalations`, `mod actions log`, `bot logs`) with 10s delayed deletion for confirmed serious text violations and immediate deletion for explicit visuals.
+- **English-Only & Server Promotion Enforcement:** Enforces English outside designated language spaces (`ADDITIONAL_LANGUAGE_FORUM_ID` and `ADDITIONAL_LANGUAGE_CHANNEL_IDS`). Runs a dedicated strict **Server Promotion** track (messages, edits, forum titles, threads, event descriptions, nicknames) with a one-time final warning on strike 1 and 24-hour role-based mutes on repeat offenses.
+- **Rolling Warning Window & Automated Escalation:** Warnings stay active for `WARNING_ACTIVE_MINUTES` (default 60 minutes) while keeping permanent history. **3 active warnings = 24-hour role-based mute** (`Muted` role, saving and restoring member roles), and **3 lifetime mutes = 1 server ban**, with short friendly DMs.
+- `/mute add`, `/mute config`, `/unmute`, `/aimod status|config|scan_history|test`, and `/mod purge|timeout|warn|warnings|history|slowmode`.
+
+### 🎫 Tickets & Community Panels (`/reportpanel`, `/supportpanel`, `/rulespanel`, `/guidepanel`)
+- `/reportpanel` & `/supportpanel` — Administrator panels with persistent **Report a Member** and **General Support** buttons opening private tickets inside `REPORT_CATEGORY_ID`, plus the **Report DM Advertising** user context-menu command.
+- `/rulespanel` — Posts the English-only rules in consecutive messages under 2000 characters and attaches a `✅` reaction.
+- `/guidepanel` — Posts non-pinging embeds with clickable channel/role mentions covering member channels and the 25 Guest Rooms (excluding staff channels).
+
+### 🎨 Rankings & Visual Image Cards (`/profile`, `/rank`, `/leaderboard`, `/achievements`, `/history`, `/stats`, `/season`)
+- Generates crisp Pillow PNG cards for `/profile`, `/rank`, `/leaderboard`, `/achievements`, `/history`, `/stats overview`, `/stats head-to-head`, and `/season info` using database-only progression ranks (`Newcomer` through `Grandmaster`) and earned achievements.
+
+### 🌍 Topics, Web Research & Scheduling (`/topic`)
+- `/topic random`, `/topic current`, `/topic research` (Tavily + Trafilatura with 6h caching, per-user cooldowns, and monthly budget caps), `/topic suggest` (staff approval queue), `/topic vote`, and `/topic history`.
+- Automatic **Daily (`00:00` UTC)** and **Weekly (`Monday 00:00` UTC)** topic posts with persistent thread buttons (`DailyTopicButton`, `WeeklyTopicButton`).
+
+### 🏟️ Debate Arena, Tournaments, AI Tools & Admin (`/timer`, `/poi`, `/judge`, `/audience`, `/ai`, `/tournament`, `/matchmaking`, `/practice`, `/setup`, `/settings`)
+- **Live Debate Tools:** `/timer`, `/poi`, `/judge`, `/audience vote`, `/archive`, and expanded `/debate` subcommands (`challenge`, `open`, `accept`, `decline`, `coinflip`, `info`, `cancel`, `forfeit`, `schedule`, `register`, `rematch`).
+- **AI Debate Coach & Engagement:** `/ai` tools, `/changemymind`, `/devilsadvocate`, `/hottake`, `/fallacy daily`, `/trivia`, `/glossary`, `/resources`, `/formats`, `/practice`, `/matchmaking`, `/tournament`, `/setup`, and `/settings`.
 
 ### 🧰 Utilities (`/help`, `/ping`, `/serverinfo`, `/userinfo`, `/announce`, `/sync`)
 - Tabbed `/help` Center, refreshable `/ping`, inspectable `/serverinfo` and `/userinfo`, Modal-powered `/announce` with a persistent **Acknowledge 👍** counter button, and `/sync` for admins.

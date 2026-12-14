@@ -11,12 +11,14 @@ from discord import app_commands
 from discord.ext import commands
 
 from cogs.ai_moderation import EscalationReviewButton
+from cogs.arena import ChangeMyMindButton, TimerControlButton
 from cogs.channels import ChannelLockButton
 from cogs.debate import DebateActionButton
 from cogs.moderation import ModActionButton
 from cogs.polls import PollActionButton
 from cogs.roles import SelfRoleHubButton
 from cogs.tickets import TicketControlButton, TicketOpenButton
+from cogs.topics import DailyTopicButton, SuggestReviewButton, WeeklyTopicButton
 from cogs.utility import AckButton
 from config import Config, load_config
 from database import Database
@@ -32,6 +34,8 @@ EXTENSIONS = (
     "cogs.tickets",
     "cogs.panels",
     "cogs.rankings",
+    "cogs.topics",
+    "cogs.arena",
     "cogs.utility",
 )
 
@@ -63,6 +67,11 @@ class DebateBot(commands.Bot):
             ChannelLockButton,
             TicketOpenButton,
             TicketControlButton,
+            DailyTopicButton,
+            WeeklyTopicButton,
+            SuggestReviewButton,
+            TimerControlButton,
+            ChangeMyMindButton,
             AckButton,
         )
 

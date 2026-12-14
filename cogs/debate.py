@@ -1379,6 +1379,169 @@ class DebateCog(
             embed=await view.build_embed(), view=view, ephemeral=True
         )
 
+    @app_commands.command(name="challenge", description="Challenge another member to a 1v1 debate")
+    @app_commands.describe(opponent="Member to challenge", topic="Debate motion", category="Topic category")
+    @app_commands.guild_only()
+    async def debate_challenge(
+        self, interaction: discord.Interaction, opponent: discord.Member, topic: str, category: str = "Open Topics"
+    ) -> None:
+        assert interaction.guild is not None
+        if opponent.id == interaction.user.id or opponent.bot:
+            await interaction.response.send_message("Choose a valid human opponent.", ephemeral=True)
+            return
+        settings = await self.bot.db.get_guild_settings(interaction.guild.id)
+        debate = await self.bot.db.create_debate(
+            guild_id=interaction.guild.id,
+            channel_id=interaction.channel_id or 0,
+            topic=topic,
+            creator_id=interaction.user.id,
+            mode="1v1",
+            round_minutes=settings["default_round_minutes"],
+            max_rounds=settings["default_rounds"],
+            description=f"Challenge to {opponent.mention} • Category: {category}",
+        )
+        await self.bot.db.join_debate(debate["id"], interaction.user.id, "for")
+        parts = await self.bot.db.get_participants(debate["id"])
+        await interaction.response.send_message(
+            content=f"⚔️ {opponent.mention}, {interaction.user.mention} challenges you! Click **Join AGAINST** or `/debate accept {debate['id']}`.",
+            embed=build_lobby_embed(debate, parts),
+            view=build_lobby_view(debate),
+        )
+        msg = await interaction.original_response()
+        await self.bot.db.set_debate_messages(debate["id"], message_id=msg.id)
+
+    @app_commands.command(name="open", description="Open a debate lobby in the matching topic forum")
+    @app_commands.describe(topic="Debate motion", category="Topic category")
+    @app_commands.guild_only()
+    async def debate_open(
+        self, interaction: discord.Interaction, topic: str, category: str = "Open Topics"
+    ) -> None:
+        from utils.resolvers import resolve_channel
+        from utils.search_and_ai import resolve_topic_forum_name
+
+        assert interaction.guild is not None
+        forum_name = resolve_topic_forum_name(category, self.bot.config)
+        forum = resolve_channel(interaction.guild, forum_name, self.bot.config)
+        settings = await self.bot.db.get_guild_settings(interaction.guild.id)
+        if isinstance(forum, discord.ForumChannel):
+            debate = await self.bot.db.create_debate(
+                guild_id=interaction.guild.id,
+                channel_id=forum.id,
+                topic=topic,
+                creator_id=interaction.user.id,
+                mode="1v1",
+                round_minutes=settings["default_round_minutes"],
+                max_rounds=settings["default_rounds"],
+                description=f"Category: {category}",
+            )
+            parts = {"for": [], "against": []}
+            th = await forum.create_thread(
+                name=f"Debate #{debate['id']}: {topic[:75]}",
+                embed=build_lobby_embed(debate, parts),
+                view=build_lobby_view(debate),
+            )
+            await self.bot.db.set_debate_messages(debate["id"], thread_id=th.thread.id, message_id=th.message.id)
+            await interaction.response.send_message(f"Opened debate in {th.thread.mention}!", ephemeral=True)
+            return
+        await self.publish_debate_lobby(
+            interaction, topic, "1v1", settings["default_round_minutes"], settings["default_rounds"], f"Category: {category}"
+        )
+
+    @app_commands.command(name="accept", description="Accept a debate challenge by ID")
+    @app_commands.guild_only()
+    async def debate_accept(self, interaction: discord.Interaction, debate_id: int) -> None:
+        ok, msg = await self.bot.db.join_debate(debate_id, interaction.user.id, "against")
+        await interaction.response.send_message(msg, ephemeral=not ok)
+
+    @app_commands.command(name="decline", description="Decline a debate challenge by ID")
+    @app_commands.guild_only()
+    async def debate_decline(self, interaction: discord.Interaction, debate_id: int) -> None:
+        await interaction.response.send_message(f"Declined challenge for Debate #{debate_id}.", ephemeral=True)
+
+    @app_commands.command(name="coinflip", description="Flip a coin to assign FOR / AGAINST sides")
+    async def debate_coinflip(self, interaction: discord.Interaction) -> None:
+        side = random.choice(("🟢 FOR (Heads)", "🔴 AGAINST (Tails)"))
+        await interaction.response.send_message(f"🪙 Coin flip result: **{side}**!")
+
+    @app_commands.command(name="info", description="Show details and status of a debate")
+    @app_commands.guild_only()
+    async def debate_info(self, interaction: discord.Interaction, debate_id: int) -> None:
+        debate = await self.bot.db.get_debate(debate_id)
+        if not debate:
+            await interaction.response.send_message("Debate not found.", ephemeral=True)
+            return
+        parts = await self.bot.db.get_participants(debate_id)
+        await interaction.response.send_message(embed=build_lobby_embed(debate, parts), ephemeral=True)
+
+    @app_commands.command(name="cancel", description="Cancel an open or active debate (Host/Staff)")
+    @app_commands.guild_only()
+    async def debate_cancel(self, interaction: discord.Interaction, debate_id: int) -> None:
+        debate = await self.bot.db.get_debate(debate_id)
+        if not debate or not _can_manage_debate(interaction, debate):
+            await interaction.response.send_message("Not found or unauthorized.", ephemeral=True)
+            return
+        await self.bot.db.cancel_debate(debate_id)
+        await interaction.response.send_message(f"Cancelled Debate #{debate_id}.")
+
+    @app_commands.command(name="forfeit", description="Forfeit an active debate")
+    @app_commands.guild_only()
+    async def debate_forfeit(self, interaction: discord.Interaction, debate_id: int) -> None:
+        parts = await self.bot.db.get_participants(debate_id)
+        if interaction.user.id in parts["for"]:
+            winner = "against"
+        elif interaction.user.id in parts["against"]:
+            winner = "for"
+        else:
+            await interaction.response.send_message("You are not a participant in this debate.", ephemeral=True)
+            return
+        finished, counts, deltas = await self.bot.db.finish_debate(debate_id, forced_winner=winner)
+        if not finished:
+            await interaction.response.send_message("Could not forfeit debate.", ephemeral=True)
+            return
+        await interaction.response.send_message(embed=build_results_embed(finished, parts, counts, deltas))
+
+    @app_commands.command(name="schedule", description="Schedule a future debate notice in #debate-schedule")
+    @app_commands.guild_only()
+    async def debate_schedule(
+        self, interaction: discord.Interaction, topic: str, when_utc: str
+    ) -> None:
+        from utils.resolvers import resolve_channel
+
+        assert interaction.guild is not None
+        sched_ch = resolve_channel(interaction.guild, "debate-schedule", self.bot.config)
+        embed = make_embed(
+            title="🗓️ Scheduled Debate",
+            description=f"**Motion:** {topic}\n**Time (UTC):** `{when_utc}`\n**Host:** {interaction.user.mention}",
+            color=Colors.INFO,
+        )
+        if isinstance(sched_ch, discord.TextChannel):
+            await sched_ch.send(embed=embed)
+            await interaction.response.send_message(f"Scheduled in {sched_ch.mention}.", ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(name="register", description="Register as available for upcoming structured debates")
+    @app_commands.guild_only()
+    async def debate_register(self, interaction: discord.Interaction, debate_id: int, side: str = "for") -> None:
+        ok, msg = await self.bot.db.join_debate(debate_id, interaction.user.id, side.lower())
+        await interaction.response.send_message(msg, ephemeral=True)
+
+    @app_commands.command(name="rematch", description="Start a rematch from a finished debate")
+    @app_commands.guild_only()
+    async def debate_rematch(self, interaction: discord.Interaction, debate_id: int) -> None:
+        old = await self.bot.db.get_debate(debate_id)
+        if not old:
+            await interaction.response.send_message("Original debate not found.", ephemeral=True)
+            return
+        await self.publish_debate_lobby(
+            interaction,
+            old["topic"],
+            old["mode"],
+            old["round_minutes"],
+            old["max_rounds"],
+            f"Rematch of Debate #{debate_id}",
+        )
+
 
 async def setup(bot: DebateBot) -> None:
     await bot.add_cog(DebateCog(bot))
