@@ -113,9 +113,8 @@ class GuideCog(commands.Cog):
     @app_commands.guild_only()
     async def guidepanel_cmd(self, interaction: discord.Interaction) -> None:
         assert interaction.guild is not None
-        channel_id = self.bot.config.server_guide_channel_id
-        channel = interaction.guild.get_channel(channel_id) if channel_id else None
-        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+        channel = await self._guide_channel(interaction.guild)
+        if channel is None:
             await interaction.response.send_message(
                 "The configured server-guide channel is unavailable.", ephemeral=True
             )
@@ -123,12 +122,17 @@ class GuideCog(commands.Cog):
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            await self.sync_guide(interaction.guild)
+            synced = await self.sync_guide(interaction.guild)
         except Exception:
             log.exception("Could not publish the server guide in guild %s", interaction.guild.id)
             await interaction.followup.send(
                 "I couldn't publish the server guide. Check my channel permissions and try again.",
                 ephemeral=True,
+            )
+            return
+        if not synced:
+            await interaction.followup.send(
+                "I couldn't find the configured server-guide channel.", ephemeral=True
             )
             return
         await interaction.followup.send(
@@ -141,11 +145,55 @@ class GuideCog(commands.Cog):
             if guild.id in self._synced_guilds:
                 continue
             try:
-                await self.sync_guide(guild)
-                self._synced_guilds.add(guild.id)
+                if await self.sync_guide(guild):
+                    self._synced_guilds.add(guild.id)
             except Exception:
                 # A missing file, channel, or permission issue must not stop startup.
                 log.exception("Could not synchronize the server guide in guild %s", guild.id)
+
+    async def _guide_channel(
+        self, guild: discord.Guild
+    ) -> discord.TextChannel | discord.Thread | None:
+        channel_id = self.bot.config.server_guide_channel_id
+        channel = guild.get_channel(channel_id) if channel_id else None
+        if isinstance(channel, (discord.TextChannel, discord.Thread)):
+            return channel
+
+        if channel_id:
+            try:
+                fetched = await self.bot.fetch_channel(channel_id)
+            except discord.HTTPException as exc:
+                log.warning(
+                    "Could not fetch configured server-guide channel ID %s in guild %s (%s)",
+                    channel_id,
+                    guild.id,
+                    type(exc).__name__,
+                )
+            else:
+                fetched_guild = getattr(fetched, "guild", None)
+                if (
+                    isinstance(fetched, (discord.TextChannel, discord.Thread))
+                    and fetched_guild is not None
+                    and fetched_guild.id == guild.id
+                ):
+                    return fetched
+
+        resolved = self._channel(guild, "server-guide")
+        if isinstance(resolved, (discord.TextChannel, discord.Thread)):
+            log.info(
+                "Resolved server-guide channel by name in guild %s (configured ID: %s, resolved ID: %s)",
+                guild.id,
+                channel_id,
+                resolved.id,
+            )
+            return resolved
+
+        log.warning(
+            "Server guide channel is unavailable in guild %s (configured ID: %s)",
+            guild.id,
+            channel_id,
+        )
+        return None
 
     def _channel(self, guild: discord.Guild, token: str) -> discord.abc.GuildChannel | None:
         key = token.strip().casefold()
@@ -195,12 +243,10 @@ class GuideCog(commands.Cog):
 
         return _TOKEN_RE.sub(replace, source)
 
-    async def sync_guide(self, guild: discord.Guild) -> None:
-        channel_id = self.bot.config.server_guide_channel_id
-        channel = guild.get_channel(channel_id) if channel_id else None
-        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
-            log.warning("Server guide channel is unavailable in guild %s", guild.id)
-            return
+    async def sync_guide(self, guild: discord.Guild) -> bool:
+        channel = await self._guide_channel(guild)
+        if channel is None:
+            return False
         path = Path(__file__).resolve().parent.parent / "content" / "server_guide.md"
         resolved = self._resolve(guild, path.read_text(encoding="utf-8"))
         chunks = _chunks(resolved)
@@ -258,6 +304,7 @@ class GuideCog(commands.Cog):
             except discord.HTTPException:
                 log.warning("Could not remove extra guide message %s", extra.id)
         await self.bot.db.save_guide_messages(guild.id, channel.id, persisted)
+        return True
 
     async def _find_legacy_guide_messages(
         self, channel: discord.TextChannel | discord.Thread
