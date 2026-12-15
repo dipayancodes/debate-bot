@@ -94,16 +94,26 @@ class Config:
     groq_api_key: str = ""
     groq_text_model: str = "openai/gpt-oss-120b"
     groq_safety_model: str = "openai/gpt-oss-safeguard-20b"
-    groq_vision_model: str = "qwen/qwen3.8-27b"
     ai_api_key: str = ""
     ai_model: str = ""
     tavily_api_key: str = ""
 
-    # Tickets & Guest Rooms
+    # Tickets, Guest Rooms & Personal Voice Rooms
     report_category_id: int | None = None
     guest_rooms_category_id: int | None = None
+    create_room_hub_channel_id: int | None = None
+    create_room_category_id: int | None = None
 
     # Role IDs (None = fall back to role name lookup)
+    muted_role_id: int | None = None
+    newcomer_role_id: int | None = None
+    debater_role_id: int | None = None
+    advocate_role_id: int | None = None
+    orator_role_id: int | None = None
+    rhetorician_role_id: int | None = None
+    strategist_role_id: int | None = None
+    veteran_role_id: int | None = None
+    grandmaster_role_id: int | None = None
     administrator_role_id: int | None = None
     head_moderator_role_id: int | None = None
     moderator_role_id: int | None = None
@@ -144,12 +154,17 @@ class Config:
     deletion_log_channel_id: int | None = None
     mute_log_channel_id: int | None = None
     ban_log_channel_id: int | None = None
-    visual_mod_log_channel_id: int | None = None
     language_mod_log_channel_id: int | None = None
     ai_review_log_channel_id: int | None = None
     promotion_log_channel_id: int | None = None
     mod_actions_log_channel_id: int | None = None
     bot_log_channel_id: int | None = None
+
+    # Ranks, Welcome & Server Guide Channels
+    rank_excluded_channel_ids: tuple[int, ...] = ()
+    member_milestones_channel_id: int | None = None
+    welcome_channel_id: int | None = None
+    server_guide_channel_id: int | None = None
 
     # English-only & Exemptions
     english_only_enabled: bool = True
@@ -165,10 +180,6 @@ class Config:
     text_violation_delete_delay_seconds: int = 10
     warning_active_minutes: int = 60
     warnings_before_mute: int = 3
-    mutes_before_ban: int = 3
-    mute_duration_rules: str = ""
-    first_mute_duration_hours: int = 24
-    max_mute_duration_hours: int = 48
     moderation_confidence_threshold: float = 0.85
     ai_context_window_messages: int = 20
 
@@ -177,8 +188,6 @@ class Config:
     own_server_invite_codes: tuple[str, ...] = ()
     promotion_exempt_channel_ids: tuple[int, ...] = ()
     promotion_exempt_category_ids: tuple[int, ...] = ()
-    promotion_mute_duration_hours: int = 48
-    promotion_strike_reset_days: int | None = None
     promotion_scan_nicknames: bool = True
     promotion_scan_custom_status: bool = False
 
@@ -278,22 +287,6 @@ def load_config(env_file: str | Path | None = None) -> Config:
         os.getenv("GROQ_TEXT_MODEL") or os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b"
     ).strip() or "openai/gpt-oss-120b"
 
-    warnings_for_mute = max(
-        1,
-        _parse_int(
-            os.getenv("WARNINGS_FOR_MUTE") or os.getenv("WARNINGS_BEFORE_MUTE"),
-            3,
-            "WARNINGS_FOR_MUTE",
-        ),
-    )
-    mutes_for_ban = max(
-        1,
-        _parse_int(
-            os.getenv("MUTES_FOR_BAN") or os.getenv("MUTES_BEFORE_BAN"),
-            3,
-            "MUTES_FOR_BAN",
-        ),
-    )
     context_window = max(
         5,
         min(
@@ -330,16 +323,33 @@ def load_config(env_file: str | Path | None = None) -> Config:
             os.getenv("GROQ_SAFETY_MODEL", "openai/gpt-oss-safeguard-20b").strip()
             or "openai/gpt-oss-safeguard-20b"
         ),
-        groq_vision_model=(
-            os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b").strip()
-            or "qwen/qwen3.8-27b"
-        ),
         ai_api_key=os.getenv("AI_API_KEY", "").strip(),
         ai_model=os.getenv("AI_MODEL", "").strip(),
         tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
         report_category_id=_parse_opt_int(os.getenv("REPORT_CATEGORY_ID"), "REPORT_CATEGORY_ID"),
         guest_rooms_category_id=_parse_opt_int(
             os.getenv("GUEST_ROOMS_CATEGORY_ID"), "GUEST_ROOMS_CATEGORY_ID"
+        ),
+        create_room_hub_channel_id=_parse_opt_int(
+            os.getenv("CREATE_ROOM_HUB_CHANNEL_ID"), "CREATE_ROOM_HUB_CHANNEL_ID"
+        ),
+        create_room_category_id=_parse_opt_int(
+            os.getenv("CREATE_ROOM_CATEGORY_ID"), "CREATE_ROOM_CATEGORY_ID"
+        ),
+        muted_role_id=_parse_opt_int(os.getenv("MUTED_ROLE_ID"), "MUTED_ROLE_ID"),
+        newcomer_role_id=_parse_opt_int(os.getenv("NEWCOMER_ROLE_ID"), "NEWCOMER_ROLE_ID"),
+        debater_role_id=_parse_opt_int(os.getenv("DEBATER_ROLE_ID"), "DEBATER_ROLE_ID"),
+        advocate_role_id=_parse_opt_int(os.getenv("ADVOCATE_ROLE_ID"), "ADVOCATE_ROLE_ID"),
+        orator_role_id=_parse_opt_int(os.getenv("ORATOR_ROLE_ID"), "ORATOR_ROLE_ID"),
+        rhetorician_role_id=_parse_opt_int(
+            os.getenv("RHETORICIAN_ROLE_ID"), "RHETORICIAN_ROLE_ID"
+        ),
+        strategist_role_id=_parse_opt_int(
+            os.getenv("STRATEGIST_ROLE_ID"), "STRATEGIST_ROLE_ID"
+        ),
+        veteran_role_id=_parse_opt_int(os.getenv("VETERAN_ROLE_ID"), "VETERAN_ROLE_ID"),
+        grandmaster_role_id=_parse_opt_int(
+            os.getenv("GRANDMASTER_ROLE_ID"), "GRANDMASTER_ROLE_ID"
         ),
         administrator_role_id=_parse_opt_int(
             os.getenv("ADMINISTRATOR_ROLE_ID"), "ADMINISTRATOR_ROLE_ID"
@@ -400,9 +410,6 @@ def load_config(env_file: str | Path | None = None) -> Config:
         ban_log_channel_id=_parse_opt_int(
             os.getenv("BAN_LOG_CHANNEL_ID"), "BAN_LOG_CHANNEL_ID"
         ),
-        visual_mod_log_channel_id=_parse_opt_int(
-            os.getenv("VISUAL_MOD_LOG_CHANNEL_ID"), "VISUAL_MOD_LOG_CHANNEL_ID"
-        ),
         language_mod_log_channel_id=_parse_opt_int(
             os.getenv("LANGUAGE_MOD_LOG_CHANNEL_ID"), "LANGUAGE_MOD_LOG_CHANNEL_ID"
         ),
@@ -418,6 +425,19 @@ def load_config(env_file: str | Path | None = None) -> Config:
         bot_log_channel_id=_parse_opt_int(
             os.getenv("BOT_LOG_CHANNEL_ID"), "BOT_LOG_CHANNEL_ID"
         ),
+        rank_excluded_channel_ids=_parse_int_tuple(
+            os.getenv("RANK_EXCLUDED_CHANNEL_IDS"), "RANK_EXCLUDED_CHANNEL_IDS"
+        ),
+        member_milestones_channel_id=_parse_opt_int(
+            os.getenv("MEMBER_MILESTONES_CHANNEL_ID"), "MEMBER_MILESTONES_CHANNEL_ID"
+        ),
+        welcome_channel_id=_parse_opt_int(
+            os.getenv("WELCOME_CHANNEL_ID"), "WELCOME_CHANNEL_ID"
+        ),
+        server_guide_channel_id=_parse_opt_int(
+            os.getenv("SERVER_GUIDE_CHANNEL_ID"), "SERVER_GUIDE_CHANNEL_ID"
+        )
+        or channel_ids.get("server-guide"),
         english_only_enabled=_parse_bool(os.getenv("ENGLISH_ONLY_ENABLED"), True),
         allowed_language_channel_ids=_parse_int_tuple(
             os.getenv("ALLOWED_LANGUAGE_CHANNEL_IDS"), "ALLOWED_LANGUAGE_CHANNEL_IDS"
@@ -444,25 +464,6 @@ def load_config(env_file: str | Path | None = None) -> Config:
                 "TEXT_VIOLATION_DELETE_DELAY_SECONDS",
             ),
         ),
-        warning_active_minutes=max(
-            1,
-            _parse_int(os.getenv("WARNING_ACTIVE_MINUTES"), 60, "WARNING_ACTIVE_MINUTES"),
-        ),
-        warnings_before_mute=warnings_for_mute,
-        mutes_before_ban=mutes_for_ban,
-        mute_duration_rules=os.getenv("MUTE_DURATION_RULES", "").strip(),
-        first_mute_duration_hours=max(
-            1,
-            _parse_int(
-                os.getenv("FIRST_MUTE_DURATION_HOURS"), 24, "FIRST_MUTE_DURATION_HOURS"
-            ),
-        ),
-        max_mute_duration_hours=max(
-            1,
-            _parse_int(
-                os.getenv("MAX_MUTE_DURATION_HOURS"), 48, "MAX_MUTE_DURATION_HOURS"
-            ),
-        ),
         moderation_confidence_threshold=min(
             1.0,
             max(
@@ -479,24 +480,18 @@ def load_config(env_file: str | Path | None = None) -> Config:
             os.getenv("PROMOTION_MODERATION_ENABLED"), True
         ),
         own_server_invite_codes=tuple(
-            c.lower() for c in _parse_str_tuple(os.getenv("OWN_SERVER_INVITE_CODES"))
+            dict.fromkeys(
+                [
+                    *(c.lower() for c in _parse_str_tuple(os.getenv("OWN_SERVER_INVITE_CODES"))),
+                    "jtvkfaesbh",
+                ]
+            )
         ),
         promotion_exempt_channel_ids=_parse_int_tuple(
             os.getenv("PROMOTION_EXEMPT_CHANNEL_IDS"), "PROMOTION_EXEMPT_CHANNEL_IDS"
         ),
         promotion_exempt_category_ids=_parse_int_tuple(
             os.getenv("PROMOTION_EXEMPT_CATEGORY_IDS"), "PROMOTION_EXEMPT_CATEGORY_IDS"
-        ),
-        promotion_mute_duration_hours=max(
-            1,
-            _parse_int(
-                os.getenv("PROMOTION_MUTE_DURATION_HOURS"),
-                48,
-                "PROMOTION_MUTE_DURATION_HOURS",
-            ),
-        ),
-        promotion_strike_reset_days=_parse_opt_int(
-            os.getenv("PROMOTION_STRIKE_RESET_DAYS"), "PROMOTION_STRIKE_RESET_DAYS"
         ),
         promotion_scan_nicknames=_parse_bool(os.getenv("PROMOTION_SCAN_NICKNAMES"), True),
         promotion_scan_custom_status=_parse_bool(

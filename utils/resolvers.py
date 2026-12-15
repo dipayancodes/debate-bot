@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from typing import TYPE_CHECKING
 
 import discord
@@ -13,12 +14,16 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("debate_bot.resolvers")
 
-_PREFIX_RE = re.compile(r"^[^\w#]+")
-
-
 def strip_channel_prefix(name: str) -> str:
     """Strip leading emojis and separator glyphs like '💬┊' from a channel name."""
-    cleaned = _PREFIX_RE.sub("", name or "").strip()
+    cleaned = name or ""
+    while cleaned and cleaned[0] != "#":
+        char = cleaned[0]
+        category = unicodedata.category(char)
+        if char.isalnum() and not category.startswith(("P", "S", "M")) and char != "ℹ":
+            break
+        cleaned = cleaned[1:]
+    cleaned = cleaned.strip()
     return cleaned.casefold()
 
 
@@ -42,6 +47,10 @@ def resolve_role(
     target = fallback_name.strip().casefold()
     for role in guild.roles:
         if not role.is_default() and role.name.casefold() == target:
+            return role
+    target = strip_channel_prefix(fallback_name)
+    for role in guild.roles:
+        if not role.is_default() and strip_channel_prefix(role.name) == target:
             return role
     log.warning("Could not resolve role '%s' (ID=%s) in guild %s", fallback_name, configured_id, guild.id)
     return None

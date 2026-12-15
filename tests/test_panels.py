@@ -1,4 +1,4 @@
-"""Tests for Phase 3: /rulespanel and /guidepanel content, chunking, and safety rules."""
+"""Tests for the numbered /rulespanel content and safety rules."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 import discord
 
-from cogs.panels import GUEST_ROOM_PAIRS, build_guide_embeds, build_rules_messages
+from cogs.panels import build_rules_messages
 from config import Config
 
 
@@ -40,29 +40,7 @@ def test_rules_messages_stay_under_2000_chars_and_match_policy() -> None:
 
     full_text = "\n".join(chunks)
     assert "NO SERVER PROMOTION" in full_text
-    assert "60 minutes" in full_text
+    assert "3 Active Warnings" not in full_text
+    assert "Discord timeout" not in full_text
     assert "<#1576308833784176841>" in full_text
     assert "react with ✅" in chunks[-1]
-
-
-def test_guide_embeds_cover_all_25_guest_rooms_and_exclude_staff() -> None:
-    guild, bot = _mock_guild_and_bot()
-    embeds = build_guide_embeds(guild, bot)
-    assert len(embeds) >= 6
-
-    combined = "\n".join(
-        f"{e.title}\n{e.description}" for e in embeds
-    )
-    for e in embeds:
-        assert len(e.description or "") <= 4096
-        assert e.footer.text == "Debate | English-only community"
-
-    # All 25 Guest Rooms & Specialist names must appear
-    assert len(GUEST_ROOM_PAIRS) == 25
-    for room, spec in GUEST_ROOM_PAIRS:
-        assert room in combined
-        assert spec in combined
-
-    # Staff-only channels must NEVER appear in member-facing guide
-    for staff_ch in ("staff-announcements", "moderator-chat", "judges-panel", "mod-log", "bot-logs", "staff-voice"):
-        assert staff_ch not in combined

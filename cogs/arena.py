@@ -264,7 +264,7 @@ class HotTakeView(discord.ui.View):
     async def depends_btn(self, i: discord.Interaction, _: discord.ui.Button) -> None:
         await self._vote(i, "depends")
 
-    @discord.ui.button(label="AI Summary", emoji="🤖", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="Summary", emoji="📝", style=discord.ButtonStyle.primary)
     async def ai_btn(self, i: discord.Interaction, _: discord.ui.Button) -> None:
         await i.response.defer(ephemeral=True)
         res = await run_ai_debate_tool(
@@ -310,7 +310,7 @@ class ArenaCog(commands.Cog):
     timer_group = app_commands.Group(name="timer", description="Manage live debate speech timers")
     judge_group = app_commands.Group(name="judge", description="Adjudication ballots, panels, and results")
     audience_group = app_commands.Group(name="audience", description="Audience voting commands")
-    ai_group = app_commands.Group(name="ai", description="AI debate coaching, factcheck, and analysis tools")
+    ai_group = app_commands.Group(name="debate-tools", description="Debate practice, coaching, and research tools")
     tournament_group = app_commands.Group(name="tournament", description="Manage debate tournaments")
     matchmaking_group = app_commands.Group(name="matchmaking", description="Find a debate opponent")
     practice_group = app_commands.Group(name="practice", description="Solo and partner debate practice")
@@ -556,27 +556,27 @@ class ArenaCog(commands.Cog):
             title=title,
             description=res["text"],
             color=Colors.PRIMARY,
-            footer="Live web sources" if res["is_live"] else "AI knowledge (not live)",
+            footer="Live web sources" if res["is_live"] else "Background reference (not live)",
         )
         if res["sources"]:
             embed.add_field(name="Sources", value="\n".join(res["sources"][:4]), inline=False)
         await interaction.followup.send(embed=embed)
 
-    @ai_group.command(name="practice", description="Spar against the AI debate opponent")
+    @ai_group.command(name="practice", description="Practice a debate against a responsive opponent")
     async def ai_practice(self, interaction: discord.Interaction, argument: str) -> None:
-        await self._run_ai_cmd(interaction, "practice", "🤖 AI Sparring Partner", argument)
+        await self._run_ai_cmd(interaction, "practice", "Debate Sparring Partner", argument)
 
-    @ai_group.command(name="coach", description="Get neutral AI debate coaching on your speech")
+    @ai_group.command(name="coach", description="Get neutral debate coaching on your speech")
     async def ai_coach(self, interaction: discord.Interaction, speech: str) -> None:
-        await self._run_ai_cmd(interaction, "coach", "🎓 AI Debate Coach", speech)
+        await self._run_ai_cmd(interaction, "coach", "🎓 Debate Coach", speech)
 
     @ai_group.command(name="fallacy-check", description="Check an argument for logical fallacies")
     async def ai_fallacy_check(self, interaction: discord.Interaction, argument: str) -> None:
         await self._run_ai_cmd(interaction, "fallacy-check", "🧠 Fallacy Analysis", argument)
 
-    @ai_group.command(name="factcheck", description="Fact-check a claim using Tavily web search & AI")
+    @ai_group.command(name="factcheck", description="Check a claim against current web sources")
     async def ai_factcheck(self, interaction: discord.Interaction, claim: str) -> None:
-        await self._run_ai_cmd(interaction, "factcheck", "🔎 AI Fact-Check", claim)
+        await self._run_ai_cmd(interaction, "factcheck", "🔎 Claim Check", claim)
 
     @ai_group.command(name="build", description="Build a balanced debate case outline")
     async def ai_build(self, interaction: discord.Interaction, motion: str) -> None:
@@ -930,7 +930,7 @@ class ArenaCog(commands.Cog):
             view=view,
         )
 
-    @app_commands.command(name="devilsadvocate", description="Have AI argue the opposite side of your position")
+    @app_commands.command(name="devilsadvocate", description="Explore the strongest case from the other side")
     async def devilsadvocate_cmd(self, interaction: discord.Interaction, position: str) -> None:
         await self._run_ai_cmd(interaction, "steelman", "😈 Devil's Advocate", position)
 
@@ -975,9 +975,9 @@ class ArenaCog(commands.Cog):
             embed=make_embed(
                 title="📚 Debate Learning Resources",
                 description=(
-                    "• Use `/ai explain-format <name>` for format guides\n"
-                    "• Use `/ai fallacy-check <text>` to test reasoning\n"
-                    "• Use `/ai factcheck <claim>` for web-sourced checks\n"
+                    "• Use `/formats` for debate format guides\n"
+                    "• Use `/debate-tools coach` for feedback on a speech\n"
+                    "• Use `/debate-tools factcheck` to compare a claim with web sources\n"
                     "• Use `/practice solo` or `/practice drill` anytime!"
                 ),
                 color=Colors.INFO,

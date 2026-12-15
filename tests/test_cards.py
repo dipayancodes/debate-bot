@@ -1,4 +1,4 @@
-"""Tests for Phase 4: PNG image cards, rating history, head-to-head, achievements, and rankings cog."""
+"""Tests for progression image cards, head-to-head records, achievements, and rankings cog."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from bot import EXTENSIONS, DebateBot
 from config import Config
 from database import Database
 from utils.image_cards import (
-    get_rank_tier,
     render_head_to_head_card_sync,
     render_leaderboard_card_sync,
     render_profile_card_sync,
@@ -37,15 +36,6 @@ def _sample_avatar_bytes() -> bytes:
     return buf.getvalue()
 
 
-def test_rank_tier_progression() -> None:
-    assert get_rank_tier(800)[0] == "Newcomer"
-    assert get_rank_tier(1000)[0] == "Debater"
-    assert get_rank_tier(1150)[0] == "Advocate"
-    assert get_rank_tier(1300)[0] == "Orator"
-    assert get_rank_tier(1450)[0] == "Rhetorician"
-    assert get_rank_tier(1600)[0] == "Strategist"
-    assert get_rank_tier(1800)[0] == "Veteran"
-    assert get_rank_tier(1950)[0] == "Grandmaster"
 
 
 def test_png_cards_render_valid_images() -> None:
@@ -66,7 +56,11 @@ def test_png_cards_render_valid_images() -> None:
             "debates_joined": 10,
             "provisional_matches": 10,
         },
-        rating_history=[1000, 1080, 1150, 1290, 1420],
+        debate_messages=14000,
+        progression_rank="Debater",
+        next_rank_name="Advocate",
+        next_rank_count=20000,
+        rank_progress=0.4,
         achievements=[{"title": "First Victory"}, {"title": "Silver Tongue"}],
     )
     assert profile_png.startswith(b"\x89PNG")
@@ -76,8 +70,8 @@ def test_png_cards_render_valid_images() -> None:
     lb_png = render_leaderboard_card_sync(
         title="DEBATE LEADERBOARD",
         entries=[
-            {"rank": 1, "name": "OratorAlice", "avatar_bytes": av, "elo": 1420, "wins": 7, "losses": 2, "draws": 1},
-            {"rank": 2, "name": "Bob", "avatar_bytes": None, "elo": 1100, "wins": 3, "losses": 2, "draws": 0},
+            {"rank": 1, "name": "OratorAlice", "avatar_bytes": av, "rank_name": "Advocate", "debate_messages": 14000, "wins": 7, "losses": 2, "draws": 1},
+            {"rank": 2, "name": "Bob", "avatar_bytes": None, "rank_name": "Newcomer", "debate_messages": 200, "wins": 3, "losses": 2, "draws": 0},
         ],
         page=0,
         total_pages=1,
@@ -87,10 +81,14 @@ def test_png_cards_render_valid_images() -> None:
     h2h_png = render_head_to_head_card_sync(
         name_a="Alice",
         avatar_a=av,
-        elo_a=1420,
+        rank_a="Advocate",
+        messages_a=14000,
+        progress_a=0.4,
         name_b="Bob",
         avatar_b=None,
-        elo_b=1100,
+        rank_b="Newcomer",
+        messages_b=200,
+        progress_b=0.02,
         h2h={"a_wins": 3, "b_wins": 1, "draws": 0, "total": 4},
     )
     assert h2h_png.startswith(b"\x89PNG")
@@ -104,7 +102,7 @@ def test_png_cards_render_valid_images() -> None:
 
 
 @pytest.mark.asyncio
-async def test_head_to_head_rating_history_and_achievements_in_db(db: Database) -> None:
+async def test_head_to_head_and_achievements_in_db(db: Database) -> None:
     d = await db.create_debate(
         guild_id=1, channel_id=2, topic="Test", creator_id=10, mode="1v1"
     )
@@ -117,9 +115,6 @@ async def test_head_to_head_rating_history_and_achievements_in_db(db: Database) 
 
     h2h = await db.get_head_to_head(1, 10, 20)
     assert h2h == {"a_wins": 1, "b_wins": 0, "draws": 0, "total": 1}
-
-    hist = await db.get_rating_history(1, 10)
-    assert len(hist) == 1 and hist[0] > 1000
 
     achs = await db.get_user_achievements(1, 10)
     assert any(a["code"] == "first_win" for a in achs)

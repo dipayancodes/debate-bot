@@ -52,7 +52,7 @@ def _check_button_cooldown(user_id: int, key: str, seconds: float = 5.0) -> bool
 
 
 def _build_topic_embed(data: dict[str, Any], category: str, *, title_prefix: str = "💡 Topic") -> discord.Embed:
-    live_tag = "🌐 Live Web Sources" if data.get("is_live") else "🧠 AI Knowledge (Not Live)"
+    live_tag = "🌐 Live Web Sources" if data.get("is_live") else "🧠 Background Reference (Not Live)"
     embed = make_embed(
         title=f"{title_prefix}: {data['motion'][:220]}",
         description=data.get("background", ""),
@@ -210,7 +210,7 @@ class DailyTopicButton(
             sources = json.loads(topic.get("sources_json") or "[]")
             if not sources:
                 await interaction.response.send_message(
-                    "No external web sources were attached (generated from AI knowledge).", ephemeral=True
+                    "No external web sources were attached; this response uses background reference material.", ephemeral=True
                 )
                 return
             lines = [f"• [{s.get('title', 'Source')}]({s['url']}) *(retrieved {s.get('date', '')})*" for s in sources]
@@ -287,7 +287,7 @@ class WeeklyTopicButton(
             sources = json.loads(topic.get("sources_json") or "[]")
             if not sources:
                 await interaction.response.send_message(
-                    "No external web sources were attached (generated from AI knowledge).", ephemeral=True
+                    "No external web sources were attached; this response uses background reference material.", ephemeral=True
                 )
                 return
             lines = [f"• [{s.get('title', 'Source')}]({s['url']}) *(retrieved {s.get('date', '')})*" for s in sources]
@@ -681,7 +681,7 @@ class TopicsCog(
             embed.add_field(name="Recommended Forum", value=forum_ch.mention, inline=False)
         await interaction.followup.send(embed=embed)
 
-    @app_commands.command(name="research", description="Research a debate topic using Tavily web search and AI")
+    @app_commands.command(name="research", description="Research a debate topic using current web sources")
     @app_commands.describe(topic="Topic or claim to research")
     @app_commands.guild_only()
     async def topic_research(
@@ -695,7 +695,7 @@ class TopicsCog(
             title=f"🔎 Topic Research: {topic[:120]}",
             description=res["text"],
             color=Colors.INFO,
-            footer="Live web sources" if res["is_live"] else "AI knowledge (not live)",
+            footer="Live web sources" if res["is_live"] else "Background reference (not live)",
         )
         if res["sources"]:
             embed.add_field(name="Sources", value="\n".join(res["sources"][:4]), inline=False)
@@ -731,7 +731,7 @@ class TopicsCog(
         msg = await interaction.original_response()
         await self.bot.db.set_poll_message(poll["id"], msg.id)
 
-    @app_commands.command(name="history", description="View recently generated and scheduled debate topics")
+    @app_commands.command(name="history", description="View recently posted and scheduled debate topics")
     @app_commands.guild_only()
     async def topic_history(self, interaction: discord.Interaction) -> None:
         assert interaction.guild_id is not None

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import time
 from typing import TYPE_CHECKING, Any
 
 import discord
 
 from utils.embeds import Colors, make_embed
-from utils.role_mutes import RoleMuteError, apply_role_mute
+from utils.role_mutes import RoleMuteError, apply_role_mute, get_muted_role
 
 if TYPE_CHECKING:
     from bot import DebateBot
@@ -43,7 +45,6 @@ async def resolve_log_channel(
         "deletion": cfg.deletion_log_channel_id,
         "mute": cfg.mute_log_channel_id,
         "ban": cfg.ban_log_channel_id,
-        "visual": cfg.visual_mod_log_channel_id,
         "language": cfg.language_mod_log_channel_id,
         "ai_review": cfg.ai_review_log_channel_id,
         "promotion": cfg.promotion_log_channel_id,
@@ -96,83 +97,133 @@ async def post_bot_log(
 async def send_warning_dm(
     member: discord.abc.User,
     *,
-    active_warnings: int,
-    warnings_before_mute: int,
-    dm_kind: str = "warning",
-    triggered_mute: bool = False,
-    mute_hours: int = 0,
+    bot: DebateBot | None = None,
+    guild_id: int | None = None,
+    reason: str = "",
+    message_source: str | None = None,
+    highlighted_message: str | None = None,
 ) -> bool:
-    """Send a short, friendly, professional moderation DM without internal AI details."""
-    if triggered_mute:
-        body = (
-            "You've received the server's Muted role due to repeated rule violations. "
-            "Your previous roles were saved and can be restored by a moderator with `/unmute`."
-        )
-    elif dm_kind == "visual":
-        body = (
-            "Hey! Your recent image was removed because it violated the server's "
-            f"visual-content rules. Warning: {active_warnings}/{warnings_before_mute}."
-        )
-    elif dm_kind == "language":
-        body = (
-            "Hey! Please use English when chatting outside the designated language channels. "
-            f"Your message has been removed. Warning: {active_warnings}/{warnings_before_mute}."
-        )
-    else:
-        body = (
-            "Hey! You've received a warning for your recent message. "
-            f"Please keep the server rules in mind. Warning: {active_warnings}/{warnings_before_mute}."
-        )
-
-    try:
-        await member.send(body)
-        return True
-    except discord.HTTPException:
-        return False
+    """Send the fixed warning format with a fresh, short explanation."""
+    explanation = await _member_explanation(bot, "warning", reason)
+    highlighted_message = _safe_highlight(highlighted_message)
+    lines = [
+        "Hello,",
+        "",
+        "You have been warned for violating the server rules.",
+        explanation,
+    ]
+    if message_source:
+        lines.extend(["", f"Message Source: {message_source}"])
+    if highlighted_message:
+        lines.extend(["", "Highlighted Message:", *[f"> {line}" for line in highlighted_message.splitlines()]])
+    lines.extend(
+        [
+            "",
+            "Please be careful going forward. Repeated violations can lead to stricter moderation action, including removal from the server.",
+        ]
+    )
+    return await _send_dm(member, "\n".join(lines))
 
 
-async def send_ban_dm(member: discord.abc.User) -> bool:
-    """Send a short, friendly ban notification DM."""
-    body = "Your account has been banned from the server due to repeated moderation violations."
-    try:
-        await member.send(body)
-        return True
-    except discord.HTTPException:
-        return False
-
-
-async def send_role_mute_dm(member: discord.abc.User) -> bool:
-    """Send the requested minimal mute notice without disclosing moderation details."""
-    body = "You've been muted."
-    try:
-        await member.send(body)
-        return True
-    except discord.HTTPException:
-        return False
-
-
-async def send_promotion_dm(
+async def send_role_mute_dm(
     member: discord.abc.User,
     *,
-    is_mute: bool,
-    mute_hours: int = 48,
+    bot: DebateBot | None = None,
+    reason: str = "",
+    message_source: str | None = None,
+    highlighted_message: str | None = None,
 ) -> bool:
-    """Send a short, friendly server-promotion DM."""
-    if is_mute:
-        body = (
-            "You've received the server's Muted role for promoting another server after a final warning. "
-            "Your saved roles can be restored by a moderator with `/unmute`."
-        )
-    else:
-        body = (
-            "Hey! Your message was removed because inviting people to other servers "
-            "isn't allowed here. This is your final warning."
-        )
+    """Send the fixed 24-hour mute format with no internal escalation details."""
+    explanation = await _member_explanation(bot, "mute", reason)
+    highlighted_message = _safe_highlight(highlighted_message)
+    lines = [
+        "Hello,",
+        "",
+        "You have been muted for violating the server rules.",
+        explanation,
+        "This mute lasts for 24 hours.",
+    ]
+    if message_source:
+        lines.extend(["", f"Message Source: {message_source}"])
+    if highlighted_message:
+        lines.extend(["", "Highlighted Message:", *[f"> {line}" for line in highlighted_message.splitlines()]])
+    lines.extend(
+        [
+            "",
+            "Please be careful going forward. Further violations can lead to longer restrictions or permanent removal from the server.",
+        ]
+    )
+    return await _send_dm(member, "\n".join(lines))
+
+
+async def send_ban_dm(
+    member: discord.abc.User,
+    *,
+    bot: DebateBot | None = None,
+    reason: str = "",
+    message_source: str | None = None,
+    highlighted_message: str | None = None,
+) -> bool:
+    """Send the fixed ban format before a bot-issued ban."""
+    explanation = await _member_explanation(bot, "ban", reason) if reason else "violating the server rules"
+    highlighted_message = _safe_highlight(highlighted_message)
+    lines = [
+        "Hello,",
+        "",
+        "You have been banned from the server for violating the server rules.",
+        "",
+        f"Reason: {explanation}",
+    ]
+    if message_source:
+        lines.extend(["", f"Message Source: {message_source}"])
+    if highlighted_message:
+        lines.extend(["", "Highlighted Message:", *[f"> {line}" for line in highlighted_message.splitlines()]])
+    lines.extend(
+        [
+            "",
+            "Appeal: If you believe this ban was issued incorrectly, you may join our appeal server here:",
+            "https://discord.gg/jTVKfAESBh",
+            "and submit an appeal for review.",
+        ]
+    )
+    return await _send_dm(member, "\n".join(lines))
+
+
+async def _member_explanation(bot: DebateBot | None, action: str, reason: str) -> str:
+    fallback = {
+        "warning": "Please keep your messages respectful and focused on the discussion.",
+        "mute": "A message in the server did not meet the community rules.",
+        "ban": "You were banned for violating the server rules.",
+    }.get(action, "Please follow the server rules going forward.")
+    writer = getattr(bot, "groq_moderator", None) if bot is not None else None
+    if writer is not None:
+        try:
+            generated = await writer.generate_member_explanation(action=action, reason=reason)
+            if generated:
+                return generated
+        except Exception:
+            log.exception("Could not write a member-facing moderation explanation")
+    return fallback
+
+
+async def _send_dm(member: discord.abc.User, body: str) -> bool:
     try:
         await member.send(body)
         return True
     except discord.HTTPException:
         return False
+
+
+def _safe_highlight(text: str | None) -> str | None:
+    if not text:
+        return None
+    neutralized = (
+        text.replace("@everyone", "@\u200beveryone")
+        .replace("@here", "@\u200bhere")
+        .replace("<@", "<@\u200b")
+        .replace("<@&", "<@\u200b&")
+    )
+    return neutralized[:300]
 
 
 async def _delayed_delete_task(
@@ -217,6 +268,7 @@ async def apply_escalation_punishments(
     confidence: float = 1.0,
     channel_id: int | None = None,
     message_id: int | None = None,
+    message_content: str | None = None,
     evidence: str = "",
     event_key: str | None = None,
     removed_item_desc: str | None = None,
@@ -227,9 +279,92 @@ async def apply_escalation_punishments(
     delay_delete_seconds: int = 0,
     force_role_mute: bool = False,
 ) -> dict[str, Any]:
-    """Record rolling-window warning, apply 3-warning mute / 3-mute ban, DM user, and route logs."""
+    """Record warnings, apply role mutes, and enforce expiring active mute strikes."""
     cfg = bot.config
     async with get_user_lock(guild.id, target.id):
+        if message_id is not None:
+            await bot.db.remove_rank_message(message_id)
+        automatic = bool(bot.user and moderator_id == bot.user.id) and not force_role_mute
+        active_strikes = await bot.db.count_active_mute_strikes(guild.id, target.id)
+        if automatic and active_strikes >= 3:
+            dedup = f"auto-ban:{event_key or f'{guild.id}:{target.id}:{time.time_ns()}'}"
+            if not await bot.db.claim_event_once(dedup):
+                return {"duplicate": True}
+            source = (
+                f"https://discord.com/channels/{guild.id}/{channel_id}/{message_id}"
+                if channel_id and message_id
+                else None
+            )
+            highlight = _safe_highlight(message_content)
+            delivered = await send_ban_dm(
+                target,
+                bot=bot,
+                reason=explanation or reason,
+                message_source=source,
+                highlighted_message=highlight,
+            )
+            if not delivered:
+                await post_bot_log(
+                    bot, guild, title="📭 Ban DM Delivery Failed",
+                    description=f"Could not DM {target.mention} (`{target.id}`) before an automatic ban.",
+                )
+            ban_error = None
+            banned = False
+            try:
+                await guild.ban(target, reason=reason[:500], delete_message_seconds=0)
+                banned = True
+            except discord.HTTPException as exc:
+                ban_error = str(exc)
+                log.exception("Could not automatically ban member %s in guild %s", target.id, guild.id)
+            if banned:
+                await bot.db.record_ban(
+                    guild_id=guild.id,
+                    user_id=target.id,
+                    username=str(target),
+                    moderator_id=moderator_id,
+                    reason=reason,
+                    source="automatic",
+                    message_id=message_id,
+                    channel_id=channel_id,
+                )
+            else:
+                await bot.db.record_moderation_action(
+                    guild_id=guild.id,
+                    user_id=target.id,
+                    action="ban_failed",
+                    reason=reason,
+                    moderator_id=moderator_id,
+                    message_id=message_id,
+                    channel_id=channel_id,
+                    source="automatic",
+                )
+            await bot.db.log_moderation_event(
+                guild_id=guild.id, user_id=target.id, username=str(target), action="auto_ban",
+                category=category, reason=explanation, context_summary=context_summary,
+                severity=severity, confidence=confidence, channel_id=channel_id,
+                message_id=message_id, evidence=evidence, dm_delivered=delivered,
+                log_type="ban", status="failed" if ban_error else "completed",
+            )
+            outcome = {
+                "duplicate": False, "triggered_mute": False, "triggered_ban": True,
+                "ban_applied": banned, "ban_error": ban_error, "active_warnings": 0,
+                "total_warnings": 0, "total_mutes": 0,
+            }
+            await post_mod_log_embed(
+                bot, guild, target=target, action_label="auto_ban", category=category,
+                explanation=explanation, context_summary=context_summary, severity=severity,
+                confidence=confidence, channel_id=channel_id, message_id=message_id,
+                evidence=evidence, dm_delivered=delivered, outcome=outcome,
+                ban_applied=banned, ban_error=ban_error, log_type="ban",
+            )
+            return outcome
+
+        muted_role = get_muted_role(guild, cfg)
+        member_already_muted = (
+            (muted_role is not None and muted_role in target.roles)
+            or await bot.db.get_muted_member_roles(guild.id, target.id) is not None
+        )
+
         outcome = await bot.db.record_warning_with_escalation(
             guild_id=guild.id,
             user_id=target.id,
@@ -244,10 +379,8 @@ async def apply_escalation_punishments(
             confidence=confidence,
             event_key=event_key,
             warnings_before_mute=cfg.warnings_before_mute,
-            mutes_before_ban=cfg.mutes_before_ban,
-            first_mute_duration_hours=cfg.first_mute_duration_hours,
-            max_mute_duration_hours=cfg.max_mute_duration_hours,
-            warning_active_minutes=cfg.warning_active_minutes,
+            warning_active_minutes=60,
+            member_already_muted=member_already_muted,
         )
         if outcome.get("duplicate"):
             return outcome
@@ -256,393 +389,176 @@ async def apply_escalation_punishments(
         mute_error: str | None = None
         ban_applied = False
         ban_error: str | None = None
-
-        mute_requested = outcome["triggered_mute"] or force_role_mute
+        mute_requested = bool(outcome.get("triggered_mute") or force_role_mute)
+        mute_record_id = outcome.get("mute_id")
         if mute_requested:
             try:
                 mute_applied = await apply_role_mute(
-                    bot.db,
-                    guild,
-                    target,
-                    reason=f"{reason[:200]} (moderation by {moderator_id})",
+                    bot.db, guild, target,
+                    reason=f"{reason[:300]} (moderation by {moderator_id})",
+                    config=cfg, issuer_id=moderator_id,
                 )
             except RoleMuteError as exc:
                 mute_error = str(exc)
                 mute_applied = exc.muted_assigned
                 log.warning("Failed to apply Muted role to %s in %s: %s", target.id, guild.id, exc)
-
-            # A staff review can force a role mute before the normal warning
-            # threshold; add that punishment to the same permanent mute history.
-            if mute_applied and force_role_mute and not outcome["triggered_mute"]:
-                direct_mute = await bot.db.record_direct_mute(
-                    guild_id=guild.id,
-                    user_id=target.id,
-                    username=str(target),
-                    moderator_id=moderator_id,
-                    reason=reason,
-                    category=category,
-                    duration_hours=24,
-                    severity=severity,
-                    mutes_before_ban=cfg.mutes_before_ban,
+                await post_bot_log(
+                    bot, guild, title="⚠️ Role Mute Failed",
+                    description=f"Could not mute {target.mention} (`{target.id}`): {exc}",
                 )
-                outcome["total_mutes"] = direct_mute["total_mutes"]
-                outcome["triggered_ban"] = outcome["triggered_ban"] or direct_mute["triggered_ban"]
 
+            if mute_applied:
+                if force_role_mute and not outcome.get("triggered_mute"):
+                    direct = await bot.db.record_direct_mute(
+                        guild_id=guild.id, user_id=target.id, username=str(target),
+                        moderator_id=moderator_id, reason=reason, category=category,
+                        severity=severity,
+                    )
+                    mute_record_id = direct["mute_id"]
+                elif mute_record_id:
+                    await bot.db.add_mute_strike(guild.id, target.id, mute_record_id)
+
+        source = (
+            f"https://discord.com/channels/{guild.id}/{channel_id}/{message_id}"
+            if channel_id and message_id
+            else None
+        )
+        highlight = _safe_highlight(message_content)
         if mute_applied:
             dm_delivered = await send_role_mute_dm(
-                target
+                target, bot=bot, reason=explanation or reason,
+                message_source=source, highlighted_message=highlight,
             )
         else:
             dm_delivered = await send_warning_dm(
-                target,
-                active_warnings=outcome["active_warnings"],
-                warnings_before_mute=cfg.warnings_before_mute,
-                dm_kind=dm_kind,
+                target, bot=bot, guild_id=guild.id, reason=explanation or reason,
+                message_source=source, highlighted_message=highlight,
             )
+            if message_id is not None and channel_id is not None and category != "manual_warning":
+                await _post_warning_notice(
+                    bot, guild, target, channel_id, category, explanation or reason
+                )
 
         if not dm_delivered:
             await post_bot_log(
-                bot,
-                guild,
-                title="📭 DM Delivery Failed",
+                bot, guild, title="📭 DM Delivery Failed",
                 description=f"Could not DM {target.mention} (`{target.id}`) for `{action_label}`.",
             )
 
-        if outcome["triggered_ban"]:
-            ban_reason = (
-                f"Accumulated {outcome['total_mutes']}/{cfg.mutes_before_ban} mutes. Latest: {reason}"
-            )
-            await send_ban_dm(target)
-            try:
-                await guild.ban(target, reason=ban_reason[:500], delete_message_seconds=0)
-                ban_applied = True
-            except discord.HTTPException as exc:
-                ban_error = str(exc)
-                log.error("Failed to ban %s in %s: %s", target.id, guild.id, exc)
-
+        await bot.db.record_moderation_action(
+            guild_id=guild.id, user_id=target.id,
+            action="mute" if mute_applied else "warning", reason=reason,
+            moderator_id=moderator_id, message_id=message_id, channel_id=channel_id,
+            source="automatic" if automatic else "staff",
+        )
         log_id = await bot.db.log_moderation_event(
-            guild_id=guild.id,
-            user_id=target.id,
-            username=str(target),
-            action=action_label,
-            category=category,
-            reason=explanation,
-            context_summary=context_summary,
-            severity=severity,
-            confidence=confidence,
-            channel_id=channel_id,
-            message_id=message_id,
-            evidence=evidence,
-            dm_delivered=dm_delivered,
-            log_type=log_type,
-            status="failed" if (mute_error or ban_error) else "completed",
+            guild_id=guild.id, user_id=target.id, username=str(target),
+            action=action_label, category=category, reason=explanation,
+            context_summary=context_summary, severity=severity, confidence=confidence,
+            channel_id=channel_id, message_id=message_id, evidence=evidence,
+            dm_delivered=dm_delivered, log_type=log_type,
+            status="failed" if mute_error else "completed",
         )
 
-        # Route logs to dedicated channels without duplicating when IDs match
         primary_ch = await resolve_log_channel(bot, guild, log_type)
-        sent_channel_ids: set[int] = set()
-        if primary_ch is not None:
-            sent_channel_ids.add(primary_ch.id)
-
+        sent_channel_ids = {primary_ch.id} if primary_ch else set()
         await post_mod_log_embed(
-            bot,
-            guild,
-            target=target,
-            action_label=action_label,
-            category=category,
-            explanation=explanation,
-            context_summary=context_summary,
-            severity=severity,
-            confidence=confidence,
-            channel_id=channel_id,
-            message_id=message_id,
-            evidence=evidence,
-            dm_delivered=dm_delivered,
-            outcome=outcome,
-            mute_applied=mute_applied,
-            mute_error=mute_error,
-            ban_applied=ban_applied,
-            ban_error=ban_error,
-            removed_item_desc=removed_item_desc,
-            log_id=log_id,
-            log_type=log_type,
+            bot, guild, target=target, action_label=action_label, category=category,
+            explanation=explanation, context_summary=context_summary, severity=severity,
+            confidence=confidence, channel_id=channel_id, message_id=message_id,
+            evidence=evidence, dm_delivered=dm_delivered, outcome=outcome,
+            mute_applied=mute_applied, mute_error=mute_error,
+            ban_applied=ban_applied, ban_error=ban_error,
+            removed_item_desc=removed_item_desc, log_id=log_id, log_type=log_type,
         )
-
         if removed_item_desc:
             del_ch = await resolve_log_channel(bot, guild, "deletion")
             if del_ch and del_ch.id not in sent_channel_ids:
                 sent_channel_ids.add(del_ch.id)
                 await post_mod_log_embed(
-                    bot,
-                    guild,
-                    target=target,
-                    action_label=action_label,
-                    category=category,
-                    explanation=explanation,
-                    context_summary=context_summary,
-                    severity=severity,
-                    confidence=confidence,
-                    channel_id=channel_id,
-                    message_id=message_id,
-                    evidence=evidence,
-                    dm_delivered=dm_delivered,
-                    outcome=outcome,
-                    removed_item_desc=removed_item_desc,
-                    log_id=log_id,
-                    log_type="deletion",
+                    bot, guild, target=target, action_label=action_label, category=category,
+                    explanation=explanation, context_summary=context_summary, severity=severity,
+                    confidence=confidence, channel_id=channel_id, message_id=message_id,
+                    evidence=evidence, dm_delivered=dm_delivered, removed_item_desc=removed_item_desc,
+                    log_id=log_id, log_type="deletion",
                 )
-
-        if outcome["triggered_mute"] or mute_applied:
+        if mute_requested:
             mute_ch = await resolve_log_channel(bot, guild, "mute")
             if mute_ch and mute_ch.id not in sent_channel_ids:
                 sent_channel_ids.add(mute_ch.id)
                 await post_mod_log_embed(
-                    bot,
-                    guild,
-                    target=target,
-                    action_label="auto_mute",
-                    category=category,
-                    explanation=explanation,
-                    context_summary=context_summary,
-                    severity=severity,
-                    confidence=confidence,
-                    channel_id=channel_id,
-                    message_id=message_id,
-                    evidence=evidence,
-                    dm_delivered=dm_delivered,
-                    outcome=outcome,
-                    mute_applied=mute_applied,
-                    mute_error=mute_error,
-                    log_id=log_id,
-                    log_type="mute",
+                    bot, guild, target=target, action_label="auto_mute" if automatic else "manual_mute",
+                    category=category, explanation=explanation, context_summary=context_summary,
+                    severity=severity, confidence=confidence, channel_id=channel_id,
+                    message_id=message_id, evidence=evidence, dm_delivered=dm_delivered,
+                    outcome=outcome, mute_applied=mute_applied, mute_error=mute_error,
+                    log_id=log_id, log_type="mute",
                 )
-
-        if outcome["triggered_ban"]:
-            ban_ch = await resolve_log_channel(bot, guild, "ban")
-            if ban_ch and ban_ch.id not in sent_channel_ids:
-                sent_channel_ids.add(ban_ch.id)
-                await post_mod_log_embed(
-                    bot,
-                    guild,
-                    target=target,
-                    action_label="auto_ban",
-                    category=category,
-                    explanation=explanation,
-                    context_summary=context_summary,
-                    severity=severity,
-                    confidence=confidence,
-                    channel_id=channel_id,
-                    message_id=message_id,
-                    evidence=evidence,
-                    dm_delivered=dm_delivered,
-                    outcome=outcome,
-                    ban_applied=ban_applied,
-                    ban_error=ban_error,
-                    log_id=log_id,
-                    log_type="ban",
-                )
-
         if delay_delete_seconds > 0 and channel_id and message_id:
             asyncio.create_task(
-                _delayed_delete_task(
-                    bot, guild, channel_id, message_id, delay_delete_seconds, reason
-                )
+                _delayed_delete_task(bot, guild, channel_id, message_id, delay_delete_seconds, reason)
             )
 
-    outcome.update(
-        {
-            "dm_delivered": dm_delivered,
-            "mute_applied": mute_applied,
-            "mute_error": mute_error,
-            "ban_applied": ban_applied,
-            "ban_error": ban_error,
-            "log_id": log_id,
-        }
-    )
+    outcome.update({
+        "dm_delivered": dm_delivered,
+        "mute_applied": mute_applied,
+        "mute_error": mute_error,
+        "ban_applied": ban_applied,
+        "ban_error": ban_error,
+        "log_id": log_id,
+        "mute_record_id": mute_record_id,
+        "active_mute_strikes": active_strikes + int(mute_applied),
+    })
     return outcome
 
 
-async def apply_promotion_strike(
+async def _post_warning_notice(
     bot: DebateBot,
     guild: discord.Guild,
     target: discord.Member,
-    *,
-    moderator_id: int,
-    object_id: str,
-    source_type: str,
-    content_excerpt: str,
+    channel_id: int,
+    category: str,
     reason: str,
-    event_key: str,
-    channel_id: int | None = None,
-    message_id: int | None = None,
-    removed_item_desc: str | None = None,
-) -> dict[str, Any]:
-    """Enforce the strict separate server-promotion track (1st=final warning, 2nd+=mute, 3 mutes=ban)."""
-    cfg = bot.config
-    async with get_user_lock(guild.id, target.id):
-        outcome = await bot.db.record_promotion_strike(
-            guild_id=guild.id,
-            user_id=target.id,
-            username=str(target),
-            moderator_id=moderator_id,
-            object_id=object_id,
-            source_type=source_type,
-            content_excerpt=content_excerpt,
-            event_key=event_key,
-            mute_duration_hours=cfg.promotion_mute_duration_hours,
-            mutes_before_ban=cfg.mutes_before_ban,
-            reset_days=cfg.promotion_strike_reset_days,
-        )
-        if outcome.get("duplicate"):
-            return outcome
-
-        mute_applied = False
-        mute_error: str | None = None
-        ban_applied = False
-        ban_error: str | None = None
-
-        if outcome["triggered_mute"]:
-            try:
-                mute_applied = await apply_role_mute(
-                    bot.db,
-                    guild,
-                    target,
-                    reason=f"Server promotion repeat offense (strike #{outcome['strike_number']})",
-                )
-            except RoleMuteError as exc:
-                mute_error = str(exc)
-                mute_applied = exc.muted_assigned
-
-        if mute_applied:
-            dm_delivered = await send_role_mute_dm(
-                target
-            )
-        else:
-            dm_delivered = await send_promotion_dm(target, is_mute=False)
-        if not dm_delivered:
-            await post_bot_log(
-                bot,
-                guild,
-                title="📭 Promotion DM Failed",
-                description=f"Could not DM {target.mention} (`{target.id}`) for promotion strike #{outcome['strike_number']}.",
-            )
-
-        if outcome["triggered_ban"]:
-            await send_ban_dm(target)
-            try:
-                await guild.ban(
-                    target,
-                    reason=f"Accumulated {outcome['total_mutes']} mutes (server promotion)",
-                    delete_message_seconds=0,
-                )
-                ban_applied = True
-            except discord.HTTPException as exc:
-                ban_error = str(exc)
-
-        log_id = await bot.db.log_moderation_event(
-            guild_id=guild.id,
-            user_id=target.id,
-            username=str(target),
-            action=f"promotion_{outcome['action_taken']}",
-            category="server_promotion",
-            reason=reason,
-            context_summary=f"Source: {source_type} | Excerpt: {content_excerpt[:200]}",
-            severity=90,
-            confidence=1.0,
-            channel_id=channel_id,
-            message_id=message_id,
-            evidence=object_id,
-            dm_delivered=dm_delivered,
-            log_type="promotion",
-            status="failed" if (mute_error or ban_error) else "completed",
-        )
-
-        promo_ch = await resolve_log_channel(bot, guild, "promotion")
-        sent_ids: set[int] = {promo_ch.id} if promo_ch else set()
-        await post_mod_log_embed(
-            bot,
-            guild,
-            target=target,
-            action_label=f"promotion_{outcome['action_taken']}",
-            category="server_promotion",
-            explanation=reason,
-            context_summary=f"Source: {source_type} | Strike #{outcome['strike_number']}",
-            severity=90,
-            confidence=1.0,
-            channel_id=channel_id,
-            message_id=message_id,
-            evidence=content_excerpt[:250],
-            dm_delivered=dm_delivered,
-            outcome=outcome,
-            mute_applied=mute_applied,
-            mute_error=mute_error,
-            ban_applied=ban_applied,
-            ban_error=ban_error,
-            removed_item_desc=removed_item_desc,
-            log_id=log_id,
-            log_type="promotion",
-        )
-
-        if outcome["triggered_mute"]:
-            mute_ch = await resolve_log_channel(bot, guild, "mute")
-            if mute_ch and mute_ch.id not in sent_ids:
-                sent_ids.add(mute_ch.id)
-                await post_mod_log_embed(
-                    bot,
-                    guild,
-                    target=target,
-                    action_label="promotion_mute",
-                    category="server_promotion",
-                    explanation=reason,
-                    context_summary=f"Promotion Strike #{outcome['strike_number']}",
-                    severity=90,
-                    confidence=1.0,
-                    channel_id=channel_id,
-                    message_id=message_id,
-                    evidence=object_id,
-                    dm_delivered=dm_delivered,
-                    outcome=outcome,
-                    mute_applied=mute_applied,
-                    mute_error=mute_error,
-                    log_id=log_id,
-                    log_type="mute",
-                )
-
-        if outcome["triggered_ban"]:
-            ban_ch = await resolve_log_channel(bot, guild, "ban")
-            if ban_ch and ban_ch.id not in sent_ids:
-                await post_mod_log_embed(
-                    bot,
-                    guild,
-                    target=target,
-                    action_label="auto_ban",
-                    category="server_promotion",
-                    explanation=reason,
-                    context_summary="Reached 3 lifetime mutes via promotion escalation",
-                    severity=100,
-                    confidence=1.0,
-                    channel_id=channel_id,
-                    message_id=message_id,
-                    evidence=object_id,
-                    dm_delivered=dm_delivered,
-                    outcome=outcome,
-                    ban_applied=ban_applied,
-                    ban_error=ban_error,
-                    log_id=log_id,
-                    log_type="ban",
-                )
-
-    outcome.update(
-        {
-            "dm_delivered": dm_delivered,
-            "mute_applied": mute_applied,
-            "mute_error": mute_error,
-            "ban_applied": ban_applied,
-            "ban_error": ban_error,
-            "log_id": log_id,
-        }
+) -> None:
+    channel = guild.get_channel_or_thread(channel_id)
+    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+        return
+    category_text = category.casefold()
+    if "promotion" in category_text:
+        request = "avoid promoting other servers"
+    elif "language" in category_text or "non_english" in category_text:
+        request = "use English in this channel"
+    elif any(word in category_text for word in ("harassment", "threat", "hate", "abuse", "slur")):
+        request = "keep the conversation respectful"
+    else:
+        request = "follow the server rules"
+    safe_reason = (
+        reason.replace("@everyone", "@\u200beveryone")
+        .replace("@here", "@\u200bhere")
+        .replace("<@", "<@\u200b")
     )
-    return outcome
+    safe_reason = re.sub(r"\s+", " ", safe_reason).strip(" .")[:130]
+    detail = f" {safe_reason}." if safe_reason else ""
+    try:
+        notice = await channel.send(
+            f"{target.mention}, please {request}.{detail}",
+            allowed_mentions=discord.AllowedMentions(users=[target], roles=False, everyone=False),
+        )
+        asyncio.create_task(_delete_notice_after(notice, 10))
+    except discord.HTTPException:
+        log.debug("Could not post the brief warning notice in %s", channel_id)
+
+
+async def _delete_notice_after(message: discord.Message, seconds: int) -> None:
+    await asyncio.sleep(seconds)
+    try:
+        await message.delete()
+    except discord.HTTPException:
+        pass
+
+
+
+
 
 
 async def post_mod_log_embed(
@@ -676,11 +592,6 @@ async def post_mod_log_embed(
         return None
 
     color = Colors.WARNING
-    if ban_applied or action_label in ("ban", "auto_ban", "delete_warn", "promotion_mute"):
-        color = Colors.DANGER
-    elif action_label in ("escalate", "ai_review"):
-        color = Colors.INFO
-
     user_line = f"{target.mention} (`{target}` • `{target.id}`)" if target else "Unknown user"
     channel_line = f"<#{channel_id}>" if channel_id else "—"
     msg_link = (
@@ -712,17 +623,12 @@ async def post_mod_log_embed(
         desc_lines.append(f"\n**Evidence / Refs:** `{evidence[:300]}`")
 
     if outcome:
-        if "strike_number" in outcome:
-            hist_line = (
-                f"Promotion Strike: `#{outcome['strike_number']}` • "
-                f"Lifetime Mutes: `{outcome.get('total_mutes', 0)}/{bot.config.mutes_before_ban}`"
-            )
-        else:
-            hist_line = (
-                f"Active Warnings: `{outcome.get('active_warnings', 0)}/{bot.config.warnings_before_mute}` • "
-                f"Total Warnings: `{outcome.get('total_warnings', 0)}` • "
-                f"Mutes: `{outcome.get('total_mutes', 0)}/{bot.config.mutes_before_ban}`"
-            )
+        hist_line = (
+            f"Active Warnings: `{outcome.get('active_warnings', 0)}` • "
+            f"Total Warnings: `{outcome.get('total_warnings', 0)}` • "
+            f"Total Mutes: `{outcome.get('total_mutes', 0)}` • "
+            f"Active Mute Strikes: `{outcome.get('active_mute_strikes', 0)}`"
+        )
         if outcome.get("triggered_mute"):
             status_txt = (
                 "Assigned the Muted role and saved previous roles"

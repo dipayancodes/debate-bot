@@ -1,0 +1,272 @@
+"""Startup-managed plain-text server guide."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import discord
+from discord.ext import commands
+
+from utils.resolvers import resolve_channel, resolve_role, strip_channel_prefix
+
+if TYPE_CHECKING:
+    from bot import DebateBot
+
+log = logging.getLogger("debate_bot.guide")
+_TOKEN_RE = re.compile(r"\{(channel|role):([^{}]+)\}", re.IGNORECASE)
+_CHANNEL_ALIASES = {
+    "general": ("general", "community", "text"),
+    "general-2": ("general2", "community", "text"),
+    "general-voice": ("general", "voice-channels", "voice"),
+    "general-2-voice": ("general2", "voice-channels", "voice"),
+    "book-reading-voice": ("bookreading", "englishlearning", "voice"),
+    "book-reading-text": ("bookreading", "offtopics", "text"),
+    "debate-formats-news": ("debateformats", "structureddebates", "news"),
+    "debate-formats-text": ("debateformats", "structureddebates", "text"),
+    "lounge-2": ("lounge2", "voice-channels", "voice"),
+    "open-mic-and-q-and-a": ("openmicandqa", "stage-channels", "stage_voice"),
+    "create-your-own-room": ("jointocreate", "createyourownroom", "voice"),
+}
+_CHANNEL_CONFIG_FIELDS = {
+    "server-guide": "server_guide_channel_id",
+    "welcome": "welcome_channel_id",
+    "member-milestones": "member_milestones_channel_id",
+    "create-your-own-room": "create_room_hub_channel_id",
+}
+_ROLE_CONFIG_FIELDS = {
+    "newcomer": "newcomer_role_id",
+    "debater": "debater_role_id",
+    "advocate": "advocate_role_id",
+    "orator": "orator_role_id",
+    "rhetorician": "rhetorician_role_id",
+    "strategist": "strategist_role_id",
+    "veteran": "veteran_role_id",
+    "grandmaster": "grandmaster_role_id",
+    "judge": "judge_role_id",
+    "head judge": "head_judge_role_id",
+    "chief adjudicator": "chief_adjudicator_role_id",
+    "coach": "coach_role_id",
+    "mentor": "mentor_role_id",
+}
+
+
+def _name_key(value: str) -> str:
+    return "".join(ch.casefold() for ch in value if ch.isalnum())
+
+
+def _chunks(text: str, limit: int = 1950) -> list[str]:
+    sections = [part.strip() for part in re.split(r"(?=^##? )", text, flags=re.MULTILINE) if part.strip()]
+    output: list[str] = []
+    current = ""
+    for section in sections:
+        if len(section) <= limit:
+            if current and len(current) + len(section) + 2 > limit:
+                output.append(current)
+                current = section
+            else:
+                current = f"{current}\n\n{section}".strip()
+            continue
+        if current:
+            output.append(current)
+            current = ""
+        for paragraph in section.split("\n\n"):
+            if len(paragraph) <= limit:
+                if current and len(current) + len(paragraph) + 2 > limit:
+                    output.append(current)
+                    current = paragraph
+                else:
+                    current = f"{current}\n\n{paragraph}".strip()
+                continue
+            for line in paragraph.splitlines():
+                if len(line) > limit:
+                    if current:
+                        output.append(current)
+                        current = ""
+                    for start in range(0, len(line), limit):
+                        output.append(line[start : start + limit])
+                    continue
+                if current and len(current) + len(line) + 1 > limit:
+                    output.append(current)
+                    current = line
+                else:
+                    current = f"{current}\n{line}".strip()
+    if current:
+        output.append(current)
+    return output
+
+
+class GuideCog(commands.Cog):
+    def __init__(self, bot: DebateBot) -> None:
+        self.bot = bot
+        self._synced_guilds: set[int] = set()
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        for guild in self.bot.guilds:
+            if guild.id in self._synced_guilds:
+                continue
+            try:
+                await self.sync_guide(guild)
+                self._synced_guilds.add(guild.id)
+            except Exception:
+                # A missing file, channel, or permission issue must not stop startup.
+                log.exception("Could not synchronize the server guide in guild %s", guild.id)
+
+    def _channel(self, guild: discord.Guild, token: str) -> discord.abc.GuildChannel | None:
+        key = token.strip().casefold()
+        config_field = _CHANNEL_CONFIG_FIELDS.get(key)
+        configured_id = getattr(self.bot.config, config_field, None) if config_field else None
+        configured_channel = guild.get_channel(configured_id) if configured_id else None
+        if configured_channel is not None:
+            return configured_channel
+        alias = _CHANNEL_ALIASES.get(key)
+        if alias is not None:
+            target_name, target_category, target_type = alias
+            for candidate in guild.channels:
+                category = candidate.category
+                if (
+                    _name_key(strip_channel_prefix(candidate.name)) == target_name
+                    and category is not None
+                    and _name_key(category.name) == target_category
+                    and candidate.type.name == target_type
+                ):
+                    return candidate
+            log.warning("Server guide channel alias could not be resolved: %s in guild %s", token, guild.id)
+            return None
+        channel = resolve_channel(guild, key, self.bot.config)
+        if channel is not None:
+            return channel
+        target = _name_key(key)
+        for candidate in guild.channels:
+            if _name_key(strip_channel_prefix(candidate.name)) == target:
+                return candidate
+        return None
+
+    def _resolve(self, guild: discord.Guild, source: str) -> str:
+        def replace(match: re.Match[str]) -> str:
+            kind, name = match.group(1).casefold(), match.group(2).strip()
+            if kind == "channel":
+                channel = self._channel(guild, name)
+                if channel is not None:
+                    return f"<#{channel.id}>"
+            else:
+                config_field = _ROLE_CONFIG_FIELDS.get(name.casefold())
+                configured_id = getattr(self.bot.config, config_field, None) if config_field else None
+                role = resolve_role(guild, configured_id, name)
+                if role is not None:
+                    return role.mention
+            log.warning("Server guide token could not be resolved: {%s:%s} in guild %s", kind, name, guild.id)
+            return f"**{name}**"
+
+        return _TOKEN_RE.sub(replace, source)
+
+    async def sync_guide(self, guild: discord.Guild) -> None:
+        channel_id = self.bot.config.server_guide_channel_id
+        channel = guild.get_channel(channel_id) if channel_id else None
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            log.warning("Server guide channel is unavailable in guild %s", guild.id)
+            return
+        path = Path(__file__).resolve().parent.parent / "content" / "server_guide.md"
+        resolved = self._resolve(guild, path.read_text(encoding="utf-8"))
+        chunks = _chunks(resolved)
+        hashes = [hashlib.sha256(chunk.encode("utf-8")).hexdigest() for chunk in chunks]
+        rows = await self.bot.db.get_guide_messages(guild.id)
+
+        existing: list[discord.Message] = []
+        missing = False
+        for row in rows:
+            try:
+                existing.append(await channel.fetch_message(row["message_id"]))
+            except discord.NotFound:
+                missing = True
+            except discord.HTTPException:
+                log.exception("Could not fetch guide message %s", row["message_id"])
+                missing = True
+
+        ordered = all(
+            left.created_at <= right.created_at for left, right in zip(existing, existing[1:])
+        )
+        if missing or not ordered:
+            await self._remove_guide_messages(channel, rows, existing)
+            rows, existing = [], []
+        elif not rows:
+            existing = await self._find_legacy_guide_messages(channel)
+            if existing and not all(
+                left.created_at <= right.created_at for left, right in zip(existing, existing[1:])
+            ):
+                await self._remove_guide_messages(channel, [], existing)
+                existing = []
+
+        persisted: list[dict[str, object]] = []
+        for index, content in enumerate(chunks):
+            if index < len(existing):
+                message = existing[index]
+                old_hash = rows[index]["content_hash"] if index < len(rows) else None
+                if old_hash != hashes[index] or message.content != content or message.embeds:
+                    await message.edit(
+                        content=content,
+                        embeds=[],
+                        suppress=True,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+            else:
+                message = await channel.send(
+                    content=content,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                    suppress_embeds=True,
+                )
+            persisted.append({"message_id": message.id, "content_hash": hashes[index]})
+
+        for extra in existing[len(chunks):]:
+            try:
+                await extra.delete()
+            except discord.HTTPException:
+                log.warning("Could not remove extra guide message %s", extra.id)
+        await self.bot.db.save_guide_messages(guild.id, channel.id, persisted)
+
+    async def _find_legacy_guide_messages(
+        self, channel: discord.TextChannel | discord.Thread
+    ) -> list[discord.Message]:
+        found: list[discord.Message] = []
+        me = self.bot.user
+        if me is None:
+            return found
+        async for message in channel.history(limit=3000, oldest_first=True):
+            if message.author.id == me.id and (
+                message.content.startswith("# Debate Server Guide")
+                or any("Server Guide" in (embed.title or "") for embed in message.embeds)
+            ):
+                found.append(message)
+        return found
+
+    async def _remove_guide_messages(
+        self,
+        channel: discord.TextChannel | discord.Thread,
+        rows: list[dict[str, object]],
+        fetched: list[discord.Message],
+    ) -> None:
+        ids = {int(row["message_id"]) for row in rows}
+        ids.update(message.id for message in fetched)
+        candidates = {message.id: message for message in fetched}
+        for message in await self._find_legacy_guide_messages(channel):
+            candidates[message.id] = message
+            ids.add(message.id)
+        for message_id in ids:
+            message = candidates.get(message_id)
+            if message is None:
+                try:
+                    message = await channel.fetch_message(message_id)
+                except discord.HTTPException:
+                    continue
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                log.warning("Could not delete out-of-order guide message %s", message.id)
+
+
+async def setup(bot: DebateBot) -> None:
+    await bot.add_cog(GuideCog(bot))

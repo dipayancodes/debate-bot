@@ -1,4 +1,4 @@
-"""AI-powered contextual text, forum, and visual moderation cog using Groq."""
+"""Contextual text, forum, and language moderation cog."""
 
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ from utils.groq_moderator import (
 )
 from utils.mod_actions import (
     apply_escalation_punishments,
-    apply_promotion_strike,
     post_bot_log,
     post_mod_log_embed,
 )
@@ -32,8 +31,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("debate_bot.ai_cog")
 
-CUSTOM_EMOJI_RE = re.compile(r"<(a?):([a-zA-Z0-9_]{2,32}):(\d{15,22})>")
-IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".apng")
 EXEMPT_CHANNEL_NAMES = frozenset({"mod-log", "bot-logs", "moderator-chat", "staff-chat"})
 
 
@@ -55,7 +52,6 @@ class ModerationJob:
     category_name: str = ""
     channel_type: str = "text"
     referenced_message: dict[str, Any] | None = None
-    visual_items: tuple[tuple[str, str, str], ...] = ()  # (media_kind, filename, url)
     event_key: str = ""
 
 
@@ -80,7 +76,6 @@ class ChannelContextStore:
         author_name: str,
         content: str,
         reply_to_id: int | None = None,
-        attachment_notes: list[str] | None = None,
     ) -> None:
         buf = self._buffers[channel_id]
         if len(buf) == buf.maxlen:
@@ -92,7 +87,6 @@ class ChannelContextStore:
             "author": author_name,
             "content": content[:500],
             "reply_to": str(reply_to_id) if reply_to_id else None,
-            "attachments": attachment_notes or [],
         }
         # Avoid duplicating identical message ID on edits; update in place if present
         for idx, existing in enumerate(buf):
@@ -138,7 +132,7 @@ class ChannelContextStore:
             fetched: list[discord.Message] = []
             try:
                 async for msg in channel.history(limit=limit, oldest_first=False):
-                    if not msg.author.bot and (msg.content or msg.attachments):
+                    if not msg.author.bot and msg.content:
                         fetched.append(msg)
             except (discord.Forbidden, discord.HTTPException):
                 return 0
@@ -151,7 +145,6 @@ class ChannelContextStore:
                     author_name=msg.author.display_name,
                     content=msg.content or "",
                     reply_to_id=msg.reference.message_id if msg.reference else None,
-                    attachment_notes=[a.filename for a in msg.attachments],
                 )
             return len(fetched)
 
@@ -338,14 +331,13 @@ class AIConfigView(discord.ui.View):
                 f"**Status:** {'🟢 Active' if (enabled and groq.is_configured) else '🔴 Disabled / Unconfigured'}\n"
                 f"**Text Reasoning Model:** `{groq.active_text_model}`\n"
                 f"**Safety Model:** `{groq.active_safety_model}`\n"
-                f"**Vision Model:** `{groq.active_vision_model}`\n"
                 f"**Sensitivity:** `{sensitivity}` • **Confidence Threshold:** `{threshold:.2f}`\n"
                 f"**Mod Log Channel:** {f'<#{mod_ch}>' if mod_ch else '*Not set*'}\n"
-                f"**Escalation Rules:** `{self.cog.bot.config.warnings_before_mute}` active warnings → Muted role "
-                f"`{self.cog.bot.config.mutes_before_ban}` mutes → ban\n\n"
+                f"**Escalation Rules:** `{self.cog.bot.config.warnings_before_mute}` active warnings → 24-hour Muted role; "
+                "3 active mute strikes → ban on the next automatic violation\n\n"
                 f"**Queue & Cache Telemetry:**\n"
                 f"Queue Size: `{self.cog.queue.qsize()}` • Text Calls: `{groq.stats['text_calls']}` • "
-                f"Vision Calls: `{groq.stats['vision_calls']}` • Cache Hits: `{groq.stats['cache_hits']}` • "
+                f"Cache Hits: `{groq.stats['cache_hits']}` • "
                 f"Retries: `{groq.stats['retries']}` • Failures: `{groq.stats['failures']}`"
             ),
             color=Colors.PRIMARY if enabled else Colors.NEUTRAL,
@@ -392,14 +384,15 @@ class AIConfigView(discord.ui.View):
 
 class AIModerationCog(
     commands.GroupCog,
-    group_name="aimod",
-    description="AI-powered contextual, forum, and visual moderation controls",
+    group_name="automod",
+    description="Automated text moderation controls",
 ):
     """Background listeners, worker queue, and slash commands for Groq AI moderation."""
 
     def __init__(self, bot: DebateBot, groq: GroqModerator | None = None) -> None:
         self.bot = bot
         self.groq = groq or GroqModerator(bot.config)
+        bot.groq_moderator = self.groq
         self.context_store = ChannelContextStore(
             maxlen=bot.config.ai_context_window_messages
         )
@@ -446,7 +439,6 @@ class AIModerationCog(
             cfg.deletion_log_channel_id,
             cfg.mute_log_channel_id,
             cfg.ban_log_channel_id,
-            cfg.visual_mod_log_channel_id,
             cfg.language_mod_log_channel_id,
             cfg.ai_review_log_channel_id,
             cfg.promotion_log_channel_id,
@@ -514,47 +506,6 @@ class AIModerationCog(
                 return True
         return False
 
-    def _collect_visual_items(self, message: discord.Message) -> tuple[tuple[str, str, str], ...]:
-        items: list[tuple[str, str, str]] = []
-        seen_urls: set[str] = set()
-
-        for att in message.attachments:
-            ctype = (att.content_type or "").lower()
-            fname = att.filename.lower()
-            if ctype.startswith("image/") or fname.endswith(IMAGE_EXTS):
-                if att.url not in seen_urls:
-                    seen_urls.add(att.url)
-                    kind = "gif" if fname.endswith(".gif") or "gif" in ctype else "image"
-                    items.append((kind, att.filename, att.url))
-
-        for emb in message.embeds:
-            for url_obj, label in ((emb.image, "embed_image"), (emb.thumbnail, "embed_thumbnail")):
-                url = getattr(url_obj, "url", None)
-                if url and url not in seen_urls:
-                    seen_urls.add(url)
-                    kind = "gif" if ".gif" in url.lower() else label
-                    items.append((kind, url.rsplit("/", 1)[-1].split("?")[0] or "embed", url))
-
-        for sticker in message.stickers:
-            if sticker.format in (
-                discord.StickerFormatType.png,
-                discord.StickerFormatType.apng,
-                discord.StickerFormatType.gif,
-            ):
-                if sticker.url not in seen_urls:
-                    seen_urls.add(sticker.url)
-                    items.append(("sticker", f"{sticker.name}.{sticker.format.name}", sticker.url))
-
-        # Inspect custom server emojis in text (up to 3 unique per message)
-        emoji_matches = CUSTOM_EMOJI_RE.findall(message.content or "")
-        for anim, ename, eid in emoji_matches[:3]:
-            ext = "gif" if anim else "png"
-            eurl = f"https://cdn.discordapp.com/emojis/{eid}.{ext}?size=128"
-            if eurl not in seen_urls:
-                seen_urls.add(eurl)
-                items.append(("custom_emoji", f"{ename}.{ext}", eurl))
-
-        return tuple(items)
 
     async def _build_referenced_payload(
         self, message: discord.Message
@@ -600,9 +551,8 @@ class AIModerationCog(
 
         await self.context_store.ensure_seeded(message.channel, limit=12)
 
-        visual_items = self._collect_visual_items(message)
-        content = (message.content or "").strip()
-        if not content and not visual_items and not forum_title:
+        content = re.sub(r"<a?:[a-zA-Z0-9_]{2,32}:\d{15,22}>", " ", message.content or "").strip()
+        if not content and not forum_title:
             return
 
         ref_payload = await self._build_referenced_payload(message)
@@ -655,7 +605,6 @@ class AIModerationCog(
             category_name=cat_name,
             channel_type=ch_type,
             referenced_message=ref_payload,
-            visual_items=visual_items,
             event_key=event_key,
         )
 
@@ -667,7 +616,6 @@ class AIModerationCog(
             author_name=message.author.display_name,
             content=content or (f"[Forum: {forum_title}]" if forum_title else ""),
             reply_to_id=message.reference.message_id if message.reference else None,
-            attachment_notes=[f"{k}:{fn}" for k, fn, _ in visual_items],
         )
 
         if not self.groq.is_configured:
@@ -690,7 +638,6 @@ class AIModerationCog(
             return
         if (
             before.content == after.content
-            and len(before.attachments) == len(after.attachments)
             and len(before.embeds) == len(after.embeds)
         ):
             return
@@ -816,53 +763,8 @@ class AIModerationCog(
                             ),
                         )
 
-        # 1. Visual Moderation (strict on explicit/gore media, immediate delete)
-        for media_kind, filename, url in job.visual_items:
-            raw_bytes = await self.groq.download_media(url)
-            if raw_bytes is None:
-                await self._handle_escalation_only(
-                    guild,
-                    member,
-                    job,
-                    ModerationDecision(
-                        action="escalate",
-                        severity=40,
-                        category="uninspectable_media",
-                        targeted_user=None,
-                        reason=f"Could not download {media_kind} ({filename}) for automated visual inspection.",
-                        context_summary=f"Media posted in #{job.channel_name}.",
-                        confidence=0.5,
-                        evidence=[str(job.message_id)],
-                        source="vision",
-                    ),
-                )
-                continue
 
-            v_decision = await self.groq.evaluate_visual_bytes(
-                raw_bytes,
-                media_kind=media_kind,
-                filename=filename,
-                message_id=job.message_id,
-                author_name=job.author_name,
-                caption_text=job.content,
-                confidence_threshold=threshold,
-            )
-            if v_decision.action in ("delete_warn", "warn", "mute_recommendation"):
-                await self._enforce_decision(
-                    guild,
-                    member,
-                    job,
-                    v_decision,
-                    removed_item_label=f"{media_kind} (`{filename}`)",
-                    log_type="visual",
-                    dm_kind="visual",
-                    immediate_delete=True,
-                )
-                return
-            if v_decision.action == "escalate":
-                await self._handle_escalation_only(guild, member, job, v_decision)
-
-        # 2. English-Only Enforcement (exempts designated language channels & forum)
+        # English-only enforcement exempts designated language spaces and forums.
         if self.bot.config.english_only_enabled and job.content:
             ch_obj = guild.get_channel_or_thread(job.channel_id)
             lang_allowed = ch_obj is not None and self._is_language_allowed_channel(ch_obj)
@@ -888,11 +790,11 @@ class AIModerationCog(
                         removed_item_label=f"Non-English message in <#{job.channel_id}>",
                         log_type="language",
                         dm_kind="language",
-                        immediate_delete=True,
+                        immediate_delete=False,
                     )
                     return
 
-        # 3. Contextual Text & Forum Evaluation
+        # Contextual text and forum evaluation.
         if not job.content and not job.forum_title:
             return
 
@@ -905,7 +807,6 @@ class AIModerationCog(
             "author": job.author_name,
             "forum_title": job.forum_title,
             "content": job.content[:1800],
-            "attachments": [f"{k}:{fn}" for k, fn, _ in job.visual_items],
         }
         decision = await self.groq.evaluate_text_context(
             channel_name=job.channel_name,
@@ -961,7 +862,7 @@ class AIModerationCog(
             removed_item_label=removed_label,
             log_type="warning",
             dm_kind="warning",
-            immediate_delete=(job.kind == "forum_thread"),
+            immediate_delete=False,
         )
 
     async def _handle_escalation_only(
@@ -1005,6 +906,7 @@ class AIModerationCog(
             confidence=decision.confidence,
             channel_id=job.channel_id,
             message_id=job.message_id,
+            message_content=job.content,
             evidence=evidence_str,
             dm_delivered=None,
             log_id=log_id,
@@ -1046,22 +948,28 @@ class AIModerationCog(
                     title="⚠️ Promotion Message Delete Failed",
                     description=f"Failed to delete message `{job.message_id}`: {exc}",
                 )
-
         bot_id = self.bot.user.id if self.bot.user else 0
-        await apply_promotion_strike(
+        await apply_escalation_punishments(
             self.bot,
             guild,
             member,
             moderator_id=bot_id,
-            object_id=str(job.message_id),
-            source_type=job.kind,
-            content_excerpt=excerpt,
             reason=reason,
-            event_key=f"promo:msg:{job.message_id}",
+            explanation=reason,
+            category="server_promotion",
+            severity=90,
+            confidence=1.0,
             channel_id=job.channel_id,
             message_id=job.message_id,
+            message_content=excerpt,
+            evidence=str(job.message_id),
+            event_key=f"promo:msg:{job.message_id}",
             removed_item_desc=deleted_label,
+            context_summary="Server promotion in a member message.",
+            action_label="auto_warning",
+            log_type="promotion",
         )
+
 
     async def _enforce_decision(
         self,
@@ -1194,18 +1102,24 @@ class AIModerationCog(
 
         if member is not None:
             bot_id = self.bot.user.id if self.bot.user else 0
-            await apply_promotion_strike(
+            await apply_escalation_punishments(
                 self.bot,
                 guild,
                 member,
                 moderator_id=bot_id,
-                object_id=object_id,
-                source_type=source_type,
-                content_excerpt=text,
                 reason=res["reason"],
+                explanation=res["reason"],
+                category="server_promotion",
+                severity=90,
+                confidence=res["confidence"],
                 event_key=event_key,
                 channel_id=channel_id,
+                message_id=None,
+                message_content=None,
                 removed_item_desc=f"{source_type} (`{object_id}`)",
+                context_summary=f"Server promotion in {source_type}.",
+                action_label="auto_warning",
+                log_type="promotion",
             )
 
     @commands.Cog.listener()
@@ -1292,7 +1206,7 @@ class AIModerationCog(
     # Slash Commands & Buttons
     # ------------------------------------------------------------------
 
-    @app_commands.command(name="status", description="View Groq AI moderation status, models, and live controls")
+    @app_commands.command(name="status", description="View automated text moderation status and controls")
     @app_commands.checks.has_permissions(moderate_members=True)
     @app_commands.guild_only()
     async def aimod_status(self, interaction: discord.Interaction) -> None:
@@ -1302,11 +1216,11 @@ class AIModerationCog(
             embed=await view.build_embed(), view=view, ephemeral=True
         )
 
-    @app_commands.command(name="config", description="Configure AI moderation threshold, sensitivity, and log channel")
+    @app_commands.command(name="config", description="Configure text moderation settings and the log channel")
     @app_commands.describe(
-        enabled="Enable or disable AI moderation in this server",
+        enabled="Enable or disable automated text moderation in this server",
         sensitivity="Calibration level (lenient, balanced, strict)",
-        confidence_threshold="Minimum AI confidence (0.50 to 0.99) before auto-punishing",
+        confidence_threshold="Minimum review confidence (0.50 to 0.99) before automatic action",
         mod_log_channel="Channel for moderation logs and escalation review buttons",
     )
     @app_commands.choices(
@@ -1347,7 +1261,7 @@ class AIModerationCog(
 
     @app_commands.command(
         name="scan_history",
-        description="Initialize AI conversation context from accessible channel history",
+        description="Load recent channel history for contextual text moderation",
     )
     @app_commands.describe(
         channel="Channel to seed context from (defaults to current channel)",
@@ -1376,7 +1290,7 @@ class AIModerationCog(
             title="📥 Conversation Context Initialized",
             description=(
                 f"Loaded **{count}** accessible historical message(s) from {target.mention} "
-                "into the AI moderation context window."
+                "into the moderation context window."
             ),
             color=Colors.SUCCESS,
         )
@@ -1384,7 +1298,7 @@ class AIModerationCog(
 
     @app_commands.command(
         name="test",
-        description="Dry-run Groq AI moderation on sample text (no punishment applied)",
+        description="Review sample text without applying a moderation action",
     )
     @app_commands.describe(
         message_text="Sample message to evaluate",
@@ -1403,7 +1317,7 @@ class AIModerationCog(
 
         settings = await self.bot.db.get_guild_settings(interaction.guild_id)
         ctx_list = (
-            [{"id": "0", "author_id": "0", "author": "Member1", "content": prior_context, "reply_to": None, "attachments": []}]
+            [{"id": "0", "author_id": "0", "author": "Member1", "content": prior_context, "reply_to": None}]
             if prior_context
             else []
         )
@@ -1417,7 +1331,6 @@ class AIModerationCog(
                 "author_id": str(interaction.user.id),
                 "author": interaction.user.display_name,
                 "content": message_text,
-                "attachments": [],
             },
             sensitivity=settings.get("ai_sensitivity", "balanced"),
             confidence_threshold=settings.get("ai_confidence_threshold"),

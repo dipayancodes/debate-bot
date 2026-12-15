@@ -1,0 +1,627 @@
+"""Debate-message progression, durable history backfill, and rank-role updates."""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import json
+import logging
+import re
+import time
+import unicodedata
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import discord
+from discord.ext import commands
+
+from utils.mod_actions import get_user_lock, post_bot_log
+from utils.progression import PROGRESSION_RANKS, progression_role, progression_roles, rank_index_for_count
+
+log = logging.getLogger("debate_bot.progression")
+
+_URL_RE = re.compile(r"(?:https?://|www\.|discord\.gg/|discord\.com/invite/|<a?:\w+:\d+>)", re.I)
+_COMMAND_RE = re.compile(r"^(?:/|!|\.|\?)")
+_CUSTOM_EMOJI_RE = re.compile(r"<a?:[a-zA-Z0-9_]{2,32}:\d{15,22}>")
+_SPACE_RE = re.compile(r"\s+")
+MAX_COUNTED_PER_MINUTE = 12
+BATCH_SIZE = 5
+
+
+@dataclass(slots=True)
+class RankJob:
+    guild_id: int
+    message_id: int
+    user_id: int
+    channel_id: int
+    created_at: float
+    author_name: str
+    content: str
+    previous_messages: list[dict[str, str]]
+    channel_name: str
+    category_name: str
+    channel_type: str
+    reply: dict[str, str] | None = None
+    priority: int = 0
+    backfill: bool = False
+    attempts: int = 0
+    future: asyncio.Future[None] | None = field(default=None, repr=False)
+
+
+class ProgressionCog(commands.Cog):
+    """Count only genuine debate contributions and assign one configured rank role."""
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+        self.groq = getattr(bot, "groq_moderator", None)
+        self.queue: asyncio.PriorityQueue[tuple[int, int, RankJob]] = asyncio.PriorityQueue()
+        self._sequence = 0
+        self._worker: asyncio.Task[None] | None = None
+        self._startup_task: asyncio.Task[None] | None = None
+        self._startup_ready = asyncio.Event()
+        self._backfill_started: set[int] = set()
+        self._fingerprints: dict[int, deque[tuple[float, str]]] = defaultdict(deque)
+        self._member_caps: dict[tuple[int, int], int] = {}
+
+    async def cog_load(self) -> None:
+        self._worker = asyncio.create_task(self._worker_loop(), name="debate_rank_worker")
+
+    async def cog_unload(self) -> None:
+        for task in (self._worker, self._startup_task):
+            if task:
+                task.cancel()
+        await asyncio.gather(
+            *(task for task in (self._worker, self._startup_task) if task),
+            return_exceptions=True,
+        )
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        for guild in self.bot.guilds:
+            if guild.id not in self._backfill_started:
+                self._backfill_started.add(guild.id)
+                self._startup_task = asyncio.create_task(
+                    self._prepare_and_backfill(guild), name=f"rank_backfill_{guild.id}"
+                )
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member) -> None:
+        await self._startup_ready.wait()
+        await self._reconcile_member(member, announce=False)
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message) -> None:
+        if message.guild is None or message.author.bot or not isinstance(message.author, discord.Member):
+            return
+        if not await self._is_rankable_channel(message.channel):
+            return
+        if await self.bot.db.has_rank_message(message.id):
+            return
+        previous = await self._recent_context(message.channel, message)
+        await self._enqueue_message(message, previous, priority=0, backfill=False)
+
+    @commands.Cog.listener()
+    async def on_message_delete(self, message: discord.Message) -> None:
+        if await self.bot.db.record_deleted_rank_message(message.id):
+            log.info("Removed deleted debate message %s from progression counts", message.id)
+
+    async def _prepare_and_backfill(self, guild: discord.Guild) -> None:
+        try:
+            await self._backup_and_reset_progression_roles(guild)
+            await self._reconcile_all_members(guild)
+        except Exception:
+            log.exception("Could not prepare rank roles in guild %s", guild.id)
+        finally:
+            self._startup_ready.set()
+        await self._backfill_guild(guild)
+
+    async def _backup_and_reset_progression_roles(self, guild: discord.Guild) -> None:
+        flag = f"progression_roles_reset_{guild.id}"
+        if await self.bot.db.migration_flag_exists(flag):
+            return
+        try:
+            await guild.chunk(cache=True)
+        except (discord.Forbidden, discord.HTTPException):
+            log.exception("Could not load the member list for the one-time progression role backup")
+            return
+        roles = progression_roles(guild, self.bot.config)
+        role_ids = {role.id for role in roles}
+        members = [member for member in guild.members if not member.bot]
+        backup_flag = f"progression_roles_backup_{guild.id}"
+        if not await self.bot.db.migration_flag_exists(backup_flag):
+            backup_rows: list[dict[str, Any]] = []
+            for member in members:
+                snapshot = await self.bot.db.get_muted_member_roles(guild.id, member.id)
+                basis = snapshot if snapshot is not None else [role.id for role in member.roles]
+                assigned = [role_id for role_id in basis if role_id in role_ids]
+                if assigned:
+                    backup_rows.append(
+                        {"user_id": member.id, "role_ids": assigned, "display_name": member.display_name}
+                    )
+                    await self.bot.db.add_rank_role_backup(guild.id, member.id, assigned)
+            try:
+                backup_dir = Path.cwd() / "backups"
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                path = backup_dir / f"rank_roles_{guild.id}_{stamp}.json"
+                path.write_text(
+                    json.dumps(
+                        {"guild_id": guild.id, "created_at": datetime.now(timezone.utc).isoformat(), "members": backup_rows},
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError:
+                log.exception("Could not back up progression role assignments; leaving roles untouched")
+                return
+            await self.bot.db.set_migration_flag(backup_flag)
+
+        if not roles:
+            log.warning("No configured progression roles were found in guild %s", guild.id)
+            return
+        newcomer = progression_role(guild, self.bot.config, 0)
+        if newcomer is None:
+            log.warning("Newcomer role is missing in guild %s; no rank role assignments were changed", guild.id)
+            return
+        failures = 0
+        for member in members:
+            snapshot = await self.bot.db.get_muted_member_roles(guild.id, member.id)
+            basis = snapshot if snapshot is not None else [role.id for role in member.roles]
+            assigned = [role_id for role_id in basis if role_id in role_ids]
+            if snapshot is not None:
+                saved_roles = [role_id for role_id in snapshot if role_id not in role_ids]
+                saved_roles.append(newcomer.id)
+                await self.bot.db.replace_muted_member_roles(guild.id, member.id, saved_roles)
+                continue
+            if member.top_role >= guild.me.top_role:
+                failures += 1
+                await post_bot_log(
+                    self.bot, guild, title="⚠️ Progression Role Hierarchy",
+                    description=f"Could not reset progression roles for {member.mention} (`{member.id}`): their top role is at or above the bot.",
+                )
+                continue
+            current = [role for role in member.roles if role.id not in role_ids]
+            if newcomer not in current:
+                current.append(newcomer)
+            try:
+                await member.edit(roles=current, reason="One-time migration to debate-message progression ranks")
+            except discord.HTTPException as exc:
+                failures += 1
+                log.warning("Could not reset progression roles for %s: %s", member.id, exc)
+        if failures:
+            await post_bot_log(
+                self.bot,
+                guild,
+                title="⚠️ Progression Role Migration Incomplete",
+                description=f"The role backup was saved, but {failures} member role update(s) failed. The migration will retry next start.",
+            )
+            return
+        await self.bot.db.set_migration_flag(flag)
+        log.info("Backed up and reset progression roles for %d members in guild %s", len(members), guild.id)
+
+    async def _reconcile_all_members(self, guild: discord.Guild) -> None:
+        if not guild.chunked:
+            try:
+                await guild.chunk(cache=True)
+            except discord.HTTPException:
+                pass
+        for member in guild.members:
+            if not member.bot:
+                await self._reconcile_member(member, announce=False)
+
+    async def _reconcile_member(self, member: discord.Member, *, announce: bool) -> None:
+        if member.bot or member.guild.me is None:
+            return
+        async with get_user_lock(member.guild.id, member.id):
+            count = await self.bot.db.get_debate_message_count(member.id)
+            roles = progression_roles(member.guild, self.bot.config)
+            if not roles:
+                return
+            rank_ids = {role.id for role in roles}
+            snapshot = await self.bot.db.get_muted_member_roles(member.guild.id, member.id)
+            current_ids = set(snapshot or []) if snapshot is not None else {role.id for role in member.roles}
+            existing_indexes = [
+                index for index, _ in enumerate(PROGRESSION_RANKS)
+                if (role := progression_role(member.guild, self.bot.config, index)) is not None
+                and role.id in current_ids
+            ]
+            old_index = max(existing_indexes, default=0)
+            desired_index = max(old_index, rank_index_for_count(count))
+            desired = progression_role(member.guild, self.bot.config, desired_index)
+            if desired is None:
+                log.warning("Configured rank role %s is missing in guild %s", PROGRESSION_RANKS[desired_index][0], member.guild.id)
+                return
+            if desired >= member.guild.me.top_role:
+                log.warning("Bot cannot assign progression role %s in guild %s", desired.name, member.guild.id)
+                await post_bot_log(
+                    self.bot, member.guild, title="⚠️ Progression Role Hierarchy",
+                    description=f"Could not assign {desired.name} to {member.mention} (`{member.id}`): the rank role is at or above the bot.",
+                )
+                return
+
+            if snapshot is not None:
+                updated = [role_id for role_id in snapshot if role_id not in rank_ids]
+                updated.append(desired.id)
+                if updated != snapshot:
+                    await self.bot.db.replace_muted_member_roles(member.guild.id, member.id, updated)
+            else:
+                kept = [role for role in member.roles if role.id not in rank_ids]
+                target_roles = list({role.id: role for role in (*kept, desired)}.values())
+                if {r.id for r in member.roles} != {r.id for r in target_roles}:
+                    try:
+                        await member.edit(roles=target_roles, reason=f"Progression rank: {PROGRESSION_RANKS[desired_index][0]}")
+                    except discord.HTTPException as exc:
+                        log.warning("Could not apply progression role to %s: %s", member.id, exc)
+                        await post_bot_log(
+                            self.bot, member.guild, title="⚠️ Progression Role Update Failed",
+                            description=f"Could not assign {PROGRESSION_RANKS[desired_index][0]} to {member.mention}: {exc}",
+                        )
+                        return
+            if announce and desired_index > old_index:
+                await self._announce_rank_up(member, PROGRESSION_RANKS[desired_index][0])
+
+    async def _announce_rank_up(self, member: discord.Member, rank_name: str) -> None:
+        channel_id = self.bot.config.member_milestones_channel_id
+        channel = member.guild.get_channel(channel_id) if channel_id else None
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            return
+        try:
+            await channel.send(
+                f"Congratulations {member.mention}! Your debate contributions have earned you the **{rank_name}** rank.",
+                allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False),
+            )
+        except discord.HTTPException:
+            log.warning("Could not post the rank-up notice for %s", member.id)
+
+    async def _is_rankable_channel(self, channel: Any) -> bool:
+        if not isinstance(channel, (discord.TextChannel, discord.Thread, discord.ForumChannel)):
+            return False
+        cfg = self.bot.config
+        parent = channel.parent if isinstance(channel, discord.Thread) else channel
+        if channel.id in cfg.rank_excluded_channel_ids or parent.id in cfg.rank_excluded_channel_ids:
+            return False
+        if parent.id in cfg.moderation_exempt_channel_ids:
+            return False
+        if getattr(parent, "category_id", None) in cfg.moderation_exempt_category_ids:
+            return False
+        if parent.id in cfg.allowed_language_channel_ids or parent.id in cfg.additional_language_channel_ids:
+            return False
+        if cfg.additional_language_forum_id and parent.id == cfg.additional_language_forum_id:
+            return False
+        if cfg.report_category_id and getattr(parent, "category_id", None) == cfg.report_category_id:
+            return False
+        if isinstance(channel, discord.Thread) and channel.parent_id in cfg.rank_excluded_channel_ids:
+            return False
+        name = parent.name.casefold()
+        category = getattr(parent, "category", None)
+        category_name = category.name.casefold() if category else ""
+        if any(word in name for word in ("ticket", "staff", "mod-log", "bot-log", "moderator-chat", "staff-chat", "language")):
+            return False
+        if any(word in category_name for word in ("staff", "moderation", "ticket", "language")):
+            return False
+        if channel.guild:
+            ticket_ids = await self.bot.db.get_ticket_channel_ids(channel.guild.id)
+            if channel.id in ticket_ids or parent.id in ticket_ids:
+                return False
+        return True
+
+    @staticmethod
+    def _prefilter(content: str) -> str | None:
+        text = content.strip()
+        if len(text) < 20 or _COMMAND_RE.match(text):
+            return None
+        without_links = _URL_RE.sub(" ", text)
+        without_emoji = _CUSTOM_EMOJI_RE.sub(" ", without_links)
+        letters = sum(ch.isalnum() for ch in without_emoji)
+        if letters < 12:
+            return None
+        normalized = unicodedata.normalize("NFKC", without_emoji).casefold()
+        normalized = _SPACE_RE.sub(" ", normalized).strip()
+        return normalized or None
+
+    def _is_duplicate_or_near_duplicate(self, user_id: int, normalized: str, created_at: float) -> bool:
+        recent = self._fingerprints[user_id]
+        while recent and created_at - recent[0][0] > 86400:
+            recent.popleft()
+        duplicate = any(
+            normalized == existing or difflib.SequenceMatcher(None, normalized, existing).ratio() >= 0.93
+            for _, existing in recent
+        )
+        recent.append((created_at, normalized))
+        while len(recent) > 30:
+            recent.popleft()
+        return duplicate
+
+    async def _enqueue_message(
+        self,
+        message: discord.Message,
+        previous: list[dict[str, str]],
+        *,
+        priority: int,
+        backfill: bool,
+        future: asyncio.Future[None] | None = None,
+    ) -> None:
+        text = (message.content or "").strip()
+        normalized = self._prefilter(text)
+        created_at = message.created_at.timestamp()
+        if normalized is None or self._is_duplicate_or_near_duplicate(message.author.id, normalized, created_at):
+            await self.bot.db.save_rank_message(
+                message_id=message.id, user_id=message.author.id, channel_id=message.channel.id,
+                created_at=created_at, counted=False,
+            )
+            if backfill:
+                await self.bot.db.set_rank_cursor(message.guild.id, message.channel.id, message.id)
+            if future and not future.done():
+                future.set_result(None)
+            return
+        if await self.bot.db.has_rank_message(message.id):
+            if future and not future.done():
+                future.set_result(None)
+            return
+
+        category = getattr(getattr(message.channel, "category", None), "name", "")
+        channel_type = "thread" if isinstance(message.channel, discord.Thread) else (
+            "forum" if isinstance(message.channel, discord.ForumChannel) else "text"
+        )
+        reply: dict[str, str] | None = None
+        if message.reference and message.reference.message_id:
+            referenced = message.reference.resolved
+            if not isinstance(referenced, discord.Message):
+                try:
+                    referenced = await message.channel.fetch_message(message.reference.message_id)
+                except discord.HTTPException:
+                    referenced = None
+            if isinstance(referenced, discord.Message):
+                reply = {
+                    "id": str(referenced.id),
+                    "author": referenced.author.display_name,
+                    "content": (referenced.content or "")[:700],
+                }
+        job = RankJob(
+            guild_id=message.guild.id,
+            message_id=message.id,
+            user_id=message.author.id,
+            channel_id=message.channel.id,
+            created_at=created_at,
+            author_name=message.author.display_name,
+            content=text[:1800],
+            previous_messages=previous[-8:],
+            channel_name=message.channel.name,
+            category_name=category,
+            channel_type=channel_type,
+            reply=reply,
+            priority=priority,
+            backfill=backfill,
+            future=future,
+        )
+        self._sequence += 1
+        await self.queue.put((priority, self._sequence, job))
+
+    async def _recent_context(
+        self, channel: discord.TextChannel | discord.Thread, message: discord.Message
+    ) -> list[dict[str, str]]:
+        context: list[dict[str, str]] = []
+        try:
+            async for previous in channel.history(limit=8, before=message, oldest_first=False):
+                context.append(
+                    {"id": str(previous.id), "author": previous.author.display_name, "content": (previous.content or "")[:700]}
+                )
+        except discord.HTTPException:
+            return []
+        return list(reversed(context))
+
+    async def _worker_loop(self) -> None:
+        await self._startup_ready.wait()
+        while True:
+            _priority, _sequence, first = await self.queue.get()
+            jobs = [first]
+            while len(jobs) < BATCH_SIZE:
+                try:
+                    jobs.append(self.queue.get_nowait()[2])
+                except asyncio.QueueEmpty:
+                    break
+            try:
+                await self._process_batch(jobs)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Unexpected debate message classification error")
+                self._retry_jobs(jobs)
+            finally:
+                for _ in jobs:
+                    self.queue.task_done()
+
+    async def _process_batch(self, jobs: list[RankJob]) -> None:
+        await self._startup_ready.wait()
+        pending: list[RankJob] = []
+        for job in jobs:
+            async with get_user_lock(job.guild_id, job.user_id):
+                if await self.bot.db.has_rank_message(job.message_id):
+                    self._finish_job(job)
+                    continue
+                if await self.bot.db.is_rank_message_deleted(job.message_id):
+                    self._finish_job(job)
+                    continue
+                if await self.bot.db.is_message_moderated(job.message_id):
+                    await self.bot.db.save_rank_message(
+                        message_id=job.message_id, user_id=job.user_id, channel_id=job.channel_id,
+                        created_at=job.created_at, counted=False,
+                    )
+                    self._finish_job(job)
+                    continue
+            pending.append(job)
+        if not pending:
+            return
+        if self.groq is None or not self.groq.is_configured:
+            self._retry_jobs(pending)
+            return
+        payloads = [
+            {
+                "id": str(job.message_id),
+                "channel": job.channel_name,
+                "category": job.category_name,
+                "channel_type": job.channel_type,
+                "previous_messages": job.previous_messages,
+                "replied_to_message": job.reply,
+                "target_message": {"author": job.author_name, "content": job.content},
+            }
+            for job in pending
+        ]
+        try:
+            classifications = await self.groq.classify_debate_batch(payloads)
+        except Exception as exc:
+            log.warning("Debate message batch failed; retrying with backoff: %s", exc)
+            self._retry_jobs(pending)
+            return
+
+        now = time.time()
+        for job in pending:
+            inserted = False
+            counted = False
+            async with get_user_lock(job.guild_id, job.user_id):
+                if await self.bot.db.is_rank_message_deleted(job.message_id):
+                    counted = False
+                    await self.bot.db.remove_rank_message(job.message_id)
+                elif await self.bot.db.is_message_moderated(job.message_id):
+                    counted = False
+                else:
+                    counted = bool(classifications.get(str(job.message_id), False))
+                if counted:
+                    per_minute = await self.bot.db.count_rank_messages_in_window(
+                        job.user_id, job.created_at - 60, job.created_at + 1
+                    )
+                    if per_minute >= MAX_COUNTED_PER_MINUTE:
+                        counted = False
+                inserted = await self.bot.db.save_rank_message(
+                    message_id=job.message_id,
+                    user_id=job.user_id,
+                    channel_id=job.channel_id,
+                    created_at=job.created_at,
+                    counted=counted,
+                    classified_at=now,
+                )
+                if job.backfill:
+                    await self.bot.db.set_rank_cursor(job.guild_id, job.channel_id, job.message_id)
+                self._finish_job(job)
+            if inserted and counted:
+                guild = self.bot.get_guild(job.guild_id)
+                member = guild.get_member(job.user_id) if guild else None
+                if member:
+                    await self._reconcile_member(member, announce=not job.backfill)
+        await asyncio.sleep(0.35)
+
+    def _finish_job(self, job: RankJob) -> None:
+        if job.future and not job.future.done():
+            job.future.set_result(None)
+
+    def _retry_jobs(self, jobs: list[RankJob]) -> None:
+        for job in jobs:
+            job.attempts += 1
+            asyncio.create_task(self._retry_one(job), name=f"rank_retry_{job.message_id}")
+
+    async def _retry_one(self, job: RankJob) -> None:
+        delay = min(300, 2 ** min(job.attempts, 8))
+        await asyncio.sleep(delay)
+        self._sequence += 1
+        await self.queue.put((job.priority, self._sequence, job))
+
+    async def _backfill_guild(self, guild: discord.Guild) -> None:
+        channels = await self._backfill_channels(guild)
+        total = 0
+        for channel in channels:
+            cursor = await self.bot.db.get_rank_cursor(guild.id, channel.id)
+            if cursor and cursor.get("complete"):
+                continue
+            after_id = int(cursor.get("after_message_id", 0)) if cursor else 0
+            previous: deque[dict[str, str]] = deque(maxlen=8)
+            pending: list[asyncio.Future[None]] = []
+            last_seen = after_id
+            try:
+                kwargs: dict[str, Any] = {"limit": 100, "oldest_first": True}
+                if after_id:
+                    kwargs["after"] = discord.Object(id=after_id)
+                async for message in channel.history(**kwargs):
+                    if message.id <= after_id:
+                        continue
+                    if not message.author.bot:
+                        done = asyncio.get_running_loop().create_future()
+                        await self._enqueue_message(
+                            message,
+                            list(previous),
+                            priority=1,
+                            backfill=True,
+                            future=done,
+                        )
+                        pending.append(done)
+                        if len(pending) >= BATCH_SIZE:
+                            await asyncio.gather(*pending)
+                            pending.clear()
+                    last_seen = message.id
+                    previous.append(
+                        {"id": str(message.id), "author": message.author.display_name, "content": (message.content or "")[:700]}
+                    )
+                if pending:
+                    await asyncio.gather(*pending)
+                await self.bot.db.set_rank_cursor(guild.id, channel.id, last_seen, complete=True)
+                total += 1
+            except asyncio.CancelledError:
+                raise
+            except discord.Forbidden:
+                log.warning("Cannot backfill channel %s: history permission is missing", channel.id)
+                await post_bot_log(
+                    self.bot, guild, title="⚠️ Debate History Backfill Skipped",
+                    description=f"Could not read history in {channel.mention}; grant View Channel and Read Message History to include it.",
+                )
+                await self.bot.db.set_rank_cursor(guild.id, channel.id, last_seen, complete=True)
+            except discord.HTTPException as exc:
+                log.warning("Backfill stopped in channel %s and will resume next start: %s", channel.id, exc)
+                break
+            if total and total % 10 == 0:
+                await post_bot_log(
+                    self.bot, guild, title="Debate Message Backfill Progress",
+                    description=f"Finished {total} channels. Continuing through member-visible text, forum, and thread history.",
+                    color=discord.Color.blue(),
+                )
+        await self._reconcile_all_members(guild)
+        await post_bot_log(
+            self.bot, guild, title="Debate Message Backfill Finished",
+            description=f"Completed history scan for {total} channels that were available to the bot.",
+            color=discord.Color.green(),
+        )
+
+    async def _backfill_channels(self, guild: discord.Guild) -> list[Any]:
+        result: dict[int, Any] = {}
+        for channel in guild.text_channels:
+            if await self._is_rankable_channel(channel):
+                result[channel.id] = channel
+        threads: dict[int, discord.Thread] = {
+            thread.id: thread for thread in guild.threads if await self._is_rankable_channel(thread)
+        }
+        for parent in (*guild.text_channels, *guild.forums):
+            if not await self._is_rankable_channel(parent):
+                continue
+            if isinstance(parent, discord.ForumChannel):
+                try:
+                    async for thread in parent.archived_threads(limit=None):
+                        if await self._is_rankable_channel(thread):
+                            threads[thread.id] = thread
+                except (discord.Forbidden, discord.HTTPException, AttributeError, TypeError) as exc:
+                    log.info("Archived forum history unavailable for %s: %s", parent.id, exc)
+            else:
+                for private in (False, True):
+                    try:
+                        iterator = parent.archived_threads(limit=None, private=private)
+                        async for thread in iterator:
+                            if await self._is_rankable_channel(thread):
+                                threads[thread.id] = thread
+                    except (discord.Forbidden, discord.HTTPException, AttributeError, TypeError) as exc:
+                        log.info("Archived thread history (%s) unavailable for %s: %s", private, parent.id, exc)
+        result.update(threads)
+        return sorted(result.values(), key=lambda channel: channel.id)
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(ProgressionCog(bot))

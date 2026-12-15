@@ -1,8 +1,7 @@
-"""Comprehensive tests for Groq AI moderation, escalation, vision, forums, and persistence."""
+"""Tests for text moderation, warnings, forums, and persistence."""
 
 from __future__ import annotations
 
-import io
 import json
 import re
 from pathlib import Path
@@ -11,7 +10,6 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 import pytest_asyncio
-from PIL import Image
 
 from cogs.ai_moderation import (
     AIModerationCog,
@@ -27,9 +25,8 @@ from utils.groq_moderator import (
     extract_promotion_candidates,
     looks_non_english_candidate,
     parse_moderation_decision,
-    prepare_visual_frames,
 )
-from utils.mod_actions import apply_escalation_punishments, apply_promotion_strike
+from utils.mod_actions import apply_escalation_punishments
 
 
 @pytest_asyncio.fixture
@@ -43,7 +40,7 @@ async def db(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_three_warnings_trigger_mute_and_reset_active_cycle(db: Database) -> None:
+async def test_three_warnings_trigger_mute_and_keep_history(db: Database) -> None:
     # Warnings 1 & 2 stay active without muting
     w1 = await db.record_warning_with_escalation(
         guild_id=1,
@@ -85,7 +82,7 @@ async def test_three_warnings_trigger_mute_and_reset_active_cycle(db: Database) 
     )
     assert dup["duplicate"] is True
 
-    # 3rd warning triggers 24h mute and resets active warnings to 0 while preserving history
+    # 3rd warning triggers a 24-hour role mute; active warnings clear when unmuted.
     w3 = await db.record_warning_with_escalation(
         guild_id=1,
         user_id=100,
@@ -98,54 +95,21 @@ async def test_three_warnings_trigger_mute_and_reset_active_cycle(db: Database) 
     )
     assert w3["triggered_mute"] is True
     assert w3["mute_duration_hours"] == 24
-    assert w3["active_warnings"] == 0
+    assert w3["active_warnings"] == 3
     assert w3["total_warnings"] == 3
     assert w3["total_mutes"] == 1
     assert w3["triggered_ban"] is False
 
     # Historical warnings remain preserved
     all_warnings = await db.get_warnings(1, 100, active_only=False)
-    active_warnings = await db.get_warnings(1, 100, active_only=True)
     assert len(all_warnings) == 3
-    assert len(active_warnings) == 0
+    assert len(await db.get_warnings(1, 100, active_only=True)) == 3
+    await db.clear_warnings(1, 100, active_only=True)
+    assert await db.get_warnings(1, 100, active_only=True) == []
+    assert len(await db.get_warnings(1, 100, active_only=False)) == 3
 
 
 @pytest.mark.asyncio
-async def test_three_mutes_trigger_ban_and_persist_across_restart(tmp_path: Path) -> None:
-    db_file = tmp_path / "persist.db"
-    db1 = Database(db_file)
-    await db1.connect()
-
-    for idx in range(1, 10):
-        res = await db1.record_warning_with_escalation(
-            guild_id=7,
-            user_id=55,
-            username="repeat_offender",
-            moderator_id=999,
-            reason=f"Violation #{idx}",
-            category="targeted_harassment",
-            severity=75 if idx <= 3 else 90,
-            event_key=f"cycle:{idx}",
-        )
-
-    assert res["triggered_mute"] is True
-    assert res["total_mutes"] == 3
-    assert res["triggered_ban"] is True
-    await db1.close()
-
-    # Simulate bot restart by opening a fresh Database instance on same file
-    db2 = Database(db_file)
-    await db2.connect()
-    try:
-        summary = await db2.get_user_punishment_summary(7, 55)
-        assert summary["active_warnings"] == 0
-        assert summary["total_warnings"] == 9
-        assert summary["total_mutes"] == 3
-        assert summary["total_bans"] == 1
-        assert len(await db2.get_mutes(7, 55)) == 3
-        assert len(await db2.get_bans(7, 55)) == 1
-    finally:
-        await db2.close()
 
 
 def test_decision_calibration_low_confidence_and_malformed_json() -> None:
@@ -189,20 +153,6 @@ def test_decision_calibration_low_confidence_and_malformed_json() -> None:
     assert d_bad.action == "escalate"
 
 
-def test_prepare_visual_frames_upscales_tiny_emojis_and_samples_gifs() -> None:
-    # Tiny 16x16 emoji should upscale to >= 64px so Groq vision never rejects <32px
-    tiny_buf = io.BytesIO()
-    Image.new("RGBA", (16, 16), (0, 128, 255, 255)).save(tiny_buf, format="PNG")
-    frames = prepare_visual_frames(tiny_buf.getvalue())
-    assert len(frames) == 1
-    assert frames[0].startswith("data:image/jpeg;base64,")
-
-    # Multi-frame animated GIF -> samples up to 3 frames
-    gif_buf = io.BytesIO()
-    imgs = [Image.new("RGB", (80, 80), c) for c in [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (255, 0, 255)]]
-    imgs[0].save(gif_buf, format="GIF", save_all=True, append_images=imgs[1:], duration=50, loop=0)
-    gif_frames = prepare_visual_frames(gif_buf.getvalue(), max_frames=3)
-    assert len(gif_frames) == 3
 
 
 @pytest.mark.asyncio
@@ -222,16 +172,6 @@ async def test_api_failure_never_crashes_moderation_engine() -> None:
     assert decision.action == "allow"
     assert decision.error is not None
 
-    buf = io.BytesIO()
-    Image.new("RGB", (64, 64), (200, 10, 10)).save(buf, format="PNG")
-    v_decision = await mod.evaluate_visual_bytes(
-        buf.getvalue(),
-        media_kind="image",
-        filename="pic.png",
-        message_id=10,
-        author_name="User",
-    )
-    assert v_decision.action == "escalate"
 
 
 @pytest.mark.asyncio
@@ -241,7 +181,6 @@ async def test_escalation_enforcement_dm_fallback_and_review_buttons(db: Databas
     bot.config = Config(
         token="dummy",
         warnings_before_mute=3,
-        mutes_before_ban=3,
         bot_log_channel_id=889,
     )
     bot.user = MagicMock()
@@ -265,6 +204,7 @@ async def test_escalation_enforcement_dm_fallback_and_review_buttons(db: Databas
     guild = MagicMock(spec=discord.Guild)
     guild.id = 1
     guild.name = "Debate Arena"
+    guild.owner_id = 1
     guild.roles = [muted_role]
     guild.me = MagicMock()
     guild.me.top_role = top_role
@@ -278,9 +218,10 @@ async def test_escalation_enforcement_dm_fallback_and_review_buttons(db: Databas
     target.mention = "<@222>"
     target.__str__ = lambda self: "Offender#0001"
     target.roles = []
-    target.add_roles = AsyncMock()
-    target.remove_roles = AsyncMock()
-    target.timeout = AsyncMock()
+    target.bot = False
+    target.top_role = MagicMock()
+    target.top_role.__ge__ = lambda self, other: False
+    target.edit = AsyncMock()
     # Simulate user with DMs disabled
     target.send = AsyncMock(side_effect=discord.Forbidden(MagicMock(), "Cannot send messages to this user"))
 
@@ -305,7 +246,7 @@ async def test_escalation_enforcement_dm_fallback_and_review_buttons(db: Databas
     assert outcome["dm_delivered"] is False
     assert outcome["triggered_mute"] is True
     assert outcome["mute_applied"] is True
-    target.add_roles.assert_awaited_once()
+    target.edit.assert_awaited_once()
     assert log_channel.send.await_count == 3
     assert bot_log_channel.send.await_count == 3
 
@@ -314,7 +255,7 @@ async def test_escalation_enforcement_dm_fallback_and_review_buttons(db: Databas
 
 
 @pytest.mark.asyncio
-async def test_forum_and_visual_job_pipeline_deletes_and_warns(db: Database) -> None:
+async def test_forum_job_pipeline_deletes_and_warns(db: Database) -> None:
     bot = MagicMock()
     bot.db = db
     bot.config = Config(token="dummy", groq_api_key="gsk_fake")
@@ -323,21 +264,6 @@ async def test_forum_and_visual_job_pipeline_deletes_and_warns(db: Database) -> 
 
     groq = MagicMock(spec=GroqModerator)
     groq.is_configured = True
-    groq.download_media = AsyncMock(return_value=b"fake_image_bytes")
-    groq.evaluate_visual_bytes = AsyncMock(
-        return_value=ModerationDecision(
-            action="delete_warn",
-            severity=96,
-            category="explicit_nudity",
-            targeted_user=None,
-            reason="Explicit pornographic attachment.",
-            context_summary="NSFW image posted in memes.",
-            confidence=0.98,
-            evidence=["901"],
-            source="vision",
-            model_used="qwen/qwen3.8-27b",
-        )
-    )
     groq.evaluate_text_context = AsyncMock(
         return_value=ModerationDecision(
             action="delete_warn",
@@ -369,46 +295,15 @@ async def test_forum_and_visual_job_pipeline_deletes_and_warns(db: Database) -> 
     member.__str__ = lambda self: "BadActor#1234"
     member.guild_permissions = discord.Permissions.none()
     member.send = AsyncMock()
-    member.timeout = AsyncMock()
     guild.get_member.return_value = member
-
-    # 1. Visual attachment deletion
-    img_msg = MagicMock(spec=discord.Message)
-    img_msg.delete = AsyncMock()
-    text_ch = MagicMock(spec=discord.TextChannel)
-    text_ch.fetch_message = AsyncMock(return_value=img_msg)
-
-    def _get_ch_or_thread(cid: int):
-        if cid == 1001:
-            return text_ch
-        if cid == 1002:
-            return forum_thread
-        return None
 
     forum_thread = MagicMock(spec=discord.Thread)
     forum_thread.delete = AsyncMock()
 
     guild.get_channel.return_value = log_ch
-    guild.get_channel_or_thread.side_effect = _get_ch_or_thread
+    guild.get_channel_or_thread.return_value = forum_thread
     bot.get_guild.return_value = guild
 
-    img_job = ModerationJob(
-        kind="message",
-        guild_id=1,
-        channel_id=1001,
-        message_id=901,
-        author_id=505,
-        author_name="BadActor",
-        content="",
-        channel_name="memes",
-        visual_items=(("gif", "bad.gif", "https://cdn.example/bad.gif"),),
-        event_key="msg:901:0:1",
-    )
-    await cog._process_job(img_job)
-    img_msg.delete.assert_awaited_once()
-    member.send.assert_awaited_once()
-
-    # 2. Forum thread deletion
     forum_job = ModerationJob(
         kind="forum_thread",
         guild_id=1,
@@ -494,106 +389,6 @@ async def test_rolling_60min_warning_expiry_prevents_stale_mute(db: Database) ->
 
 
 @pytest.mark.asyncio
-async def test_server_promotion_strikes_and_ban_escalation(db: Database) -> None:
-    bot = MagicMock()
-    bot.db = db
-    bot.config = Config(
-        token="dummy",
-        promotion_mute_duration_hours=48,
-        mutes_before_ban=3,
-        promotion_log_channel_id=701,
-        mute_log_channel_id=702,
-        ban_log_channel_id=702,
-        bot_log_channel_id=703,
-    )
-    promo_ch = MagicMock(spec=discord.TextChannel)
-    promo_ch.id = 701
-    promo_ch.send = AsyncMock()
-    mute_ch = MagicMock(spec=discord.TextChannel)
-    mute_ch.id = 702
-    mute_ch.send = AsyncMock()
-
-    muted_role = MagicMock(spec=discord.Role)
-    muted_role.id = 1576227359814721547
-    muted_role.name = "Muted"
-    muted_role.__ge__ = lambda self, other: False
-
-    top_role = MagicMock(spec=discord.Role)
-    top_role.position = 50
-
-    guild = MagicMock(spec=discord.Guild)
-    guild.id = 1
-    guild.name = "Debate"
-    guild.roles = [muted_role]
-    guild.me = MagicMock()
-    guild.me.top_role = top_role
-    guild.get_role.return_value = muted_role
-    guild.ban = AsyncMock()
-    guild.get_channel.side_effect = lambda cid: promo_ch if cid == 701 else (mute_ch if cid == 702 else None)
-
-    member = MagicMock(spec=discord.Member)
-    member.id = 303
-    member.mention = "<@303>"
-    member.__str__ = lambda self: "Promoter#0001"
-    member.roles = []
-    member.add_roles = AsyncMock()
-    member.remove_roles = AsyncMock()
-    member.send = AsyncMock()
-    member.timeout = AsyncMock()
-
-    # Strike 1: Final warning, NO mute, does NOT count toward active warnings
-    s1 = await apply_promotion_strike(
-        bot,
-        guild,
-        member,
-        moderator_id=999,
-        object_id="m1",
-        source_type="message",
-        content_excerpt="Join my server discord.gg/abc",
-        reason="External server invite",
-        event_key="promo:msg:m1",
-        channel_id=11,
-        message_id=101,
-        removed_item_desc="Message 101",
-    )
-    assert s1["strike_number"] == 1
-    assert s1["triggered_mute"] is False
-    assert (await db.get_user_punishment_summary(1, 303))["active_warnings"] == 0
-    assert "final warning" in member.send.call_args.args[0].lower()
-
-    # Duplicate event_key -> ignored
-    dup = await apply_promotion_strike(
-        bot,
-        guild,
-        member,
-        moderator_id=999,
-        object_id="m1",
-        source_type="message",
-        content_excerpt="Join my server discord.gg/abc",
-        reason="External server invite",
-        event_key="promo:msg:m1",
-    )
-    assert dup["duplicate"] is True
-
-    # Strike 2, 3, 4 -> 24h role-based mutes; 3rd mute (strike 4) triggers ban
-    for i in range(2, 5):
-        res = await apply_promotion_strike(
-            bot,
-            guild,
-            member,
-            moderator_id=999,
-            object_id=f"m{i}",
-            source_type="message",
-            content_excerpt="come to my server",
-            reason="Repeat server promotion",
-            event_key=f"promo:msg:m{i}",
-        )
-        assert res["triggered_mute"] is True
-        assert res["mute_duration_hours"] == 24
-
-    assert res["total_mutes"] == 3
-    assert res["triggered_ban"] is True
-    guild.ban.assert_awaited_once()
 
 
 def test_promotion_candidate_extractor_and_language_prefilter() -> None:

@@ -29,12 +29,12 @@ class HelpCenterView(discord.ui.View):
             return make_embed(
                 title="⚖️ Help — Debate System",
                 description=(
-                    "Run structured, timed debates with ELO rankings and community voting!\n\n"
+                    "Run structured debates, build your message-based progression, and vote on matches!\n\n"
                     "• `/debate create` — Open a lobby (or leave topic blank for a popup form)\n"
                     "• `/debate topics` — Browse curated topics & launch in one click\n"
                     "• `/debate list` — View open, active, and voting debates\n"
-                    "• `/debate profile [member]` — View ELO, W/L/D, and win rate\n"
-                    "• `/debate leaderboard` — Server rankings with sort & page buttons\n"
+                    "• `/debate profile [member]` — View progression rank, counted messages, and match record\n"
+                    "• `/debate leaderboard` — Debate-message rankings with sort and page buttons\n"
                     "• `/debate setup` — Configure default round lengths & channels"
                 ),
                 color=Colors.PRIMARY,
@@ -53,14 +53,14 @@ class HelpCenterView(discord.ui.View):
             )
         if section == "moderation":
             return make_embed(
-                title="🛡️ Help — AI & Manual Moderation",
+                title="🛡️ Help — Moderation Tools",
                 description=(
-                    "Context-aware Groq AI moderation + manual slash tools with escalation (`3 warnings = 1 mute`, `3 mutes = 1 ban`).\n\n"
-                    "• `/aimod status` — Live Groq models, queue stats & toggle buttons\n"
-                    "• `/aimod config` — Sensitivity, confidence threshold & mod-log settings\n"
-                    "• `/aimod scan_history` — Seed channel context history\n"
-                    "• `/aimod test` — Dry-run AI evaluation without punishing\n"
-                    "• `/mod purge`, `/mod timeout`, `/mod warn`, `/mod warnings`, `/mod history`, `/mod slowmode`"
+                    "Text moderation and staff tools help keep discussions respectful.\n\n"
+                    "• `/automod status` — View moderation service status and controls\n"
+                    "• `/automod config` — Configure moderation settings\n"
+                    "• `/automod scan_history` and `/automod test` — Staff review tools\n"
+                    "• `/mod purge`, `/mod warn`, `/mod warnings`, `/mod history`, `/mod slowmode`\n"
+                    "• `/mute add`, `/unmute`, `/ban`, `/unban`"
                 ),
                 color=Colors.WARNING,
             )
@@ -76,19 +76,19 @@ class HelpCenterView(discord.ui.View):
                     "• `/channels blueprint` — Browse channel layout & policies\n"
                     "• `/channels lock` / `/channels unlock` — Lock or unlock channels with toggle buttons\n"
                     "• `/reportpanel` & `/supportpanel` — Post private Report & Support ticket panels\n"
-                    "• `/rulespanel` & `/guidepanel` — Post server rules & newcomer server guide\n"
+                    "• `/rulespanel` — Post server rules\n"
                     "• `/help`, `/ping`, `/serverinfo`, `/userinfo`, `/announce`, `/sync`"
                 ),
                 color=Colors.SUCCESS,
             )
         return make_embed(
-            title="🤖 Modern Debate Bot — Command Center",
+            title="⚖️ Debate — Command Center",
             description=(
-                "Welcome! Everything in this bot is powered by **Slash Commands (`/`)** and **Interactive Buttons**.\n\n"
+                "Welcome! Use **Slash Commands (`/`)** and **Interactive Buttons** to take part in the server.\n\n"
                 "Choose a category below to explore commands:\n"
-                "• ⚖️ **Debates** — Lobbies, round timers, voting, ELO leaderboard\n"
+                "• ⚖️ **Debates** — Lobbies, round timers, voting, debate-message leaderboard\n"
                 "• 📊 **Polls** — Live button polls with progress bars\n"
-                "• 🛡️ **Moderation** — Purge, timeout, warnings, slowmode\n"
+                "• 🛡️ **Moderation** — Warnings, mutes, bans, slowmode\n"
                 "• 🧰 **Roles & Utilities** — 100-role setup, self-assign hub, info & announcements"
             ),
             color=Colors.PRIMARY,
@@ -207,23 +207,13 @@ class UserInfoView(discord.ui.View):
     async def debate_profile(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        if not interaction.guild_id:
+        if not interaction.guild_id or interaction.guild is None:
             return
-        stats = await self.bot.db.get_user_stats(interaction.guild_id, self.target.id)
-        total = stats["wins"] + stats["losses"] + stats["draws"]
-        win_rate = round((stats["wins"] / total) * 100) if total else 0
-        embed = make_embed(
-            title=f"⚖️ Debate Profile — {self.target.display_name}",
-            description=(
-                f"**ELO Rating:** `{stats['elo']}`\n"
-                f"**Record:** `{stats['wins']}W - {stats['losses']}L - {stats['draws']}D` ({win_rate}% win rate)\n"
-                f"**Debates Joined:** `{stats['debates_joined']}`\n"
-                f"**Votes Cast:** `{stats['votes_cast']}`"
-            ),
-            color=Colors.PRIMARY,
-        )
-        embed.set_thumbnail(url=self.target.display_avatar.url)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        from cogs.rankings import ProfileCardView, build_profile_attachment
+
+        file, embed = await build_profile_attachment(self.bot, interaction.guild_id, self.target)
+        view = ProfileCardView(self.bot, interaction.guild, self.target)
+        await interaction.response.send_message(file=file, embed=embed, view=view, ephemeral=True)
 
 
 class AckButton(

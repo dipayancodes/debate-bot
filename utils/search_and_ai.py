@@ -238,7 +238,7 @@ async def generate_balanced_topic(
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     recent_motions = await db.get_recent_motions(config.guild_id or 0, limit=25)
 
-    search_data = {"is_live": False, "retrieved_date": today_str, "articles": [], "note": "AI knowledge"}
+    search_data = {"is_live": False, "retrieved_date": today_str, "articles": [], "note": "Background reference"}
     if use_web:
         query = f"latest {category} policy debate news controversy {datetime.now(timezone.utc).strftime('%B %Y')}"
         search_data = await search_web_with_budget(
@@ -249,7 +249,7 @@ async def generate_balanced_topic(
     if client is None:
         return {
             "motion": f"This house believes that {category.lower()} policies should prioritize public transparency over institutional speed.",
-            "background": "Generated offline because AI API key is not configured.",
+            "background": "A balanced debate topic is available from a local fallback.",
             "args_for": ["Increases public accountability.", "Reduces hidden bias.", "Builds long-term institutional trust."],
             "args_against": ["Slows urgent decision-making.", "Creates compliance overhead.", "Can expose sensitive negotiations."],
             "key_terms": [category, "Accountability", "Policy Tradeoff"],
@@ -330,14 +330,14 @@ async def run_ai_debate_tool(
     user_input: str,
     user_id: int = 0,
 ) -> dict[str, Any]:
-    """Execute /ai debate assistant tools (factcheck uses Tavily web search)."""
+    """Execute debate practice and research tools (factcheck uses Tavily web search)."""
     search_data = {"is_live": False, "articles": [], "note": ""}
     if tool_kind in ("factcheck", "research", "evidence"):
         search_data = await search_web_with_budget(db, config, user_input, user_id=user_id)
 
     client, http_client = _make_groq_client(config)
     if client is None:
-        return {"text": "AI API key is not configured.", "sources": [], "is_live": False}
+        return {"text": "This tool is temporarily unavailable. Please try again shortly.", "sources": [], "is_live": False}
 
     instructions = {
         "practice": "Act as a sparring debate opponent. Present a sharp counter-argument and ask one probing question.",
@@ -354,7 +354,8 @@ async def run_ai_debate_tool(
     sys_msg = (
         f"You are a neutral debate assistant for the 'Debate' server.\n"
         f"{instructions.get(tool_kind, 'Help the user analyze this debate topic neutrally.')}\n"
-        "Stay unbiased, concise (under 1500 characters), and admit uncertainty when sources are lacking."
+        "Stay unbiased, concise (under 1500 characters), and admit uncertainty when sources are lacking. "
+        "Do not mention how this response was produced or refer to yourself as an artificial intelligence or model."
     )
     user_msg = user_input
     if search_data["articles"]:
@@ -371,8 +372,9 @@ async def run_ai_debate_tool(
             max_tokens=900,
         )
         text = (resp.choices[0].message.content or "").strip()
-    except Exception as exc:
-        text = f"AI assistant temporarily unavailable: {exc}"
+    except Exception:
+        log.exception("Debate practice or research request failed")
+        text = "This tool is temporarily unavailable. Please try again shortly."
     finally:
         await client.close()
         if http_client:

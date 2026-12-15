@@ -8,10 +8,10 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - `/debate create` — Start a debate lobby (pass options inline or leave `topic` blank to open a popup Modal).
 - **Persistent Lobby Buttons:** `Join FOR 🟢`, `Join AGAINST 🔴`, `Leave Side ↩️`, `Start Debate ▶️`, `Cancel ✖️`.
 - **Automated Debate Arena:** Creates a dedicated Discord Thread, tracks timed rounds in the background, and provides `Next Round ⏭️`, `Open Voting 🗳️`, `End Now 🏁`, and `Rules & Info ℹ️` buttons.
-- **Community Voting & ELO:** Audience voting buttons (`Vote FOR`, `Vote AGAINST`, `Live Tally`, `Close & Crown Winner`) with automatic ELO updates and debater self-vote protection.
+- **Community Voting & Match Ratings:** Audience voting buttons (`Vote FOR`, `Vote AGAINST`, `Live Tally`, `Close & Crown Winner`) with automatic match-rating updates and debater self-vote protection.
 - `/debate topics` — Interactive topic generator by category with a **Launch This Debate 🚀** button.
 - `/debate list` — Active/open/voting debate browser with filter buttons.
-- `/debate profile` & `/debate leaderboard` — ELO, W/L/D records, sortable & paginated rankings.
+- `/debate profile` & `/debate leaderboard` — Progression rank, counted debate messages, progress, W/L/D records, sortable & paginated rankings.
 - `/debate setup` — Configure default debate channel, mod-log channel, and round/voting timers.
 
 ### 📊 Interactive Polls (`/poll`)
@@ -29,28 +29,30 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - `/channels blueprint` — Interactive category browser showing channel types, limits, and permission policies.
 - `/channels lock` & `/channels unlock` — Lock/unlock channels with persistent toggle buttons.
 
-### 🛡️ Moderation & Groq AI Moderation (`/mod`, `/aimod`, `/mute`, `/unmute`)
-- **Context-Aware Groq AI Moderation:** Automatically inspects server messages, replies, edits, Discord Forum posts/titles, uploaded images, animated GIFs/stickers, custom emojis, and embedded media using `openai/gpt-oss-120b` (text/reasoning), `openai/gpt-oss-safeguard-20b` (fallback/safety), and `qwen/qwen3.8-27b` (vision).
-- **Debate-Safe Policy & Separate Log Routing:** Distinguishes discussing, quoting, condemning, or debating sensitive topics from genuine harassment, threats, and abuse. Routes events to dedicated channels (`mod log`, `warnings and deletions`, `mutes and bans`, `media mod logs`, `ai escalations`, `mod actions log`, `bot logs`) with 10s delayed deletion for confirmed serious text violations and immediate deletion for explicit visuals.
-- **English-Only & Server Promotion Enforcement:** Enforces English outside designated language spaces (`ADDITIONAL_LANGUAGE_FORUM_ID` and `ADDITIONAL_LANGUAGE_CHANNEL_IDS`). Runs a dedicated strict **Server Promotion** track (messages, edits, forum titles, threads, event descriptions, nicknames) with a one-time final warning on strike 1 and 24-hour role-based mutes on repeat offenses.
-- **Rolling Warning Window & Automated Escalation:** Warnings stay active for `WARNING_ACTIVE_MINUTES` (default 60 minutes) while keeping permanent history. **3 active warnings = 24-hour role-based mute** (`Muted` role, saving and restoring member roles), and **3 lifetime mutes = 1 server ban**, with short friendly DMs.
-- `/mute add`, `/mute config`, `/unmute`, `/aimod status|config|scan_history|test`, and `/mod purge|timeout|warn|warnings|history|slowmode`.
+### 🛡️ Moderation (`/mod`, `/automod`, `/mute`, `/unmute`, `/ban`, `/unban`)
+- Context-aware text moderation includes replies, forum posts, and discussion context. Messages with images are handled using their text only.
+- Debate-safe moderation distinguishes discussion, quotation, and rebuttal from targeted harassment, threats, and abuse. Actions route to the existing moderation, warning, mute, ban, and bot log channels.
+- English-only enforcement applies outside designated language spaces (`ADDITIONAL_LANGUAGE_FORUM_ID` and `ADDITIONAL_LANGUAGE_CHANNEL_IDS`). Server promotion enforcement covers messages, forum titles, threads, event descriptions, and names.
+- Warnings, role-based 24-hour mutes, and bans are recorded permanently. Mutes save and restore assignable member roles. Members receive concise private notices.
+- `/mute add`, `/mute config`, `/unmute`, `/ban`, `/unban`, `/automod status|config|scan_history|test`, and `/mod purge|warn|warnings|history|slowmode`.
 
-### 🎫 Tickets & Community Panels (`/reportpanel`, `/supportpanel`, `/rulespanel`, `/guidepanel`)
+### 🎫 Tickets & Community Panels (`/reportpanel`, `/supportpanel`, `/rulespanel`)
 - `/reportpanel` & `/supportpanel` — Administrator panels with persistent **Report a Member** and **General Support** buttons opening private tickets inside `REPORT_CATEGORY_ID`, plus the **Report DM Advertising** user context-menu command.
 - `/rulespanel` — Posts the English-only rules in consecutive messages under 2000 characters and attaches a `✅` reaction.
-- `/guidepanel` — Posts non-pinging embeds with clickable channel/role mentions covering member channels and the 25 Guest Rooms (excluding staff channels).
+- The server guide is maintained as plain text in `content/server_guide.md` and synchronized to the configured guide channel when the bot starts.
 
-### 🎨 Rankings & Visual Image Cards (`/profile`, `/rank`, `/leaderboard`, `/achievements`, `/history`, `/stats`, `/season`)
-- Generates crisp Pillow PNG cards for `/profile`, `/rank`, `/leaderboard`, `/achievements`, `/history`, `/stats overview`, `/stats head-to-head`, and `/season info` using database-only progression ranks (`Newcomer` through `Grandmaster`) and earned achievements.
+### 🎨 Debate Progression & Image Cards (`/profile`, `/rank`, `/leaderboard`, `/achievements`, `/history`, `/stats`, `/season`)
+- Counts genuine debate contributions, assigns the matching progression rank (`Newcomer` through `Grandmaster`), and shows debate-message progress in the profile and rankings cards.
+- Generates white-and-navy Pillow cards for profiles, rankings, debate statistics, and tournament results.
 
 ### 🌍 Topics, Web Research & Scheduling (`/topic`)
 - `/topic random`, `/topic current`, `/topic research` (Tavily + Trafilatura with 6h caching, per-user cooldowns, and monthly budget caps), `/topic suggest` (staff approval queue), `/topic vote`, and `/topic history`.
 - Automatic **Daily (`00:00` UTC)** and **Weekly (`Monday 00:00` UTC)** topic posts with persistent thread buttons (`DailyTopicButton`, `WeeklyTopicButton`).
 
-### 🏟️ Debate Arena, Tournaments, AI Tools & Admin (`/timer`, `/poi`, `/judge`, `/audience`, `/ai`, `/tournament`, `/matchmaking`, `/practice`, `/setup`, `/settings`)
+### 🏟️ Debate Arena, Tournaments & Admin (`/timer`, `/poi`, `/judge`, `/audience`, `/debate-tools`, `/tournament`, `/matchmaking`, `/practice`, `/setup`, `/settings`)
 - **Live Debate Tools:** `/timer`, `/poi`, `/judge`, `/audience vote`, `/archive`, and expanded `/debate` subcommands (`challenge`, `open`, `accept`, `decline`, `coinflip`, `info`, `cancel`, `forfeit`, `schedule`, `register`, `rematch`).
-- **AI Debate Coach & Engagement:** `/ai` tools, `/changemymind`, `/devilsadvocate`, `/hottake`, `/fallacy daily`, `/trivia`, `/glossary`, `/resources`, `/formats`, `/practice`, `/matchmaking`, `/tournament`, `/setup`, and `/settings`.
+- **Debate Coaching & Engagement:** `/debate-tools` commands, `/changemymind`, `/devilsadvocate`, `/hottake`, `/fallacy daily`, `/trivia`, `/glossary`, `/resources`, `/formats`, `/practice`, `/matchmaking`, `/tournament`, `/setup`, and `/settings`.
+- Personal voice rooms include remembered owner settings, a private control panel, and room-only moderation actions.
 
 ### 🧰 Utilities (`/help`, `/ping`, `/serverinfo`, `/userinfo`, `/announce`, `/sync`)
 - Tabbed `/help` Center, refreshable `/ping`, inspectable `/serverinfo` and `/userinfo`, Modal-powered `/announce` with a persistent **Acknowledge 👍** counter button, and `/sync` for admins.
@@ -60,8 +62,8 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 1. Configure `.env` (see [.env.example](.env.example)):
    - `TOKEN` (or `DISCORD_BOT_TOKEN`) — Your Discord bot token.
    - `GROQ_API_KEY` — Your Groq API key.
-   - `GROQ_TEXT_MODEL=openai/gpt-oss-120b`, `GROQ_SAFETY_MODEL=openai/gpt-oss-safeguard-20b`, `GROQ_VISION_MODEL=qwen/qwen3.8-27b`.
-   - Optional: `GUILD_ID`, `MODERATION_LOG_CHANNEL_ID`, `WARNINGS_BEFORE_MUTE=3`, `MUTES_BEFORE_BAN=3`, `FIRST_MUTE_DURATION_HOURS=24`, `MAX_MUTE_DURATION_HOURS=48`, `MODERATION_CONFIDENCE_THRESHOLD=0.85`.
+   - `GROQ_TEXT_MODEL=openai/gpt-oss-120b` and `GROQ_SAFETY_MODEL=openai/gpt-oss-safeguard-20b`.
+   - Fill in the new role and channel IDs listed in `.env.example` for progression, the guide, welcomes, and personal voice rooms.
 2. Install dependencies:
    ```powershell
    .\.venv\Scripts\python.exe -m pip install --use-feature=truststore -r requirements-dev.txt

@@ -220,7 +220,7 @@ async def test_bot_loads_all_cogs_and_slash_commands(tmp_path: Path) -> None:
             "roles",
             "channels",
             "mod",
-            "aimod",
+            "automod",
             "help",
             "ping",
             "serverinfo",
@@ -233,7 +233,7 @@ async def test_bot_loads_all_cogs_and_slash_commands(tmp_path: Path) -> None:
         assert re.fullmatch(DebateActionButton.__discord_ui_compiled_template__, "debate:join_for:12")  # type: ignore[attr-defined]
         assert re.fullmatch(DebateActionButton.__discord_ui_compiled_template__, "debate:close_vote:9")  # type: ignore[attr-defined]
         assert re.fullmatch(PollActionButton.__discord_ui_compiled_template__, "poll:opt_2:7")  # type: ignore[attr-defined]
-        assert re.fullmatch(ModActionButton.__discord_ui_compiled_template__, "mod:untimeout:555")  # type: ignore[attr-defined]
+        assert re.fullmatch(ModActionButton.__discord_ui_compiled_template__, "mod:clear_warns:555")  # type: ignore[attr-defined]
         assert re.fullmatch(SelfRoleHubButton.__discord_ui_compiled_template__, "rolehub:topics")  # type: ignore[attr-defined]
         assert re.fullmatch(ChannelLockButton.__discord_ui_compiled_template__, "chanlock:unlock:12345")  # type: ignore[attr-defined]
         assert re.fullmatch(AckButton.__discord_ui_compiled_template__, "util:ack:3")  # type: ignore[attr-defined]
@@ -402,7 +402,6 @@ async def test_mod_warn_defers_before_sending_dm(db: Database) -> None:
     target.id = 42
     target.mention = "<@42>"
     target.send = AsyncMock()
-    target.timeout = AsyncMock()
 
     moderator = MagicMock(spec=discord.Member)
     moderator.id = 99
