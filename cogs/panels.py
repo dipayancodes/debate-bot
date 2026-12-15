@@ -24,6 +24,15 @@ def _ch_mention(guild: discord.Guild, name: str, bot: DebateBot) -> str:
     return f"#{name}"
 
 
+def _ch_id_mention(guild: discord.Guild, channel_id: int | None, fallback: str) -> str:
+    if channel_id is not None:
+        channel = guild.get_channel(channel_id)
+        if channel is not None:
+            return channel.mention
+        log.warning("Rules panel could not resolve channel ID %s in guild %s", channel_id, guild.id)
+    return fallback
+
+
 def chunk_sections(sections: list[str], max_len: int) -> list[str]:
     """Pack consecutive sections cleanly under max_len without splitting inside a section."""
     chunks: list[str] = []

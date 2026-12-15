@@ -296,8 +296,21 @@ class PersonalRoomsCog(commands.Cog):
         if guild.id in self._restored_guilds:
             return
         self._restored_guilds.add(guild.id)
+        hub_id = self.bot.config.create_room_hub_channel_id
+        hub = guild.get_channel(hub_id) if hub_id else None
+        if not isinstance(hub, discord.VoiceChannel):
+            log.error("Join-to-create voice channel %s is missing from guild %s", hub_id, guild.id)
+        category_id = self.bot.config.create_room_category_id
+        category = guild.get_channel(category_id) if category_id else None
+        if not isinstance(category, discord.CategoryChannel):
+            log.error("Personal voice-room category %s is missing from guild %s", category_id, guild.id)
+        elif isinstance(hub, discord.VoiceChannel) and hub.category_id != category.id:
+            log.warning(
+                "Join-to-create channel %s is outside configured personal-room category %s",
+                hub.id,
+                category.id,
+            )
         rooms = await self.bot.db.list_voice_rooms(guild.id)
-        registered_ids = {int(room["channel_id"]) for room in rooms if int(room["channel_id"]) > 0}
         for room in rooms:
             channel_id = int(room["channel_id"])
             if channel_id < 1:
@@ -322,16 +335,6 @@ class PersonalRoomsCog(commands.Cog):
             else:
                 self.bot.add_view(RoomPanelView(self, channel.id), message_id=panel.id)
                 await self.update_panel(guild, channel.id)
-        category_id = self.bot.config.create_room_category_id
-        category = guild.get_channel(category_id) if category_id else None
-        if isinstance(category, discord.CategoryChannel):
-            for channel in list(category.voice_channels):
-                if channel.id in registered_ids:
-                    continue
-                try:
-                    await channel.delete(reason="Removing an unregistered personal room during startup recovery")
-                except discord.HTTPException:
-                    log.exception("Could not remove orphaned personal voice room %s", channel.id)
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -355,6 +358,7 @@ class PersonalRoomsCog(commands.Cog):
                 await self.update_panel(member.guild, after.channel.id)
         hub_id = self.bot.config.create_room_hub_channel_id
         if after.channel and hub_id and after.channel.id == hub_id and (not before.channel or before.channel.id != hub_id):
+            log.info("Member %s joined personal-room hub %s", member.id, hub_id)
             await self._create_or_join_room(member)
 
     @commands.Cog.listener()

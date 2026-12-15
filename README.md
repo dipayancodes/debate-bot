@@ -36,10 +36,10 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - Warnings, role-based 24-hour mutes, and bans are recorded permanently. Mutes save and restore assignable member roles. Members receive concise private notices.
 - `/mute add`, `/mute config`, `/unmute`, `/ban`, `/unban`, `/automod status|config|scan_history|test`, and `/mod purge|warn|warnings|history|slowmode`.
 
-### 🎫 Tickets & Community Panels (`/reportpanel`, `/supportpanel`, `/rulespanel`)
+### 🎫 Tickets & Community Panels (`/reportpanel`, `/supportpanel`, `/rulespanel`, `/guidepanel`)
 - `/reportpanel` & `/supportpanel` — Administrator panels with persistent **Report a Member** and **General Support** buttons opening private tickets inside `REPORT_CATEGORY_ID`, plus the **Report DM Advertising** user context-menu command.
 - `/rulespanel` — Posts the English-only rules in consecutive messages under 2000 characters and attaches a `✅` reaction.
-- The server guide is maintained as plain text in `content/server_guide.md` and synchronized to the configured guide channel when the bot starts.
+- `/guidepanel` — Administrator command to publish or refresh the server guide as plain text, without embeds. The guide is maintained in `content/server_guide.md` and also synchronized to its configured channel when the bot starts.
 
 ### 🎨 Debate Progression & Image Cards (`/profile`, `/rank`, `/leaderboard`, `/achievements`, `/history`, `/stats`, `/season`)
 - Counts genuine debate contributions, assigns the matching progression rank (`Newcomer` through `Grandmaster`), and shows debate-message progress in the profile and rankings cards.

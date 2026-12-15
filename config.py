@@ -8,6 +8,9 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+_DEFAULT_CREATE_ROOM_HUB_CHANNEL_ID = 1578656347942158466
+_DEFAULT_CREATE_ROOM_CATEGORY_ID = 1578656105117126696
+
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
     if raw is None or not raw.strip():
@@ -101,8 +104,8 @@ class Config:
     # Tickets, Guest Rooms & Personal Voice Rooms
     report_category_id: int | None = None
     guest_rooms_category_id: int | None = None
-    create_room_hub_channel_id: int | None = None
-    create_room_category_id: int | None = None
+    create_room_hub_channel_id: int | None = _DEFAULT_CREATE_ROOM_HUB_CHANNEL_ID
+    create_room_category_id: int | None = _DEFAULT_CREATE_ROOM_CATEGORY_ID
 
     # Role IDs (None = fall back to role name lookup)
     muted_role_id: int | None = None
@@ -331,10 +334,12 @@ def load_config(env_file: str | Path | None = None) -> Config:
             os.getenv("GUEST_ROOMS_CATEGORY_ID"), "GUEST_ROOMS_CATEGORY_ID"
         ),
         create_room_hub_channel_id=_parse_opt_int(
-            os.getenv("CREATE_ROOM_HUB_CHANNEL_ID"), "CREATE_ROOM_HUB_CHANNEL_ID"
+            os.getenv("CREATE_ROOM_HUB_CHANNEL_ID") or str(_DEFAULT_CREATE_ROOM_HUB_CHANNEL_ID),
+            "CREATE_ROOM_HUB_CHANNEL_ID",
         ),
         create_room_category_id=_parse_opt_int(
-            os.getenv("CREATE_ROOM_CATEGORY_ID"), "CREATE_ROOM_CATEGORY_ID"
+            os.getenv("CREATE_ROOM_CATEGORY_ID") or str(_DEFAULT_CREATE_ROOM_CATEGORY_ID),
+            "CREATE_ROOM_CATEGORY_ID",
         ),
         muted_role_id=_parse_opt_int(os.getenv("MUTED_ROLE_ID"), "MUTED_ROLE_ID"),
         newcomer_role_id=_parse_opt_int(os.getenv("NEWCOMER_ROLE_ID"), "NEWCOMER_ROLE_ID"),

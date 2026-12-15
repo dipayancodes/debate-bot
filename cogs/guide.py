@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from utils.resolvers import resolve_channel, resolve_role, strip_channel_prefix
@@ -103,6 +104,36 @@ class GuideCog(commands.Cog):
     def __init__(self, bot: DebateBot) -> None:
         self.bot = bot
         self._synced_guilds: set[int] = set()
+
+    @app_commands.command(
+        name="guidepanel",
+        description="Publish or refresh the plain-text server guide",
+    )
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def guidepanel_cmd(self, interaction: discord.Interaction) -> None:
+        assert interaction.guild is not None
+        channel_id = self.bot.config.server_guide_channel_id
+        channel = interaction.guild.get_channel(channel_id) if channel_id else None
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            await interaction.response.send_message(
+                "The configured server-guide channel is unavailable.", ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            await self.sync_guide(interaction.guild)
+        except Exception:
+            log.exception("Could not publish the server guide in guild %s", interaction.guild.id)
+            await interaction.followup.send(
+                "I couldn't publish the server guide. Check my channel permissions and try again.",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            f"Published the plain-text server guide in {channel.mention}.", ephemeral=True
+        )
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:

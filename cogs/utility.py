@@ -77,6 +77,7 @@ class HelpCenterView(discord.ui.View):
                     "• `/channels lock` / `/channels unlock` — Lock or unlock channels with toggle buttons\n"
                     "• `/reportpanel` & `/supportpanel` — Post private Report & Support ticket panels\n"
                     "• `/rulespanel` — Post server rules\n"
+                    "• `/guidepanel` — Publish or refresh the plain-text server guide\n"
                     "• `/help`, `/ping`, `/serverinfo`, `/userinfo`, `/announce`, `/sync`"
                 ),
                 color=Colors.SUCCESS,
