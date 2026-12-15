@@ -278,6 +278,7 @@ class PersonalRoomsCog(commands.Cog):
     def __init__(self, bot: DebateBot) -> None:
         self.bot = bot
         self._restored_guilds: set[int] = set()
+        self._panel_locks: dict[int, asyncio.Lock] = {}
 
     async def cog_load(self) -> None:
         self.bot.loop.create_task(self._restore_after_ready())
@@ -323,18 +324,7 @@ class PersonalRoomsCog(commands.Cog):
                 await self._apply_settings(guild, channel, room["owner_id"], room)
             except discord.HTTPException:
                 log.exception("Could not restore settings for personal room %s", channel_id)
-            panel_id = room.get("panel_message_id")
-            panel = None
-            if panel_id:
-                try:
-                    panel = await channel.fetch_message(panel_id)
-                except discord.HTTPException:
-                    panel = None
-            if panel is None:
-                await self._post_panel(guild, channel, room["owner_id"])
-            else:
-                self.bot.add_view(RoomPanelView(self, channel.id), message_id=panel.id)
-                await self.update_panel(guild, channel.id)
+            await self._post_panel(guild, channel, room["owner_id"])
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -369,7 +359,8 @@ class PersonalRoomsCog(commands.Cog):
             return
         room = await self.bot.db.get_voice_room(channel_id=after.id)
         if room:
-            await self.update_panel(after.guild, after.id)
+            if room.get("panel_message_id"):
+                await self.update_panel(after.guild, after.id)
 
     async def _create_or_join_room(self, member: discord.Member) -> None:
         existing = await self.bot.db.get_voice_room(owner_id=member.id)
@@ -437,6 +428,7 @@ class PersonalRoomsCog(commands.Cog):
             log.exception("Could not delete empty personal room %s", channel_id)
             return
         await self.bot.db.delete_voice_room(channel_id=channel_id)
+        self._panel_locks.pop(channel_id, None)
 
     async def _apply_settings(
         self, guild: discord.Guild, channel: discord.VoiceChannel, owner_id: int, settings: dict[str, Any]
@@ -478,20 +470,80 @@ class PersonalRoomsCog(commands.Cog):
         self, guild: discord.Guild, channel: discord.VoiceChannel, owner_id: int,
         *, created_at: float | None = None,
     ) -> None:
-        room = await self.bot.db.get_voice_room(owner_id=owner_id)
-        if not room:
-            return
-        embed = self._panel_embed(guild, channel, room, created_at or room["created_at"])
+        lock = self._panel_locks.setdefault(channel.id, asyncio.Lock())
+        async with lock:
+            room = await self.bot.db.get_voice_room(owner_id=owner_id)
+            if not room:
+                return
+            message: discord.Message | None = None
+            panel_id = room.get("panel_message_id")
+            if panel_id:
+                try:
+                    message = await channel.fetch_message(panel_id)
+                except discord.NotFound:
+                    message = None
+                except discord.HTTPException:
+                    log.exception("Could not fetch personal room panel %s", panel_id)
+                    return
+
+            if message is None:
+                existing = await self._find_room_panels(channel)
+                if existing:
+                    message = min(existing, key=lambda item: item.created_at)
+
+            embed = self._panel_embed(guild, channel, room, created_at or room["created_at"])
+            view = RoomPanelView(self, channel.id)
+            if message is None:
+                try:
+                    message = await channel.send(
+                        embed=embed,
+                        view=view,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except discord.HTTPException:
+                    log.exception("Could not post personal room panel for %s", channel.id)
+                    return
+            else:
+                try:
+                    await message.edit(
+                        embed=embed,
+                        view=view,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except discord.HTTPException:
+                    log.exception("Could not refresh personal room panel %s", message.id)
+                    return
+
+            await self.bot.db.update_voice_room(owner_id, panel_message_id=message.id)
+            self.bot.add_view(view, message_id=message.id)
+            await self._remove_duplicate_room_panels(channel, keep_message_id=message.id)
+
+    async def _find_room_panels(self, channel: discord.VoiceChannel) -> list[discord.Message]:
+        bot_user = self.bot.user
+        if bot_user is None:
+            return []
+        panels: list[discord.Message] = []
         try:
-            message = await channel.send(
-                embed=embed, view=RoomPanelView(self, channel.id),
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            async for message in channel.history(limit=100, oldest_first=False):
+                if message.author.id == bot_user.id and any(
+                    embed.title == "Voice Control Panel" for embed in message.embeds
+                ):
+                    panels.append(message)
         except discord.HTTPException:
-            log.exception("Could not post personal room panel for %s", channel.id)
-            return
-        await self.bot.db.update_voice_room(owner_id, panel_message_id=message.id)
-        self.bot.add_view(RoomPanelView(self, channel.id), message_id=message.id)
+            log.exception("Could not scan panel messages in personal room %s", channel.id)
+        return panels
+
+    async def _remove_duplicate_room_panels(
+        self, channel: discord.VoiceChannel, *, keep_message_id: int
+    ) -> None:
+        for message in await self._find_room_panels(channel):
+            if message.id == keep_message_id:
+                continue
+            try:
+                # pyrefly: ignore[unexpected-keyword]
+                await message.delete(reason="Removing duplicate personal room control panel")
+            except discord.HTTPException:
+                log.exception("Could not remove duplicate room panel %s", message.id)
 
     def _panel_embed(
         self, guild: discord.Guild, channel: discord.VoiceChannel, room: dict[str, Any], created_at: float
@@ -524,8 +576,11 @@ class PersonalRoomsCog(commands.Cog):
         if room.get("panel_message_id"):
             try:
                 message = await channel.fetch_message(room["panel_message_id"])
-            except discord.HTTPException:
+            except discord.NotFound:
                 pass
+            except discord.HTTPException:
+                log.exception("Could not fetch personal room panel %s", room["panel_message_id"])
+                return
         if message is None:
             await self._post_panel(guild, channel, room["owner_id"])
             return
