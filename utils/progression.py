@@ -19,6 +19,21 @@ PROGRESSION_RANKS: tuple[tuple[str, int, str], ...] = (
 )
 
 
+def apply_threshold_overrides(thresholds: tuple[int, ...]) -> None:
+    """Rebuild the rank ladder from configured thresholds (called once at startup).
+
+    Rank names and role-config attributes are fixed; only the message counts are
+    configurable, so the tuple length must match.
+    """
+    global PROGRESSION_RANKS
+    if not thresholds or len(thresholds) != len(PROGRESSION_RANKS):
+        return
+    PROGRESSION_RANKS = tuple(
+        (name, int(threshold), attr)
+        for (name, _old, attr), threshold in zip(PROGRESSION_RANKS, thresholds)
+    )
+
+
 def rank_index_for_count(message_count: int) -> int:
     index = 0
     for pos, (_, threshold, _) in enumerate(PROGRESSION_RANKS):

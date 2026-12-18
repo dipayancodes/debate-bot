@@ -311,7 +311,7 @@ class CommunityCog(commands.Cog):
             embed = make_embed(
                 title="Member Banned",
                 description=f"**User:** {subject} (`{user_id}`)\n**Moderator:** {actor or 'Unknown'}\n**Reason:** {reason or 'No reason supplied'}",
-                color=Colors.ERROR,
+                color=Colors.DANGER,
             )
             try:
                 await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())

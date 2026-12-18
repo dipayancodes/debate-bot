@@ -61,6 +61,30 @@ def _parse_int_tuple(raw: str | None, name: str) -> tuple[int, ...]:
     return tuple(result)
 
 
+def _parse_thresholds(raw: str | None, default: tuple[int, ...]) -> tuple[int, ...]:
+    """Parse a comma-separated progression ladder, validated against the rank count."""
+    items = _parse_str_tuple(raw)
+    if not items:
+        return default
+    values: list[int] = []
+    for item in items:
+        if not item.isdigit():
+            raise RuntimeError(
+                f"Invalid PROGRESSION_THRESHOLDS entry '{item}': expected a non-negative integer."
+            )
+        values.append(int(item))
+    if len(values) != len(default):
+        raise RuntimeError(
+            f"PROGRESSION_THRESHOLDS needs exactly {len(default)} values "
+            f"(one per rank), got {len(values)}."
+        )
+    if values[0] != 0:
+        raise RuntimeError("PROGRESSION_THRESHOLDS must start at 0 for the first rank.")
+    if any(b <= a for a, b in zip(values, values[1:])):
+        raise RuntimeError("PROGRESSION_THRESHOLDS must increase strictly from left to right.")
+    return tuple(values)
+
+
 def _parse_kv_map(raw: str | None) -> dict[str, str]:
     if not raw or not raw.strip():
         return {}
@@ -84,6 +108,7 @@ class Config:
     guild_id: int | None = None
     db_path: Path = Path("data/debate_bot.db")
     log_level: str = "INFO"
+    log_file: str = ""
 
     # Server branding & typography
     server_name: str = "Debate"
@@ -165,6 +190,7 @@ class Config:
 
     # Ranks, Welcome & Server Guide Channels
     rank_excluded_channel_ids: tuple[int, ...] = ()
+    progression_thresholds: tuple[int, ...] = (0, 10_000, 20_000, 30_000, 40_000, 50_000, 60_000, 70_000)
     member_milestones_channel_id: int | None = None
     welcome_channel_id: int | None = None
     server_guide_channel_id: int | None = None
@@ -183,6 +209,7 @@ class Config:
     text_violation_delete_delay_seconds: int = 10
     warning_active_minutes: int = 60
     warnings_before_mute: int = 3
+    mute_strikes_before_ban: int = 3
     moderation_confidence_threshold: float = 0.85
     ai_context_window_messages: int = 20
 
@@ -311,6 +338,7 @@ def load_config(env_file: str | Path | None = None) -> Config:
         guild_id=guild_id,
         db_path=db_path,
         log_level=log_level,
+        log_file=os.getenv("LOG_FILE", "").strip(),
         server_name=os.getenv("SERVER_NAME", "Debate").strip() or "Debate",
         bot_timezone=os.getenv("BOT_TIMEZONE", "UTC").strip() or "UTC",
         embed_color_hex=os.getenv("EMBED_COLOR_HEX", "#1E3A5F").strip() or "#1E3A5F",
@@ -433,6 +461,10 @@ def load_config(env_file: str | Path | None = None) -> Config:
         rank_excluded_channel_ids=_parse_int_tuple(
             os.getenv("RANK_EXCLUDED_CHANNEL_IDS"), "RANK_EXCLUDED_CHANNEL_IDS"
         ),
+        progression_thresholds=_parse_thresholds(
+            os.getenv("PROGRESSION_THRESHOLDS"),
+            (0, 10_000, 20_000, 30_000, 40_000, 50_000, 60_000, 70_000),
+        ),
         member_milestones_channel_id=_parse_opt_int(
             os.getenv("MEMBER_MILESTONES_CHANNEL_ID"), "MEMBER_MILESTONES_CHANNEL_ID"
         ),
@@ -481,6 +513,21 @@ def load_config(env_file: str | Path | None = None) -> Config:
             ),
         ),
         ai_context_window_messages=context_window,
+        warnings_before_mute=max(
+            1, _parse_int(os.getenv("WARNINGS_BEFORE_MUTE"), 3, "WARNINGS_BEFORE_MUTE")
+        ),
+        warning_active_minutes=max(
+            1,
+            _parse_int(
+                os.getenv("WARNING_ACTIVE_MINUTES"), 60, "WARNING_ACTIVE_MINUTES"
+            ),
+        ),
+        mute_strikes_before_ban=max(
+            1,
+            _parse_int(
+                os.getenv("MUTE_STRIKES_BEFORE_BAN"), 3, "MUTE_STRIKES_BEFORE_BAN"
+            ),
+        ),
         promotion_moderation_enabled=_parse_bool(
             os.getenv("PROMOTION_MODERATION_ENABLED"), True
         ),

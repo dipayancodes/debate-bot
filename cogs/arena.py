@@ -337,13 +337,11 @@ class ArenaCog(commands.Cog):
             if ch is None:
                 continue
             if 0 < rem <= 30 and not t["warned_30"]:
-                await self.bot.db.conn.execute("UPDATE debate_timers SET warned_30 = 1 WHERE id = ?", (t["id"],))
-                await self.bot.db.conn.commit()
+                await self.bot.db.mark_timer_warned(t["id"], 30)
                 if isinstance(ch, (discord.TextChannel, discord.Thread)):
                     await ch.send("⏳ **30 seconds remaining!**")
             elif 0 < rem <= 10 and not t["warned_10"]:
-                await self.bot.db.conn.execute("UPDATE debate_timers SET warned_10 = 1 WHERE id = ?", (t["id"],))
-                await self.bot.db.conn.commit()
+                await self.bot.db.mark_timer_warned(t["id"], 10)
                 if isinstance(ch, (discord.TextChannel, discord.Thread)):
                     await ch.send("🔔 **10 seconds remaining!**")
             elif rem <= 0:
@@ -642,12 +640,12 @@ class ArenaCog(commands.Cog):
         if not t or t["status"] != "open":
             await interaction.response.send_message("No tournament is open for signups.", ephemeral=True)
             return
-        await self.bot.db.conn.execute(
-            "INSERT OR IGNORE INTO tournament_participants (tournament_id, user_id) VALUES (?, ?)",
-            (t["id"], interaction.user.id),
+        created = await self.bot.db.tournament_signup(t["id"], interaction.user.id)
+        await interaction.response.send_message(
+            f"✅ Signed up for **{t['name']}**!" if created
+            else f"You are already signed up for **{t['name']}**.",
+            ephemeral=True,
         )
-        await self.bot.db.conn.commit()
-        await interaction.response.send_message(f"✅ Signed up for **{t['name']}**!", ephemeral=True)
 
     @tournament_group.command(name="withdraw", description="Withdraw from the active tournament")
     @app_commands.guild_only()
@@ -657,12 +655,12 @@ class ArenaCog(commands.Cog):
         if not t:
             await interaction.response.send_message("No active tournament.", ephemeral=True)
             return
-        await self.bot.db.conn.execute(
-            "DELETE FROM tournament_participants WHERE tournament_id = ? AND user_id = ?",
-            (t["id"], interaction.user.id),
+        removed = await self.bot.db.tournament_withdraw(t["id"], interaction.user.id)
+        await interaction.response.send_message(
+            f"Withdrew from **{t['name']}**." if removed
+            else f"You were not signed up for **{t['name']}**.",
+            ephemeral=True,
         )
-        await self.bot.db.conn.commit()
-        await interaction.response.send_message(f"Withdrew from **{t['name']}**.", ephemeral=True)
 
     @tournament_group.command(name="seed", description="Seed tournament participants by ELO")
     @app_commands.guild_only()
@@ -675,22 +673,22 @@ class ArenaCog(commands.Cog):
         if not t:
             await interaction.response.send_message("No active tournament.", ephemeral=True)
             return
-        cur = await self.bot.db.conn.execute(
-            "SELECT user_id FROM tournament_participants WHERE tournament_id = ?", (t["id"],)
-        )
-        uids = [r["user_id"] for r in await cur.fetchall()]
-        scored = []
-        for uid in uids:
+        await interaction.response.defer(ephemeral=True)
+        participants = await self.bot.db.list_tournament_participants(t["id"])
+        scored: list[tuple[int, int, int, int]] = []
+        for row in participants:
+            uid = int(row["user_id"])
             st = await self.bot.db.get_user_stats(interaction.guild_id, uid)
-            scored.append((st["elo"], uid))
+            messages = await self.bot.db.get_debate_message_count(uid)
+            # Seed on real debate record, not the retired ELO column.
+            scored.append((st["wins"], messages, st["debates_joined"], uid))
         scored.sort(reverse=True)
-        for seed_idx, (_, uid) in enumerate(scored, start=1):
-            await self.bot.db.conn.execute(
-                "UPDATE tournament_participants SET seed = ? WHERE tournament_id = ? AND user_id = ?",
-                (seed_idx, t["id"], uid),
-            )
-        await self.bot.db.conn.commit()
-        await interaction.response.send_message(f"Seeded **{len(scored)}** participant(s) by ELO.", ephemeral=True)
+        count = await self.bot.db.set_tournament_seeds(t["id"], [uid for *_, uid in scored])
+        await interaction.followup.send(
+            f"Seeded **{count}** participant(s) by debate record "
+            "(wins, then counted debate messages, then debates joined).",
+            ephemeral=True,
+        )
 
     @tournament_group.command(name="advance", description="Pair next round matches and create match threads")
     @app_commands.guild_only()
@@ -704,19 +702,13 @@ class ArenaCog(commands.Cog):
         if not t:
             await interaction.followup.send("No active tournament.", ephemeral=True)
             return
-        cur = await self.bot.db.conn.execute(
-            "SELECT user_id FROM tournament_participants WHERE tournament_id = ? AND eliminated = 0 ORDER BY seed ASC, points DESC",
-            (t["id"],),
-        )
-        active = [r["user_id"] for r in await cur.fetchall()]
+        rows = await self.bot.db.list_tournament_participants(t["id"], active_only=True)
+        active = [int(r["user_id"]) for r in sorted(rows, key=lambda r: (r["seed"] or 9999, -r["points"]))]
         if len(active) < 2:
             await interaction.followup.send("Need at least 2 active participants.", ephemeral=True)
             return
         nxt_round = t["current_round"] + 1
-        await self.bot.db.conn.execute(
-            "UPDATE tournaments SET status = 'active', current_round = ? WHERE id = ?",
-            (nxt_round, t["id"]),
-        )
+        await self.bot.db.set_tournament_round(t["id"], nxt_round, status="active")
         t_chat = resolve_channel(interaction.guild, "tournament-chat", self.bot.config)
         created_matches = 0
         for idx in range(0, len(active) - 1, 2):
@@ -732,15 +724,15 @@ class ArenaCog(commands.Cog):
                     await th.send(f"⚔️ **Round {nxt_round}:** <@{p1}> vs <@{p2}>! Format: `{t['debate_format']}`")
                 except discord.HTTPException:
                     pass
-            await self.bot.db.conn.execute(
-                """
-                INSERT INTO tournament_matches (tournament_id, round_number, match_index, player1_id, player2_id, thread_id)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (t["id"], nxt_round, created_matches + 1, p1, p2, tid),
+            await self.bot.db.create_tournament_match(
+                tournament_id=t["id"],
+                round_number=nxt_round,
+                match_index=created_matches + 1,
+                player1_id=p1,
+                player2_id=p2,
+                thread_id=tid,
             )
             created_matches += 1
-        await self.bot.db.conn.commit()
         await interaction.followup.send(f"Paired **{created_matches}** match(es) for Round {nxt_round}.", ephemeral=True)
 
     @tournament_group.command(name="report", description="Report a tournament match winner")
@@ -751,26 +743,27 @@ class ArenaCog(commands.Cog):
         if not isinstance(interaction.user, discord.Member) or not _has_tournament_role(interaction.user, self.bot):
             await interaction.response.send_message("Tournament Directors / Admins only.", ephemeral=True)
             return
-        cur = await self.bot.db.conn.execute("SELECT * FROM tournament_matches WHERE id = ?", (match_id,))
-        m = await cur.fetchone()
+        m = await self.bot.db.get_tournament_match(match_id)
         if not m:
             await interaction.response.send_message("Match not found.", ephemeral=True)
             return
-        loser_id = m["player2_id"] if winner.id == m["player1_id"] else m["player1_id"]
-        await self.bot.db.conn.execute(
-            "UPDATE tournament_matches SET winner_id = ?, status = 'finished' WHERE id = ?",
-            (winner.id, match_id),
-        )
-        await self.bot.db.conn.execute(
-            "UPDATE tournament_participants SET wins = wins + 1, points = points + 1 WHERE tournament_id = ? AND user_id = ?",
-            (m["tournament_id"], winner.id),
-        )
-        if loser_id:
-            await self.bot.db.conn.execute(
-                "UPDATE tournament_participants SET losses = losses + 1 WHERE tournament_id = ? AND user_id = ?",
-                (m["tournament_id"], loser_id),
+        if winner.id not in (m["player1_id"], m["player2_id"]):
+            await interaction.response.send_message(
+                "That member is not a player in this match.", ephemeral=True
             )
-        await self.bot.db.conn.commit()
+            return
+        if m["status"] == "finished":
+            await interaction.response.send_message(
+                f"Match `#{match_id}` already has a recorded result.", ephemeral=True
+            )
+            return
+        loser_id = m["player2_id"] if winner.id == m["player1_id"] else m["player1_id"]
+        await self.bot.db.record_tournament_match_result(
+            match_id=match_id,
+            tournament_id=m["tournament_id"],
+            winner_id=winner.id,
+            loser_id=loser_id,
+        )
         await interaction.response.send_message(f"✅ Match `#{match_id}` winner recorded: {winner.mention}.")
 
     async def _send_tournament_png(self, interaction: discord.Interaction, *, title_prefix: str) -> None:
@@ -780,11 +773,7 @@ class ArenaCog(commands.Cog):
         if not t:
             await interaction.followup.send("No active tournament.", ephemeral=True)
             return
-        cur = await self.bot.db.conn.execute(
-            "SELECT * FROM tournament_participants WHERE tournament_id = ? ORDER BY points DESC, wins DESC, seed ASC",
-            (t["id"],),
-        )
-        parts = await cur.fetchall()
+        parts = await self.bot.db.list_tournament_participants(t["id"])
         rows = []
         for idx, p in enumerate(parts[:10], start=1):
             m = interaction.guild.get_member(p["user_id"])
@@ -840,11 +829,7 @@ class ArenaCog(commands.Cog):
         assert interaction.guild is not None
         t = await self.bot.db.get_active_tournament(interaction.guild.id)
         if t:
-            await self.bot.db.conn.execute(
-                "UPDATE tournaments SET status = 'finished', winner_id = ? WHERE id = ?",
-                (member.id, t["id"]),
-            )
-            await self.bot.db.conn.commit()
+            await self.bot.db.finish_tournament(t["id"], member.id)
         await self.bot.db.award_achievement(
             interaction.guild.id, member.id, "tournament_champion", "Tournament Champion", "Won a server tournament."
         )
@@ -864,24 +849,12 @@ class ArenaCog(commands.Cog):
     @app_commands.guild_only()
     async def mm_join(self, interaction: discord.Interaction, format_name: str = "1v1") -> None:
         assert interaction.guild_id is not None
-        await self.bot.db.conn.execute(
-            "INSERT OR REPLACE INTO matchmaking_queue (guild_id, user_id, format_name, joined_at) VALUES (?, ?, ?, ?)",
-            (interaction.guild_id, interaction.user.id, format_name, time.time()),
+        opponent_id = await self.bot.db.matchmaking_join(
+            interaction.guild_id, interaction.user.id, format_name
         )
-        await self.bot.db.conn.commit()
-        cur = await self.bot.db.conn.execute(
-            "SELECT user_id FROM matchmaking_queue WHERE guild_id = ? AND user_id != ? AND format_name = ? ORDER BY joined_at ASC LIMIT 1",
-            (interaction.guild_id, interaction.user.id, format_name),
-        )
-        opp = await cur.fetchone()
-        if opp:
-            await self.bot.db.conn.execute(
-                "DELETE FROM matchmaking_queue WHERE guild_id = ? AND user_id IN (?, ?)",
-                (interaction.guild_id, interaction.user.id, opp["user_id"]),
-            )
-            await self.bot.db.conn.commit()
+        if opponent_id is not None:
             await interaction.response.send_message(
-                f"⚔️ Match found! {interaction.user.mention} vs <@{opp['user_id']}> (`{format_name}`)."
+                f"⚔️ Match found! {interaction.user.mention} vs <@{opponent_id}> (`{format_name}`)."
             )
         else:
             await interaction.response.send_message(
@@ -893,12 +866,11 @@ class ArenaCog(commands.Cog):
     @app_commands.guild_only()
     async def mm_leave(self, interaction: discord.Interaction) -> None:
         assert interaction.guild_id is not None
-        await self.bot.db.conn.execute(
-            "DELETE FROM matchmaking_queue WHERE guild_id = ? AND user_id = ?",
-            (interaction.guild_id, interaction.user.id),
+        removed = await self.bot.db.matchmaking_leave(interaction.guild_id, interaction.user.id)
+        await interaction.response.send_message(
+            "Left matchmaking queue." if removed else "You were not in the matchmaking queue.",
+            ephemeral=True,
         )
-        await self.bot.db.conn.commit()
-        await interaction.response.send_message("Left matchmaking queue.", ephemeral=True)
 
     @practice_group.command(name="solo", description="Get a solo debate prompt for self-practice")
     async def practice_solo(self, interaction: discord.Interaction, topic: str = "AI regulation") -> None:

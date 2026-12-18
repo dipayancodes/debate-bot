@@ -199,8 +199,9 @@ async def _member_explanation(bot: DebateBot | None, action: str, reason: str) -
     if writer is not None:
         try:
             generated = await writer.generate_member_explanation(action=action, reason=reason)
-            if generated:
-                return generated
+            # Only ever interpolate a real string into a member-facing notice.
+            if isinstance(generated, str) and generated.strip():
+                return generated.strip()
         except Exception:
             log.exception("Could not write a member-facing moderation explanation")
     return fallback
@@ -240,6 +241,10 @@ async def _delayed_delete_task(
             await asyncio.sleep(delay_seconds)
         ch = guild.get_channel_or_thread(channel_id)
         if not isinstance(ch, (discord.TextChannel, discord.Thread)):
+            return
+        if isinstance(ch, discord.Thread) and ch.id == message_id:
+            # Forum/thread starter: deleting the thread removes the whole post.
+            await ch.delete(reason=reason[:500])
             return
         msg = await ch.fetch_message(message_id)
         await msg.delete()
@@ -286,7 +291,7 @@ async def apply_escalation_punishments(
             await bot.db.remove_rank_message(message_id)
         automatic = bool(bot.user and moderator_id == bot.user.id) and not force_role_mute
         active_strikes = await bot.db.count_active_mute_strikes(guild.id, target.id)
-        if automatic and active_strikes >= 3:
+        if automatic and active_strikes >= cfg.mute_strikes_before_ban:
             dedup = f"auto-ban:{event_key or f'{guild.id}:{target.id}:{time.time_ns()}'}"
             if not await bot.db.claim_event_once(dedup):
                 return {"duplicate": True}
@@ -379,7 +384,7 @@ async def apply_escalation_punishments(
             confidence=confidence,
             event_key=event_key,
             warnings_before_mute=cfg.warnings_before_mute,
-            warning_active_minutes=60,
+            warning_active_minutes=cfg.warning_active_minutes,
             member_already_muted=member_already_muted,
         )
         if outcome.get("duplicate"):

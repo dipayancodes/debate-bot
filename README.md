@@ -54,8 +54,9 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - **Debate Coaching & Engagement:** `/debate-tools` commands, `/changemymind`, `/devilsadvocate`, `/hottake`, `/fallacy daily`, `/trivia`, `/glossary`, `/resources`, `/formats`, `/practice`, `/matchmaking`, `/tournament`, `/setup`, and `/settings`.
 - Personal voice rooms include remembered owner settings, a private control panel, and room-only moderation actions.
 
-### 🧰 Utilities (`/help`, `/ping`, `/serverinfo`, `/userinfo`, `/announce`, `/sync`)
-- Tabbed `/help` Center, refreshable `/ping`, inspectable `/serverinfo` and `/userinfo`, Modal-powered `/announce` with a persistent **Acknowledge 👍** counter button, and `/sync` for admins.
+### 🧰 Utilities (`/help`, `/ping`, `/serverinfo`, `/userinfo`, `/announce`, `/diagnostics`, `/sync`)
+- Nine-tab `/help` Center covering every command group, refreshable `/ping`, inspectable `/serverinfo` and `/userinfo`, Modal-powered `/announce` with a persistent **Acknowledge 👍** counter button, and `/sync` for admins.
+- `/diagnostics` — Administrator health check that verifies every configured channel and role ID resolves in the guild, that the `Muted` and progression roles sit below the bot, that all required bot permissions are granted, and that Groq/Tavily are reachable. Reports problems, warnings, and healthy checks separately.
 
 ## Setup & Deployment
 
@@ -64,6 +65,11 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
    - `GROQ_API_KEY` — Your Groq API key.
    - `GROQ_TEXT_MODEL=openai/gpt-oss-120b` and `GROQ_SAFETY_MODEL=openai/gpt-oss-safeguard-20b`.
    - Fill in the new role and channel IDs listed in `.env.example` for progression, the guide, welcomes, and personal voice rooms.
+   - Optional behaviour tuning: `WARNINGS_BEFORE_MUTE`, `WARNING_ACTIVE_MINUTES`,
+     `MUTE_STRIKES_BEFORE_BAN`, `PROGRESSION_THRESHOLDS`, `LOG_FILE`.
+   - `.env.example` ships with every channel, forum, role, and log ID for the
+     live **Debate** guild already filled in — copy it to `.env` and add only
+     the three secrets (`TOKEN`, `GROQ_API_KEY`, `TAVILY_API_KEY`).
 2. Install dependencies:
    ```powershell
    .\.venv\Scripts\python.exe -m pip install --use-feature=truststore -r requirements-dev.txt
@@ -81,3 +87,15 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
 ```
+
+## Configuration Notes
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `WARNINGS_BEFORE_MUTE` | `3` | Active warnings in the rolling window before a 24-hour role mute. |
+| `WARNING_ACTIVE_MINUTES` | `60` | How long each warning stays active. Warnings expire individually; the window is never extended. |
+| `MUTE_STRIKES_BEFORE_BAN` | `3` | Active mute strikes before the next automatic violation bans the member. |
+| `PROGRESSION_THRESHOLDS` | `0,10000,…,70000` | Counted debate messages per rank, lowest to highest. Must be 8 strictly increasing values starting at `0`. Ranks never demote, so lowering these promotes existing members. |
+| `LOG_FILE` | *(unset)* | Path to a rotating log file (5 MB × 5). Console logging is always on. |
+| `MODERATION_EXEMPT_CATEGORY_IDS` | — | Include your staff category. Automod matches category names containing `staff`/`moderation`, but listing the ID is exact. |
+| `PROMOTION_EXEMPT_CHANNEL_IDS` | — | Include `#partnerships` and any bump channel, or legitimate partner invites get removed. |

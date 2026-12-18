@@ -11,128 +11,166 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.embeds import Colors, discord_ts, make_embed
+from utils.progression import PROGRESSION_RANKS, progression_role
+from utils.role_mutes import get_muted_role
 
 if TYPE_CHECKING:
     from bot import DebateBot
 
 
+HELP_SECTIONS: dict[str, tuple[str, str, str, list[tuple[str, str]]]] = {
+    "overview": ("🏠", "Overview", "Command Center", []),
+    "debates": ("⚖️", "Debates", "Debate System", [
+        ("/debate create · topics · list · info", "Open a lobby, browse motions, or inspect a debate."),
+        ("/debate challenge · accept · decline · rematch", "1v1 challenges and re-runs."),
+        ("/debate open · register · schedule · coinflip", "Forum lobbies, signups, and side assignment."),
+        ("/debate cancel · forfeit", "End a debate early (host, staff, or a participant)."),
+        ("/debate setup", "Default channel, round length, and voting timers."),
+        ("/timer start · next · skip · pause · prep", "Live speech timers for 9 debate formats."),
+        ("/poi", "Offer a Point of Information during a speech."),
+        ("/audience vote", "Cast an audience vote while voting is open."),
+        ("/judge panel · ballot · result · feedback", "Adjudication for Judges and Chief Adjudicators."),
+        ("/archive save · search · export", "Save and look up finished debates."),
+    ]),
+    "ranks": ("📈", "Ranks & Stats", "Progression, Cards & Leaderboards", [
+        ("/profile · /rank", "Your progression card: rank, counted messages, W/L/D."),
+        ("/leaderboard", "Server rankings by messages, wins, or activity."),
+        ("/history", "Your debate progression and match record."),
+        ("/achievements", "Unlocked badges as an image card."),
+        ("/stats overview · head-to-head", "Your stats, or two debaters side by side."),
+        ("/season info", "The current competitive season."),
+        ("Ranks", "Newcomer → Debater → Advocate → Orator → Rhetorician → Strategist → Veteran → Grandmaster."),
+    ]),
+    "topics": ("💡", "Topics", "Topics, Research & Polls", [
+        ("/topic random · current", "Generate a balanced motion, optionally from live news."),
+        ("/topic research", "Research a motion against current web sources."),
+        ("/topic suggest · vote · history", "Submit motions for staff review, or vote between two."),
+        ("/poll create · quick", "Live button polls with progress bars."),
+        ("Automatic posts", "Topic of the Day at 00:00 UTC, Topic of the Week on Mondays."),
+    ]),
+    "tools": ("🧠", "Coaching", "Debate Tools & Practice", [
+        ("/debate-tools coach · practice · rebuttal", "Feedback on a speech, sparring, counter-arguments."),
+        ("/debate-tools build · steelman · summary", "Case outlines, charitable opposing cases, neutral recaps."),
+        ("/debate-tools factcheck · evidence", "Check a claim or gather sources from the web."),
+        ("/debate-tools fallacy-check · explain-format", "Spot fallacies; learn a format's rules."),
+        ("/practice solo · drill · partner", "Self-practice prompts and partner matching."),
+        ("/matchmaking join · leave", "Queue up for an opponent."),
+        ("/fallacy daily · /glossary · /trivia · /formats · /resources", "Learning references."),
+        ("/changemymind · /devilsadvocate · /hottake", "Engagement prompts with reaction buttons."),
+    ]),
+    "tournaments": ("🏆", "Tournaments", "Tournament Management", [
+        ("/tournament create · signup · withdraw", "Open a bracket and manage entries."),
+        ("/tournament seed · advance · report", "Seed by record, pair rounds, record results."),
+        ("/tournament standings · bracket", "Image cards of the current state."),
+        ("/tournament schedule · announce · champion", "Notices and crowning the winner."),
+    ]),
+    "moderation": ("🛡️", "Moderation", "Moderation Tools", [
+        ("/mod warn · warnings · history", "Issue and review warnings and the full record."),
+        ("/mod purge · slowmode", "Bulk delete and rate-limit a channel."),
+        ("/mute add · config · /unmute", "24-hour role mutes; saved roles restored on unmute."),
+        ("/ban · /unban", "Ban with a private notice and appeal link."),
+        ("/automod status · config · test · scan_history", "Automated moderation controls and dry-runs."),
+        ("Escalation", "3 active warnings → 24h mute · 3 active mute strikes → ban."),
+        ("Report DM Advertising", "Right-click a member → Apps to report DM spam."),
+    ]),
+    "server": ("🧰", "Server Setup", "Roles, Channels & Panels", [
+        ("/roles setup_server · catalog", "Create, colour and arrange the 100-role blueprint."),
+        ("/roles panel · assign", "Self-assign hub, and staff role granting."),
+        ("/channels setup_server · blueprint", "Build 15 categories / 179 channels with permissions."),
+        ("/channels lock · unlock", "Lock a channel with a toggle button."),
+        ("/reportpanel · /supportpanel", "Post the private ticket panels."),
+        ("/rulespanel · /guidepanel", "Publish the rules and the server guide."),
+    ]),
+    "utility": ("⚙️", "Utilities", "Utilities & Admin", [
+        ("/help · /ping", "This menu, and latency/uptime."),
+        ("/serverinfo · /userinfo", "Inspect the server or a member."),
+        ("/announce", "Publish an announcement with an Acknowledge counter."),
+        ("/settings · /setup", "Personal DM reminders, and feature toggles."),
+        ("/diagnostics", "Admin health check: config, channels, roles, permissions."),
+        ("/sync", "Re-sync slash commands (admin)."),
+    ]),
+}
+
+_SECTION_COLORS = {
+    "overview": Colors.PRIMARY, "debates": Colors.PRIMARY, "ranks": Colors.SUCCESS,
+    "topics": Colors.INFO, "tools": Colors.INFO, "tournaments": Colors.WARNING,
+    "moderation": Colors.DANGER, "server": Colors.SUCCESS, "utility": Colors.NEUTRAL,
+}
+
+
 class HelpCenterView(discord.ui.View):
-    """Interactive tabbed Help Center using buttons."""
+    """Interactive tabbed Help Center covering every command group."""
 
     def __init__(self, author_id: int) -> None:
-        super().__init__(timeout=180)
+        super().__init__(timeout=300)
         self.author_id = author_id
+        for index, (key, (emoji, label, _title, _rows)) in enumerate(HELP_SECTIONS.items()):
+            self.add_item(
+                _HelpSectionButton(
+                    key,
+                    label=label,
+                    emoji=emoji,
+                    row=index // 3,
+                    style=discord.ButtonStyle.primary
+                    if key == "overview"
+                    else discord.ButtonStyle.secondary,
+                )
+            )
 
     @staticmethod
     def build_page(section: str) -> discord.Embed:
-        if section == "debates":
+        emoji, label, title, rows = HELP_SECTIONS.get(section, HELP_SECTIONS["overview"])
+        if section == "overview":
+            lines = [
+                "Everything here runs on **slash commands** and **interactive buttons**.",
+                "Pick a category below to see its commands.",
+                "",
+            ]
+            for key, (sec_emoji, sec_label, sec_title, sec_rows) in HELP_SECTIONS.items():
+                if key == "overview":
+                    continue
+                lines.append(f"{sec_emoji} **{sec_label}** — {sec_title} ({len(sec_rows)} entries)")
             return make_embed(
-                title="⚖️ Help — Debate System",
-                description=(
-                    "Run structured debates, build your message-based progression, and vote on matches!\n\n"
-                    "• `/debate create` — Open a lobby (or leave topic blank for a popup form)\n"
-                    "• `/debate topics` — Browse curated topics & launch in one click\n"
-                    "• `/debate list` — View open, active, and voting debates\n"
-                    "• `/debate profile [member]` — View progression rank, counted messages, and match record\n"
-                    "• `/debate leaderboard` — Debate-message rankings with sort and page buttons\n"
-                    "• `/debate setup` — Configure default round lengths & channels"
-                ),
+                title="⚖️ Debate — Command Center",
+                description="\n".join(lines),
                 color=Colors.PRIMARY,
-                footer="All debate actions use live buttons — join, start, advance, and vote!",
+                footer="Buttons below switch sections • this menu is only usable by you",
             )
-        if section == "polls":
-            return make_embed(
-                title="📊 Help — Interactive Polls",
-                description=(
-                    "Create real-time polls with live progress bars and clickable buttons.\n\n"
-                    "• `/poll create` — Up to 5 options, single or multi-select, optional timer\n"
-                    "• `/poll quick` — Instant Yes / No / Abstain button poll\n\n"
-                    "**Buttons:** Click any option to toggle your vote, `Refresh` to sync, or `Close Poll` (creator/mod)."
-                ),
-                color=Colors.INFO,
-            )
-        if section == "moderation":
-            return make_embed(
-                title="🛡️ Help — Moderation Tools",
-                description=(
-                    "Text moderation and staff tools help keep discussions respectful.\n\n"
-                    "• `/automod status` — View moderation service status and controls\n"
-                    "• `/automod config` — Configure moderation settings\n"
-                    "• `/automod scan_history` and `/automod test` — Staff review tools\n"
-                    "• `/mod purge`, `/mod warn`, `/mod warnings`, `/mod history`, `/mod slowmode`\n"
-                    "• `/mute add`, `/unmute`, `/ban`, `/unban`"
-                ),
-                color=Colors.WARNING,
-            )
-        if section == "utility":
-            return make_embed(
-                title="🧰 Help — Roles, Channels, Utilities & Admin",
-                description=(
-                    "Server structure, roles, utilities, and admin tools powered by buttons and modals.\n\n"
-                    "• `/roles setup_server` — Create, color & arrange all 100 roles\n"
-                    "• `/roles panel` — Post the permanent Self-Assign Role Hub with toggle buttons\n"
-                    "• `/roles catalog` & `/roles assign <member>` — Browse or staff-assign roles\n"
-                    "• `/channels setup_server` — Create all 15 categories / 179 channels & role permissions\n"
-                    "• `/channels blueprint` — Browse channel layout & policies\n"
-                    "• `/channels lock` / `/channels unlock` — Lock or unlock channels with toggle buttons\n"
-                    "• `/reportpanel` & `/supportpanel` — Post private Report & Support ticket panels\n"
-                    "• `/rulespanel` — Post server rules\n"
-                    "• `/guidepanel` — Publish or refresh the plain-text server guide\n"
-                    "• `/help`, `/ping`, `/serverinfo`, `/userinfo`, `/announce`, `/sync`"
-                ),
-                color=Colors.SUCCESS,
-            )
+
+        body = "\n".join(f"**{cmd}**\n{desc}" for cmd, desc in rows)
         return make_embed(
-            title="⚖️ Debate — Command Center",
-            description=(
-                "Welcome! Use **Slash Commands (`/`)** and **Interactive Buttons** to take part in the server.\n\n"
-                "Choose a category below to explore commands:\n"
-                "• ⚖️ **Debates** — Lobbies, round timers, voting, debate-message leaderboard\n"
-                "• 📊 **Polls** — Live button polls with progress bars\n"
-                "• 🛡️ **Moderation** — Warnings, mutes, bans, slowmode\n"
-                "• 🧰 **Roles & Utilities** — 100-role setup, self-assign hub, info & announcements"
-            ),
-            color=Colors.PRIMARY,
-            footer="Use the buttons below to switch sections.",
+            title=f"{emoji} Help — {title}",
+            description=body,
+            color=_SECTION_COLORS.get(section, Colors.PRIMARY),
+            footer="Use the buttons to switch sections",
         )
 
-    async def _switch(self, interaction: discord.Interaction, section: str) -> None:
+    async def switch(self, interaction: discord.Interaction, section: str) -> None:
         if interaction.user.id != self.author_id:
             await interaction.response.send_message(
                 "Run `/help` yourself to control your own Help Center.", ephemeral=True
             )
             return
+        for item in self.children:
+            if isinstance(item, _HelpSectionButton):
+                item.style = (
+                    discord.ButtonStyle.primary
+                    if item.section == section
+                    else discord.ButtonStyle.secondary
+                )
         await interaction.response.edit_message(embed=self.build_page(section), view=self)
 
-    @discord.ui.button(label="Overview", emoji="🏠", style=discord.ButtonStyle.secondary)
-    async def overview_btn(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        await self._switch(interaction, "overview")
 
-    @discord.ui.button(label="Debates", emoji="⚖️", style=discord.ButtonStyle.primary)
-    async def debates_btn(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        await self._switch(interaction, "debates")
+class _HelpSectionButton(discord.ui.Button):
+    """One Help Center tab."""
 
-    @discord.ui.button(label="Polls", emoji="📊", style=discord.ButtonStyle.primary)
-    async def polls_btn(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        await self._switch(interaction, "polls")
+    def __init__(self, section: str, **kwargs: object) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self.section = section
 
-    @discord.ui.button(label="Moderation", emoji="🛡️", style=discord.ButtonStyle.secondary)
-    async def mod_btn(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        await self._switch(interaction, "moderation")
-
-    @discord.ui.button(label="Utilities", emoji="🧰", style=discord.ButtonStyle.secondary)
-    async def util_btn(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        await self._switch(interaction, "utility")
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: HelpCenterView = self.view  # type: ignore[assignment]
+        await view.switch(interaction, self.section)
 
 
 class PingView(discord.ui.View):
@@ -430,6 +468,170 @@ class UtilityCog(commands.Cog):
             )
             return
         await interaction.response.send_modal(AnnouncementModal(target, mention_everyone))
+
+    @app_commands.command(
+        name="diagnostics",
+        description="Admin health check: config IDs, roles, permissions, and services",
+    )
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def diagnostics_cmd(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        assert guild is not None
+        await interaction.response.defer(ephemeral=True)
+
+        cfg = self.bot.config
+        ok, warn, bad = [], [], []
+
+        # --- Configured channel IDs actually resolve in this guild ---
+        channel_fields = {
+            "Mod log": cfg.moderation_log_channel_id,
+            "Warning log": cfg.warning_log_channel_id,
+            "Mute log": cfg.mute_log_channel_id,
+            "Ban log": cfg.ban_log_channel_id,
+            "AI review log": cfg.ai_review_log_channel_id,
+            "Promotion log": cfg.promotion_log_channel_id,
+            "Language log": cfg.language_mod_log_channel_id,
+            "Mod actions log": cfg.mod_actions_log_channel_id,
+            "Bot log": cfg.bot_log_channel_id,
+            "Welcome": cfg.welcome_channel_id,
+            "Server guide": cfg.server_guide_channel_id,
+            "Member milestones": cfg.member_milestones_channel_id,
+            "Join-to-create hub": cfg.create_room_hub_channel_id,
+        }
+        unset = [name for name, cid in channel_fields.items() if not cid]
+        broken = [
+            f"{name} (`{cid}`)"
+            for name, cid in channel_fields.items()
+            if cid and guild.get_channel(cid) is None
+        ]
+        resolved = len(channel_fields) - len(unset) - len(broken)
+        ok.append(f"**Log/system channels:** `{resolved}/{len(channel_fields)}` resolved")
+        if unset:
+            warn.append(f"**Not configured:** {', '.join(unset)}")
+        if broken:
+            bad.append(f"**Channel IDs not found in this server:** {', '.join(broken)}")
+
+        named = len(cfg.channel_ids) + len(cfg.forum_ids)
+        missing_named = [
+            key
+            for key, cid in {**cfg.channel_ids, **cfg.forum_ids}.items()
+            if guild.get_channel(cid) is None
+        ]
+        ok.append(f"**Named channels/forums mapped by ID:** `{named - len(missing_named)}/{named}`")
+        if missing_named:
+            bad.append(f"**Mapped IDs missing:** {', '.join(missing_named[:10])}")
+        if named == 0:
+            warn.append(
+                "**No channel IDs set** — resolution falls back to name matching, "
+                "which is ambiguous when two channels share a name."
+            )
+
+        # --- Role wiring and hierarchy ---
+        me = guild.me
+        muted = get_muted_role(guild, cfg)
+        if muted is None:
+            bad.append("**Muted role not found** — role mutes cannot be applied.")
+        elif me is not None and muted >= me.top_role:
+            bad.append(
+                f"**Muted ({muted.mention}) is at or above my top role** "
+                f"({me.top_role.mention}) — mutes will fail."
+            )
+        else:
+            ok.append(f"**Muted role:** {muted.mention} (below my top role)")
+
+        rank_present, rank_above = 0, []
+        for index in range(len(PROGRESSION_RANKS)):
+            role = progression_role(guild, cfg, index)
+            if role is None:
+                continue
+            rank_present += 1
+            if me is not None and role >= me.top_role:
+                rank_above.append(role.name)
+        ok.append(f"**Progression roles found:** `{rank_present}/{len(PROGRESSION_RANKS)}`")
+        if rank_present < len(PROGRESSION_RANKS):
+            warn.append("Some progression rank roles are missing; run `/roles setup_server`.")
+        if rank_above:
+            bad.append(f"**Rank roles above my top role:** {', '.join(rank_above)}")
+
+        # --- My own permissions ---
+        needed = {
+            "manage_roles": "assign ranks & mutes",
+            "manage_channels": "channel setup & locks",
+            "manage_messages": "delete violations",
+            "manage_threads": "debate arenas",
+            "moderate_members": "moderation commands",
+            "ban_members": "bans & appeals",
+            "read_message_history": "context & backfill",
+            "embed_links": "all embeds",
+            "attach_files": "profile & ranking cards",
+        }
+        perms = me.guild_permissions if me is not None else discord.Permissions.none()
+        lacking = [f"`{name}` ({why})" for name, why in needed.items() if not getattr(perms, name, False)]
+        if lacking:
+            bad.append("**Missing permissions:** " + ", ".join(lacking))
+        else:
+            ok.append("**Permissions:** all required permissions granted")
+
+        # --- Services ---
+        groq = getattr(self.bot, "groq_moderator", None)
+        if groq is None or not groq.is_configured:
+            bad.append("**GROQ_API_KEY not set** — AI moderation and all AI tools are disabled.")
+        else:
+            stats = groq.stats
+            ok.append(
+                f"**Groq:** `{groq.active_text_model}` / `{groq.active_safety_model}` • "
+                f"calls `{stats['text_calls']}` • cache `{stats['cache_hits']}` • "
+                f"retries `{stats['retries']}` • failures `{stats['failures']}`"
+            )
+        if not cfg.tavily_api_key:
+            warn.append("**TAVILY_API_KEY not set** — web research falls back to model knowledge.")
+        else:
+            ok.append("**Tavily:** configured for live web research")
+
+        automod = self.bot.get_cog("AIModerationCog")
+        if automod is not None:
+            ok.append(f"**Moderation queue:** `{automod.queue.qsize()}` job(s) pending")
+
+        settings = await self.bot.db.get_guild_settings(guild.id)
+        ok.append(
+            f"**Automod enabled:** `{bool(settings.get('ai_mod_enabled', 1))}` • "
+            f"sensitivity `{settings.get('ai_sensitivity', 'balanced')}`"
+        )
+        ok.append(
+            f"**Escalation:** `{cfg.warnings_before_mute}` warnings "
+            f"(`{cfg.warning_active_minutes}`m window) → mute → "
+            f"`{cfg.mute_strikes_before_ban}` strikes → ban"
+        )
+        ladder = ", ".join(f"{t:,}" for _n, t, _a in PROGRESSION_RANKS)
+        ok.append(f"**Rank ladder:** `{ladder}`")
+        ok.append(f"**Slash commands synced:** `{self.bot.synced_command_count}`")
+
+        # --- Render ---
+        if bad:
+            colour, headline = Colors.DANGER, f"❌ {len(bad)} problem(s) need attention"
+        elif warn:
+            colour, headline = Colors.WARNING, f"⚠️ {len(warn)} warning(s)"
+        else:
+            colour, headline = Colors.SUCCESS, "✅ Everything checks out"
+
+        embed = make_embed(
+            title="🩺 Bot Diagnostics",
+            description=headline,
+            color=colour,
+            footer=f"{guild.name} • {len(guild.channels)} channels • {len(guild.roles)} roles",
+        )
+        for title, items, limit in (
+            ("❌ Problems", bad, 1024),
+            ("⚠️ Warnings", warn, 1024),
+            ("✅ Healthy", ok, 1024),
+        ):
+            if not items:
+                continue
+            text = "\n".join(f"• {line}" for line in items)
+            embed.add_field(name=title, value=text[:limit], inline=False)
+
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     @app_commands.command(name="sync", description="Admin command to sync slash commands")
     @app_commands.checks.has_permissions(administrator=True)

@@ -570,6 +570,10 @@ class RolesCog(
 
             if existing is not None:
                 catalog_roles.append(existing)
+                if existing.managed:
+                    # Integration-managed roles cannot be edited at all.
+                    skipped_above.append(f"{existing.name} (integration-managed)")
+                    continue
                 if existing.position >= bot_top_pos:
                     skipped_above.append(existing.name)
                     continue
@@ -615,36 +619,38 @@ class RolesCog(
 
         # Re-fetch bot top position in case roles changed
         bot_top_pos = guild.me.top_role.position
-        catalog_ids = {r.id for r in catalog_roles}
         editable_catalog = [
-            r for r in catalog_roles if not r.is_default() and r.position < bot_top_pos
-        ]
-        other_below = [
             r
-            for r in sorted(guild.roles, key=lambda x: x.position, reverse=True)
-            if not r.is_default() and r.id not in catalog_ids and r.position < bot_top_pos
+            for r in catalog_roles
+            if not r.is_default() and not r.managed and r.position < bot_top_pos
         ]
 
-        ordered_below = editable_catalog + other_below
+        # Only the catalog roles are permuted, and only across the position slots
+        # they already occupy. Every other role in the server -- separators,
+        # integration/bot roles, Muted, and anything the owner added by hand --
+        # keeps its exact position, so an existing hierarchy is never flattened.
         reordered = 0
-        if ordered_below:
-            # Highest role gets position len(ordered_below), lowest gets 1
+        if len(editable_catalog) > 1:
+            slots = sorted((r.position for r in editable_catalog), reverse=True)
             positions = {
-                role: len(ordered_below) - idx for idx, role in enumerate(ordered_below)
+                role: slot for role, slot in zip(editable_catalog, slots)
             }
-            try:
-                await guild.edit_role_positions(
-                    positions=positions,
-                    reason="Debate Bot recommended hierarchy arrangement",
-                )
-                reordered = len(editable_catalog)
-            except discord.HTTPException as exc:
-                errors.append(f"Reordering failed: {exc}")
+            moved = {role: slot for role, slot in positions.items() if role.position != slot}
+            if moved:
+                try:
+                    await guild.edit_role_positions(
+                        positions=positions,
+                        reason="Debate Bot catalog hierarchy arrangement",
+                    )
+                    reordered = len(moved)
+                except discord.HTTPException as exc:
+                    errors.append(f"Reordering failed: {exc}")
 
         summary_lines = [
             f"✅ **Created:** `{created}` role(s)",
             f"🎨 **Updated Styling/Colors:** `{updated}` role(s)",
-            f"📐 **Hierarchy Arranged:** `{reordered}` role(s) ordered top-to-bottom",
+            f"📐 **Hierarchy Arranged:** `{reordered}` catalog role(s) repositioned "
+            "(no other server roles were moved)",
         ]
         if skipped_above:
             summary_lines.append(

@@ -43,11 +43,20 @@ class Database:
         self._conn.row_factory = aiosqlite.Row
         await self._conn.execute("PRAGMA journal_mode=WAL;")
         await self._conn.execute("PRAGMA foreign_keys=ON;")
+        # WAL + NORMAL is the standard durable-but-fast pairing; busy_timeout stops
+        # a concurrent reader from raising "database is locked" outright.
+        await self._conn.execute("PRAGMA synchronous=NORMAL;")
+        await self._conn.execute("PRAGMA busy_timeout=5000;")
+        await self._conn.execute("PRAGMA temp_store=MEMORY;")
         await self._create_schema()
 
     async def close(self) -> None:
-        """Close the SQLite connection gracefully."""
+        """Checkpoint the WAL and close the SQLite connection gracefully."""
         if self._conn is not None:
+            try:
+                await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except Exception:  # pragma: no cover - best effort on shutdown
+                log.debug("WAL checkpoint on shutdown failed", exc_info=True)
             await self._conn.close()
             self._conn = None
 
@@ -1665,8 +1674,13 @@ class Database:
         warnings_before_mute: int = 3,
         warning_active_minutes: int = 60,
         issued_at: float | None = None,
+        member_already_muted: bool = False,
     ) -> dict[str, Any]:
-        """Atomically record a rolling-window warning and compute 3-warning mute / 3-mute ban escalation."""
+        """Atomically record a rolling-window warning and compute the 3-warning mute escalation.
+
+        When ``member_already_muted`` is true the member is serving an active role
+        mute, so the warning is recorded without stacking a second mute on top of it.
+        """
         now = issued_at if issued_at is not None else time.time()
         expires_at = now + (warning_active_minutes * 60)
         async with self._lock:
@@ -2474,6 +2488,177 @@ class Database:
         async with self._lock:
             await self.conn.execute("DELETE FROM debate_timers WHERE id = ?", (timer_id,))
             await self.conn.commit()
+
+    async def mark_timer_warned(self, timer_id: int, threshold: int) -> None:
+        """Flag a timer's 30s/10s warning as sent so it is announced only once."""
+        column = "warned_30" if threshold == 30 else "warned_10"
+        async with self._lock:
+            await self.conn.execute(
+                f"UPDATE debate_timers SET {column} = 1 WHERE id = ?", (timer_id,)
+            )
+            await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Tournaments
+    # ------------------------------------------------------------------
+
+    async def tournament_signup(self, tournament_id: int, user_id: int) -> bool:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "INSERT OR IGNORE INTO tournament_participants (tournament_id, user_id) VALUES (?, ?)",
+                (tournament_id, user_id),
+            )
+            await self.conn.commit()
+            return cur.rowcount > 0
+
+    async def tournament_withdraw(self, tournament_id: int, user_id: int) -> bool:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "DELETE FROM tournament_participants WHERE tournament_id = ? AND user_id = ?",
+                (tournament_id, user_id),
+            )
+            await self.conn.commit()
+            return cur.rowcount > 0
+
+    async def list_tournament_participants(
+        self, tournament_id: int, *, active_only: bool = False
+    ) -> list[dict[str, Any]]:
+        clause = " AND eliminated = 0" if active_only else ""
+        cur = await self.conn.execute(
+            f"""SELECT * FROM tournament_participants
+            WHERE tournament_id = ?{clause}
+            ORDER BY points DESC, wins DESC, seed ASC, user_id ASC""",
+            (tournament_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def set_tournament_seeds(
+        self, tournament_id: int, seeded_user_ids: list[int]
+    ) -> int:
+        """Write 1-based seeds in the given order."""
+        async with self._lock:
+            for seed_index, user_id in enumerate(seeded_user_ids, start=1):
+                await self.conn.execute(
+                    "UPDATE tournament_participants SET seed = ? WHERE tournament_id = ? AND user_id = ?",
+                    (seed_index, tournament_id, user_id),
+                )
+            await self.conn.commit()
+            return len(seeded_user_ids)
+
+    async def set_tournament_round(
+        self, tournament_id: int, round_number: int, *, status: str = "active"
+    ) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE tournaments SET status = ?, current_round = ? WHERE id = ?",
+                (status, round_number, tournament_id),
+            )
+            await self.conn.commit()
+
+    async def create_tournament_match(
+        self,
+        *,
+        tournament_id: int,
+        round_number: int,
+        match_index: int,
+        player1_id: int,
+        player2_id: int | None,
+        thread_id: int | None = None,
+    ) -> int:
+        async with self._lock:
+            cur = await self.conn.execute(
+                """INSERT INTO tournament_matches (
+                    tournament_id, round_number, match_index, player1_id, player2_id, thread_id
+                ) VALUES (?, ?, ?, ?, ?, ?)""",
+                (tournament_id, round_number, match_index, player1_id, player2_id, thread_id),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid)
+
+    async def get_tournament_match(self, match_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM tournament_matches WHERE id = ?", (match_id,)
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def record_tournament_match_result(
+        self, *, match_id: int, tournament_id: int, winner_id: int, loser_id: int | None
+    ) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE tournament_matches SET winner_id = ?, status = 'finished' WHERE id = ?",
+                (winner_id, match_id),
+            )
+            await self.conn.execute(
+                """UPDATE tournament_participants SET wins = wins + 1, points = points + 1
+                WHERE tournament_id = ? AND user_id = ?""",
+                (tournament_id, winner_id),
+            )
+            if loser_id:
+                await self.conn.execute(
+                    """UPDATE tournament_participants SET losses = losses + 1
+                    WHERE tournament_id = ? AND user_id = ?""",
+                    (tournament_id, loser_id),
+                )
+            await self.conn.commit()
+
+    async def finish_tournament(self, tournament_id: int, winner_id: int) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE tournaments SET status = 'finished', winner_id = ? WHERE id = ?",
+                (winner_id, tournament_id),
+            )
+            await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Matchmaking
+    # ------------------------------------------------------------------
+
+    async def matchmaking_join(
+        self, guild_id: int, user_id: int, format_name: str
+    ) -> int | None:
+        """Atomically enqueue and pair. Returns the opponent's id, or None if queued.
+
+        Pairing happens inside the write lock so two members joining at the same
+        moment can never both be handed the same opponent.
+        """
+        async with self._lock:
+            cur = await self.conn.execute(
+                """SELECT user_id FROM matchmaking_queue
+                WHERE guild_id = ? AND user_id != ? AND format_name = ?
+                ORDER BY joined_at ASC LIMIT 1""",
+                (guild_id, user_id, format_name),
+            )
+            row = await cur.fetchone()
+            if row is not None:
+                opponent_id = int(row["user_id"])
+                await self.conn.execute(
+                    "DELETE FROM matchmaking_queue WHERE guild_id = ? AND user_id IN (?, ?)",
+                    (guild_id, user_id, opponent_id),
+                )
+                await self.conn.commit()
+                return opponent_id
+
+            await self.conn.execute(
+                """INSERT INTO matchmaking_queue (guild_id, user_id, format_name, joined_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                    format_name = excluded.format_name,
+                    joined_at = excluded.joined_at""",
+                (guild_id, user_id, format_name, time.time()),
+            )
+            await self.conn.commit()
+            return None
+
+    async def matchmaking_leave(self, guild_id: int, user_id: int) -> bool:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "DELETE FROM matchmaking_queue WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            await self.conn.commit()
+            return cur.rowcount > 0
 
     async def save_judge_ballot(
         self, debate_id: int, judge_id: int, for_score: int, against_score: int, winner_side: str, feedback: str

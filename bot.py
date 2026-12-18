@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import logging.handlers
+import signal
 import time
+from pathlib import Path
 
 import discord
 from discord import app_commands
@@ -22,6 +25,8 @@ from cogs.topics import DailyTopicButton, SuggestReviewButton, WeeklyTopicButton
 from cogs.utility import AckButton
 from config import Config, load_config
 from database import Database
+from utils.progression import apply_threshold_overrides
+from utils.search_and_ai import close_ai_clients
 
 EXTENSIONS = (
     "cogs.debate",
@@ -58,8 +63,12 @@ class DebateBot(commands.Bot):
         self.config = config
         self.db = db
         self.started_at = time.time()
+        self.synced_command_count = 0
 
     async def setup_hook(self) -> None:
+        # Apply the configured progression ladder before any cog reads it.
+        apply_threshold_overrides(self.config.progression_thresholds)
+
         await self.db.connect()
 
         # Register all persistent DynamicItem buttons so they keep working across restarts.
@@ -90,6 +99,7 @@ class DebateBot(commands.Bot):
             guild = discord.Object(id=self.config.guild_id)
             self.tree.copy_global_to(guild=guild)
             synced = await self.tree.sync(guild=guild)
+            self.synced_command_count = len(synced)
             log.info(
                 "Synced %d slash command(s) to guild %s",
                 len(synced),
@@ -97,6 +107,7 @@ class DebateBot(commands.Bot):
             )
         else:
             synced = await self.tree.sync()
+            self.synced_command_count = len(synced)
             log.info("Synced %d global slash command(s)", len(synced))
 
     async def on_ready(self) -> None:
@@ -139,17 +150,81 @@ class DebateBot(commands.Bot):
 
     async def close(self) -> None:
         await super().close()
+        try:
+            await close_ai_clients()
+        except Exception:
+            log.debug("Closing shared AI clients failed", exc_info=True)
         await self.db.close()
+
+
+def _configure_logging(config: Config) -> None:
+    """Console logging plus an optional rotating file, with noisy libraries tamed."""
+    level = getattr(logging, config.log_level, logging.INFO)
+    fmt = logging.Formatter(
+        "%(asctime)s | %(levelname)-8s | %(name)-28s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    root = logging.getLogger()
+    root.setLevel(level)
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+
+    console = logging.StreamHandler()
+    console.setFormatter(fmt)
+    root.addHandler(console)
+
+    if config.log_file:
+        try:
+            path = Path(config.log_file)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            rotating = logging.handlers.RotatingFileHandler(
+                path, maxBytes=5_000_000, backupCount=5, encoding="utf-8"
+            )
+            rotating.setFormatter(fmt)
+            root.addHandler(rotating)
+        except OSError:
+            log.warning("Could not open LOG_FILE %r; logging to console only", config.log_file)
+
+    # These are chatty at INFO and drown out the bot's own records.
+    logging.getLogger("discord.gateway").setLevel(logging.WARNING)
+    logging.getLogger("discord.client").setLevel(logging.WARNING)
+    logging.getLogger("discord.http").setLevel(logging.WARNING)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("groq").setLevel(logging.WARNING)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    logging.getLogger("trafilatura").setLevel(logging.ERROR)
 
 
 async def main() -> None:
     config = load_config()
-    logging.basicConfig(
-        level=getattr(logging, config.log_level, logging.INFO),
-        format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-    )
+    _configure_logging(config)
+
     db = Database(config.db_path)
     bot = DebateBot(config=config, db=db)
+
+    # SIGTERM arrives from Docker/systemd; without this the bot is killed before
+    # cogs unload, leaving timers mid-flight and the WAL unchecked.
+    loop = asyncio.get_running_loop()
+    stopping = asyncio.Event()
+
+    def _request_stop() -> None:
+        if not stopping.is_set():
+            stopping.set()
+            log.info("Shutdown signal received; closing cleanly...")
+            loop.create_task(bot.close())
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            loop.add_signal_handler(sig, _request_stop)
+        except NotImplementedError:
+            # Windows does not support add_signal_handler; KeyboardInterrupt covers it.
+            pass
+
     async with bot:
         await bot.start(config.token)
 
@@ -159,3 +234,6 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         pass
+    except RuntimeError as exc:
+        logging.getLogger("debate_bot").critical("Fatal startup error: %s", exc)
+        raise SystemExit(1) from exc

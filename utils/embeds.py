@@ -18,6 +18,9 @@ class Colors:
     INFO = discord.Color.from_rgb(52, 152, 219)      # Sky
     NEUTRAL = discord.Color.from_rgb(149, 165, 166)  # Slate
 
+    # Alias kept so `Colors.ERROR` resolves; several call sites use this name.
+    ERROR = DANGER
+
 
 def progress_bar(count: int, total: int, width: int = 12) -> str:
     """Render a compact Unicode progress bar for polls and vote tallies."""

@@ -214,13 +214,58 @@ async def search_web_with_budget(
     return payload
 
 
-def _make_groq_client(config: Config) -> tuple[AsyncGroq, httpx.AsyncClient] | tuple[None, None]:
+_AI_CLIENT: AsyncGroq | None = None
+_AI_HTTP: httpx.AsyncClient | None = None
+_AI_CLIENT_KEY: str = ""
+_AI_LOCK = asyncio.Lock()
+
+
+async def get_ai_client(config: Config) -> AsyncGroq | None:
+    """Return a shared Groq client, creating it on first use.
+
+    Previously every tool call built and tore down a fresh AsyncGroq plus httpx
+    client, which meant a new TLS handshake and connection pool per command.
+    The client is reused for the process lifetime and rebuilt only if the key changes.
+    """
+    global _AI_CLIENT, _AI_HTTP, _AI_CLIENT_KEY
     api_key = config.effective_ai_api_key
     if not api_key:
-        return None, None
-    http_client = httpx.AsyncClient(verify=ssl.create_default_context(), timeout=30.0)
-    client = AsyncGroq(api_key=api_key, http_client=http_client, max_retries=2)
-    return client, http_client
+        return None
+    async with _AI_LOCK:
+        if _AI_CLIENT is not None and _AI_CLIENT_KEY == api_key:
+            return _AI_CLIENT
+        await _close_ai_client_locked()
+        _AI_HTTP = httpx.AsyncClient(
+            verify=ssl.create_default_context(),
+            timeout=30.0,
+            limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+        )
+        _AI_CLIENT = AsyncGroq(api_key=api_key, http_client=_AI_HTTP, max_retries=2)
+        _AI_CLIENT_KEY = api_key
+        return _AI_CLIENT
+
+
+async def _close_ai_client_locked() -> None:
+    global _AI_CLIENT, _AI_HTTP, _AI_CLIENT_KEY
+    if _AI_CLIENT is not None:
+        try:
+            await _AI_CLIENT.close()
+        except Exception:  # pragma: no cover - best effort
+            log.debug("Closing the shared Groq client failed", exc_info=True)
+        _AI_CLIENT = None
+    if _AI_HTTP is not None:
+        try:
+            await _AI_HTTP.aclose()
+        except Exception:  # pragma: no cover - best effort
+            log.debug("Closing the shared HTTP client failed", exc_info=True)
+        _AI_HTTP = None
+    _AI_CLIENT_KEY = ""
+
+
+async def close_ai_clients() -> None:
+    """Release the shared Groq/HTTP clients on shutdown."""
+    async with _AI_LOCK:
+        await _close_ai_client_locked()
 
 
 async def generate_balanced_topic(
@@ -245,7 +290,7 @@ async def generate_balanced_topic(
             db, config, query, user_id=user_id, is_scheduled=is_scheduled
         )
 
-    client, http_client = _make_groq_client(config)
+    client = await get_ai_client(config)
     if client is None:
         return {
             "motion": f"This house believes that {category.lower()} policies should prioritize public transparency over institutional speed.",
@@ -296,10 +341,6 @@ async def generate_balanced_topic(
     except Exception as exc:
         log.warning("AI topic generation failed: %s", exc)
         data = {}
-    finally:
-        await client.close()
-        if http_client:
-            await http_client.aclose()
 
     sources = [
         {"title": a["title"], "url": a["url"], "date": search_data["retrieved_date"]}
@@ -335,7 +376,7 @@ async def run_ai_debate_tool(
     if tool_kind in ("factcheck", "research", "evidence"):
         search_data = await search_web_with_budget(db, config, user_input, user_id=user_id)
 
-    client, http_client = _make_groq_client(config)
+    client = await get_ai_client(config)
     if client is None:
         return {"text": "This tool is temporarily unavailable. Please try again shortly.", "sources": [], "is_live": False}
 
@@ -375,10 +416,6 @@ async def run_ai_debate_tool(
     except Exception:
         log.exception("Debate practice or research request failed")
         text = "This tool is temporarily unavailable. Please try again shortly."
-    finally:
-        await client.close()
-        if http_client:
-            await http_client.aclose()
 
     sources = [a["url"] for a in search_data["articles"] if a.get("url")]
     return {"text": text[:1900], "sources": sources, "is_live": bool(search_data["is_live"])}

@@ -368,17 +368,25 @@ async def test_mod_clear_warns_button_handles_ephemeral_messages(db: Database) -
     interaction.message.edit = AsyncMock()
     interaction.response = MagicMock()
     interaction.response.defer = AsyncMock()
+    interaction.response.edit_message = AsyncMock()
     interaction.edit_original_response = AsyncMock()
     interaction.followup = MagicMock()
     interaction.followup.send = AsyncMock()
 
     await btn.callback(interaction)
 
-    interaction.response.defer.assert_awaited_once()
+    # The button lives on an ephemeral followup, so it must answer the component
+    # interaction with edit_message rather than editing the Message object,
+    # which Discord rejects for ephemeral messages.
+    interaction.response.edit_message.assert_awaited_once()
     interaction.message.edit.assert_not_awaited()
-    interaction.edit_original_response.assert_awaited_once()
-    interaction.followup.send.assert_awaited_once()
-    assert await db.get_warnings(10, 20) == []
+
+    # Clearing deactivates the warning cycle but keeps the permanent record,
+    # which /mod history and the escalation ladder both rely on.
+    assert await db.get_warnings(10, 20, active_only=True) == []
+    remaining = await db.get_warnings(10, 20)
+    assert len(remaining) == 1
+    assert remaining[0]["active"] == 0
 
 
 @pytest.mark.asyncio

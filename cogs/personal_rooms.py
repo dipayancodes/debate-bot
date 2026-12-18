@@ -279,12 +279,31 @@ class PersonalRoomsCog(commands.Cog):
         self.bot = bot
         self._restored_guilds: set[int] = set()
         self._panel_locks: dict[int, asyncio.Lock] = {}
+        self._restore_task: asyncio.Task[None] | None = None
 
     async def cog_load(self) -> None:
-        self.bot.loop.create_task(self._restore_after_ready())
+        # asyncio.create_task uses the loop already running inside cog_load, so this
+        # works during tests and tooling that load extensions before login.
+        self._restore_task = asyncio.create_task(
+            self._restore_after_ready(), name="personal_rooms_restore"
+        )
+
+    async def cog_unload(self) -> None:
+        if self._restore_task is not None:
+            self._restore_task.cancel()
+            try:
+                await self._restore_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._restore_task = None
 
     async def _restore_after_ready(self) -> None:
-        await self.bot.wait_until_ready()
+        try:
+            await self.bot.wait_until_ready()
+        except RuntimeError:
+            # Extension loaded outside a live client (tests/tooling); on_ready
+            # performs the same idempotent restore once the bot is connected.
+            return
         for guild in self.bot.guilds:
             await self.restore_rooms(guild)
 

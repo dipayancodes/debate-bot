@@ -29,7 +29,10 @@ def _ch_id_mention(guild: discord.Guild, channel_id: int | None, fallback: str) 
         channel = guild.get_channel(channel_id)
         if channel is not None:
             return channel.mention
+        # A raw <#id> mention still renders correctly in Discord even when the
+        # channel is missing from the local cache, so prefer it over plain text.
         log.warning("Rules panel could not resolve channel ID %s in guild %s", channel_id, guild.id)
+        return f"<#{channel_id}>"
     return fallback
 
 

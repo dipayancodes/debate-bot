@@ -323,6 +323,68 @@ async def test_forum_job_pipeline_deletes_and_warns(db: Database) -> None:
     assert await db.get_warnings(1, 505, active_only=True) != []
 
 
+@pytest.mark.asyncio
+async def test_escalation_ladder_and_already_muted_guard(db: Database) -> None:
+    """Regression: the warning path must accept member_already_muted and use it.
+
+    utils.mod_actions passes this keyword on every automatic and manual warning.
+    A missing parameter raised TypeError, and reading the undefined name inside
+    the method raised NameError on the third warning -- which silently disabled
+    every warning, mute and ban in the bot.
+    """
+    import inspect
+
+    sig = inspect.signature(db.record_warning_with_escalation)
+    assert "member_already_muted" in sig.parameters
+
+    base = dict(
+        guild_id=7, user_id=77, username="Member#0001", moderator_id=9,
+        reason="Targeted harassment", category="targeted_harassment",
+    )
+
+    first = await db.record_warning_with_escalation(**base, event_key="w1")
+    assert first["warning_number"] == 1 and first["triggered_mute"] is False
+
+    second = await db.record_warning_with_escalation(**base, event_key="w2")
+    assert second["warning_number"] == 2 and second["triggered_mute"] is False
+
+    # Third active warning inside the rolling window escalates to a role mute.
+    third = await db.record_warning_with_escalation(**base, event_key="w3")
+    assert third["warning_number"] == 3
+    assert third["triggered_mute"] is True
+    assert third["mute_duration_hours"] == 24
+    assert third["mute_id"] is not None
+
+    # A member already serving a mute must not have a second mute stacked on top.
+    fourth = await db.record_warning_with_escalation(
+        **base, event_key="w4", member_already_muted=True
+    )
+    assert fourth["warning_number"] == 4
+    assert fourth["triggered_mute"] is False
+    assert fourth["mute_id"] is None
+
+    # History is cumulative and exactly one mute was recorded.
+    assert fourth["total_warnings"] == 4
+    assert fourth["total_mutes"] == 1
+
+    # Duplicate gateway deliveries are ignored via the event key.
+    dup = await db.record_warning_with_escalation(**base, event_key="w4")
+    assert dup == {"duplicate": True}
+
+
+@pytest.mark.asyncio
+async def test_configured_escalation_thresholds_are_honoured(db: Database) -> None:
+    """warnings_before_mute is configurable, not hardcoded to 3."""
+    base = dict(
+        guild_id=8, user_id=88, username="Member#0002", moderator_id=9,
+        reason="Spam", category="spam", warnings_before_mute=2,
+    )
+    first = await db.record_warning_with_escalation(**base, event_key="t1")
+    assert first["triggered_mute"] is False
+    second = await db.record_warning_with_escalation(**base, event_key="t2")
+    assert second["triggered_mute"] is True
+
+
 def test_context_store_rolling_summary_and_reply_tracking() -> None:
     store = ChannelContextStore(maxlen=3)
     for i in range(5):

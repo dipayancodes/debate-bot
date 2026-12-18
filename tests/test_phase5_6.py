@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from unittest.mock import MagicMock
+
 
 import pytest
 import pytest_asyncio
@@ -152,7 +152,7 @@ async def test_all_phase5_6_cogs_and_dynamic_buttons_load(tmp_path: Path) -> Non
             "poi",
             "judge",
             "audience",
-            "ai",
+            "debate-tools",
             "tournament",
             "matchmaking",
             "practice",

@@ -1343,7 +1343,45 @@ class DebateCog(
     @app_commands.command(name="decline", description="Decline a debate challenge by ID")
     @app_commands.guild_only()
     async def debate_decline(self, interaction: discord.Interaction, debate_id: int) -> None:
-        await interaction.response.send_message(f"Declined challenge for Debate #{debate_id}.", ephemeral=True)
+        debate = await self.bot.db.get_debate(debate_id)
+        if not debate:
+            await interaction.response.send_message("Debate not found.", ephemeral=True)
+            return
+        if debate["status"] != "open":
+            await interaction.response.send_message(
+                "That debate is no longer open, so it cannot be declined.", ephemeral=True
+            )
+            return
+
+        parts = await self.bot.db.get_participants(debate_id)
+        if interaction.user.id in parts["for"] + parts["against"]:
+            # Already signed up: declining means leaving the lineup.
+            ok, msg = await self.bot.db.leave_debate(debate_id, interaction.user.id)
+            await interaction.response.send_message(msg, ephemeral=True)
+            if ok:
+                await _sync_lobby_message(
+                    self.bot, debate, await self.bot.db.get_participants(debate_id)
+                )
+            return
+
+        # Not signed up: tell the host their challenge was turned down.
+        await interaction.response.send_message(
+            f"Declined the challenge for Debate #{debate_id}.", ephemeral=True
+        )
+        channel = self.bot.get_channel(debate["channel_id"])
+        if isinstance(channel, (discord.TextChannel, discord.Thread)):
+            try:
+                await channel.send(
+                    f"<@{debate['creator_id']}>, {interaction.user.mention} declined "
+                    f"the challenge for **Debate #{debate_id}**.",
+                    allowed_mentions=discord.AllowedMentions(
+                        users=[discord.Object(id=debate["creator_id"])],
+                        roles=False,
+                        everyone=False,
+                    ),
+                )
+            except discord.HTTPException:
+                log.debug("Could not post decline notice for debate %s", debate_id)
 
     @app_commands.command(name="coinflip", description="Flip a coin to assign FOR / AGAINST sides")
     async def debate_coinflip(self, interaction: discord.Interaction) -> None:

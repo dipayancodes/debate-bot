@@ -333,8 +333,10 @@ class AIConfigView(discord.ui.View):
                 f"**Safety Model:** `{groq.active_safety_model}`\n"
                 f"**Sensitivity:** `{sensitivity}` • **Confidence Threshold:** `{threshold:.2f}`\n"
                 f"**Mod Log Channel:** {f'<#{mod_ch}>' if mod_ch else '*Not set*'}\n"
-                f"**Escalation Rules:** `{self.cog.bot.config.warnings_before_mute}` active warnings → 24-hour Muted role; "
-                "3 active mute strikes → ban on the next automatic violation\n\n"
+                f"**Escalation Rules:** `{self.cog.bot.config.warnings_before_mute}` active warnings "
+                f"(rolling `{self.cog.bot.config.warning_active_minutes}`-minute window) → 24-hour Muted role; "
+                f"`{self.cog.bot.config.mute_strikes_before_ban}` active mute strikes → ban "
+                "on the next automatic violation\n\n"
                 f"**Queue & Cache Telemetry:**\n"
                 f"Queue Size: `{self.cog.queue.qsize()}` • Text Calls: `{groq.stats['text_calls']}` • "
                 f"Cache Hits: `{groq.stats['cache_hits']}` • "
@@ -456,7 +458,9 @@ class AIModerationCog(
         if cat:
             if cat.id in cfg.moderation_exempt_category_ids:
                 return True
-            if cat.name.casefold() == "staff":
+            # Substring match so categories named "Staffs", "Staff Only",
+            # "Moderation" etc. are all covered, not just an exact "staff".
+            if any(word in cat.name.casefold() for word in ("staff", "moderation")):
                 return True
         return False
 
@@ -762,7 +766,9 @@ class AIModerationCog(
                                 source="promotion",
                             ),
                         )
-
+                        # Already queued for human review; do not also run the
+                        # generic text pass and double-notify staff.
+                        return
 
         # English-only enforcement exempts designated language spaces and forums.
         if self.bot.config.english_only_enabled and job.content:
@@ -862,7 +868,10 @@ class AIModerationCog(
             removed_item_label=removed_label,
             log_type="warning",
             dm_kind="warning",
-            immediate_delete=False,
+            # An abusive forum post is the whole thread and stays visible in the
+            # channel list, so it is removed at once rather than after the
+            # grace period used for ordinary chat messages.
+            immediate_delete=job.kind == "forum_thread",
         )
 
     async def _handle_escalation_only(
