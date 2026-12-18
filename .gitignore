@@ -8,3 +8,8 @@ __pycache__/
 data/
 .pytest_cache/
 .vscode/
+
+# One-time migration snapshots written by database.py and cogs/progression.py.
+# These contain member IDs and prior role/rating state and must never be pushed.
+backups/
+*.log

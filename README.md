@@ -30,9 +30,14 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - `/channels lock` & `/channels unlock` — Lock/unlock channels with persistent toggle buttons.
 
 ### 🛡️ Moderation (`/mod`, `/automod`, `/mute`, `/unmute`, `/ban`, `/unban`)
-- Context-aware text moderation includes replies, forum posts, and discussion context. Messages with images are handled using their text only.
-- Debate-safe moderation distinguishes discussion, quotation, and rebuttal from targeted harassment, threats, and abuse. Actions route to the existing moderation, warning, mute, ban, and bot log channels.
-- English-only enforcement applies outside designated language spaces (`ADDITIONAL_LANGUAGE_FORUM_ID` and `ADDITIONAL_LANGUAGE_CHANNEL_IDS`). Server promotion enforcement covers messages, forum titles, threads, event descriptions, and names.
+- **Intent-first, deterministic-first.** Most messages are decided by pure Python rules with no model call at all:
+  - **Direct-target gate** — a message with no `@mention`, no reply, and no member's name addresses nobody, so it cannot be a threat against anybody. Debating that a profession, government, regime, or historical figure deserves violence is political argument and is allowed outright. *"Should we kill all the lawyers?"* in a tort-reform debate never reaches the AI.
+  - **Targetless bypasses** — real-world identifying details (doxxing) and sexual language about minors still route for evaluation and human review.
+  - The language model is consulted only for messages that genuinely address someone, and it is told the targeting result as fact.
+- **Auto-action is limited to direct attacks.** The bot only deletes-and-warns for a credible threat, sustained harassment, doxxing, self-harm encouragement, or minor-safety content aimed at a specific person, above a confidence *and* severity floor. Everything uncertain becomes a staff escalation with review buttons and applies no punishment. A bare `warn` from the model is never honoured, because a warning starts the mute ladder.
+- Context-aware: replies, forum posts, and rolling conversation context. Messages with images are handled using their text only.
+- Actions route to the existing moderation, warning, mute, ban, and bot log channels.
+- **English-only enforcement needs no AI.** Unicode script detection covers Hindi, Bengali, Punjabi, Tamil, Telugu, Arabic, Hebrew, Russian, Greek, Chinese, Japanese, Korean, Thai and more; curated word markers cover romanised text such as *"kya kar rahe ho bhai"*. Results are identical every run. Designated language spaces (`ADDITIONAL_LANGUAGE_FORUM_ID`, `ADDITIONAL_LANGUAGE_CHANNEL_IDS`) are exempt. Server promotion enforcement covers messages, forum titles, threads, event descriptions, and names.
 - Warnings, role-based 24-hour mutes, and bans are recorded permanently. Mutes save and restore assignable member roles. Members receive concise private notices.
 - `/mute add`, `/mute config`, `/unmute`, `/ban`, `/unban`, `/automod status|config|scan_history|test`, and `/mod purge|warn|warnings|history|slowmode`.
 
@@ -46,7 +51,7 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - Generates white-and-navy Pillow cards for profiles, rankings, debate statistics, and tournament results.
 
 ### 🌍 Topics, Web Research & Scheduling (`/topic`)
-- `/topic random`, `/topic current`, `/topic research` (Tavily + Trafilatura with 6h caching, per-user cooldowns, and monthly budget caps), `/topic suggest` (staff approval queue), `/topic vote`, and `/topic history`.
+- `/topic random`, `/topic current`, `/topic research` (**keyless** live web search via Google News RSS + DuckDuckGo, with Trafilatura article extraction, 6h caching, and per-member cooldowns/daily caps), `/topic suggest` (staff approval queue), `/topic vote`, and `/topic history`.
 - Automatic **Daily (`00:00` UTC)** and **Weekly (`Monday 00:00` UTC)** topic posts with persistent thread buttons (`DailyTopicButton`, `WeeklyTopicButton`).
 
 ### 🏟️ Debate Arena, Tournaments & Admin (`/timer`, `/poi`, `/judge`, `/audience`, `/debate-tools`, `/tournament`, `/matchmaking`, `/practice`, `/setup`, `/settings`)
@@ -56,7 +61,7 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 
 ### 🧰 Utilities (`/help`, `/ping`, `/serverinfo`, `/userinfo`, `/announce`, `/diagnostics`, `/sync`)
 - Nine-tab `/help` Center covering every command group, refreshable `/ping`, inspectable `/serverinfo` and `/userinfo`, Modal-powered `/announce` with a persistent **Acknowledge 👍** counter button, and `/sync` for admins.
-- `/diagnostics` — Administrator health check that verifies every configured channel and role ID resolves in the guild, that the `Muted` and progression roles sit below the bot, that all required bot permissions are granted, and that Groq/Tavily are reachable. Reports problems, warnings, and healthy checks separately.
+- `/diagnostics` — Administrator health check that verifies every configured channel and role ID resolves in the guild, that the `Muted` and progression roles sit below the bot, that all required bot permissions are granted, and that Groq is reachable. Reports problems, warnings, and healthy checks separately.
 
 ## Setup & Deployment
 
@@ -69,7 +74,7 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
      `MUTE_STRIKES_BEFORE_BAN`, `PROGRESSION_THRESHOLDS`, `LOG_FILE`.
    - `.env.example` ships with every channel, forum, role, and log ID for the
      live **Debate** guild already filled in — copy it to `.env` and add only
-     the three secrets (`TOKEN`, `GROQ_API_KEY`, `TAVILY_API_KEY`).
+     two secrets (`TOKEN`, `GROQ_API_KEY`). Web search needs no API key.
 2. Install dependencies:
    ```powershell
    .\.venv\Scripts\python.exe -m pip install --use-feature=truststore -r requirements-dev.txt
@@ -99,3 +104,7 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 | `LOG_FILE` | *(unset)* | Path to a rotating log file (5 MB × 5). Console logging is always on. |
 | `MODERATION_EXEMPT_CATEGORY_IDS` | — | Include your staff category. Automod matches category names containing `staff`/`moderation`, but listing the ID is exact. |
 | `PROMOTION_EXEMPT_CHANNEL_IDS` | — | Include `#partnerships` and any bump channel, or legitimate partner invites get removed. |
+| `CONDUCT_REQUIRES_DIRECT_TARGET` | `true` | A message addressing nobody is allowed without any AI call. Turn off to restore per-message AI evaluation. |
+| `AUTO_ACTION_ONLY_DIRECT_THREATS` | `true` | Uncertain cases escalate to staff instead of auto-warning. |
+| `LANGUAGE_DETECTION_USE_AI` | `false` | Adds a model opinion only for ambiguous Latin-script text. Off means fully deterministic. |
+| `LANGUAGE_MIN_CONFIDENCE` | `0.90` | Confidence required before a non-English message is removed. |

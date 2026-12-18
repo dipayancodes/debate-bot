@@ -78,14 +78,100 @@ def _build_topic_embed(data: dict[str, Any], category: str, *, title_prefix: str
         embed.add_field(name="📚 Key Terms", value=", ".join(terms[:6]), inline=False)
     sources = data.get("sources") or []
     if sources:
-        src_lines = [
-            f"• [{s.get('title', 'Source')[:60]}]({s['url']}) *(retrieved {s.get('date', '')})*"
-            for s in sources[:4]
-            if s.get("url")
-        ]
+        src_lines = [line for line in (_format_source_line(s) for s in sources[:4]) if line]
         if src_lines:
             embed.add_field(name="🔗 Sources", value="\n".join(src_lines)[:1000], inline=False)
     return embed
+
+
+DISCORD_MESSAGE_LIMIT = 2000
+
+
+def _bullets(items: list[str], *, limit: int = 3) -> str:
+    cleaned = [re.sub(r"\s+", " ", str(item)).strip(" •-\t") for item in items[:limit]]
+    return "\n".join(f"• {line}" for line in cleaned if line)
+
+
+def _format_source_line(source: dict[str, Any]) -> str:
+    """One markdown source line: publisher, linked, with its date when known."""
+    url = str(source.get("url") or "").strip()
+    if not url:
+        return ""
+    name = str(source.get("source") or source.get("title") or "Source").strip()
+    name = re.sub(r"\s+", " ", name)[:60].replace("[", "(").replace("]", ")")
+    published = str(source.get("published") or source.get("date") or "").strip()
+    suffix = f" — {published}" if published else ""
+    return f"• [{name}]({url}){suffix}"
+
+
+def render_topic_plaintext(
+    data: dict[str, Any],
+    category: str,
+    *,
+    kind: str,
+    role_mention: str | None = None,
+) -> str:
+    """Render a Topic of the Day/Week as plain text -- deliberately no embed.
+
+    Kept under Discord's 2000-character limit by trimming the background first,
+    then the source list, since the topic and the two argument lists are the
+    parts members actually debate from.
+    """
+    is_daily = kind == "daily"
+    heading = "📅 **TOPIC OF THE DAY**" if is_daily else "🗓️ **TOPIC OF THE WEEK**"
+    stamp = datetime.now(timezone.utc).strftime("%A, %d %B %Y")
+    if not is_daily:
+        stamp = f"Week of {datetime.now(timezone.utc).strftime('%d %B %Y')}"
+
+    motion = re.sub(r"\s+", " ", str(data.get("motion") or "")).strip()
+    background = re.sub(r"\s+", " ", str(data.get("background") or "")).strip()
+    args_for = _bullets(list(data.get("args_for") or []))
+    args_against = _bullets(list(data.get("args_against") or []))
+    terms = [re.sub(r"\s+", " ", str(t)).strip() for t in (data.get("key_terms") or [])][:5]
+
+    source_lines = [line for line in (_format_source_line(s) for s in (data.get("sources") or [])) if line]
+
+    prompt = (
+        "Pick a side and jump in below."
+        if is_daily
+        else "Use the buttons below to join the thread that matches how you want to argue it."
+    )
+    provenance = "🌐 From live web sources" if data.get("is_live") else "🧠 Background reference"
+
+    def assemble(bg: str, sources: list[str]) -> str:
+        parts: list[str] = []
+        if role_mention:
+            parts.append(role_mention)
+        parts.append(f"{heading}  ·  {stamp}")
+        parts.append(f"## {motion}" if motion else "")
+        if bg:
+            parts.append(bg)
+        if args_for:
+            parts.append(f"**🟢 Strongest arguments FOR**\n{args_for}")
+        if args_against:
+            parts.append(f"**🔴 Strongest arguments AGAINST**\n{args_against}")
+        if terms:
+            parts.append(f"**📚 Worth knowing:** {', '.join(terms)}")
+        if sources:
+            parts.append("**🔗 Sources**\n" + "\n".join(sources))
+        parts.append(f"-# {prompt}  ·  {provenance}  ·  Category: {category}")
+        return "\n\n".join(part for part in parts if part)
+
+    text = assemble(background, source_lines)
+    if len(text) <= DISCORD_MESSAGE_LIMIT:
+        return text
+
+    # Too long: drop sources from the end, then shorten the background.
+    for keep in range(len(source_lines) - 1, -1, -1):
+        text = assemble(background, source_lines[:keep])
+        if len(text) <= DISCORD_MESSAGE_LIMIT:
+            return text
+    for cut in (400, 280, 180, 0):
+        shortened = (background[:cut].rsplit(" ", 1)[0] + "…") if cut and len(background) > cut else ""
+        text = assemble(shortened if cut else "", [])
+        if len(text) <= DISCORD_MESSAGE_LIMIT:
+            return text
+    return text[:DISCORD_MESSAGE_LIMIT]
 
 
 async def _create_or_join_topic_thread(
@@ -213,7 +299,7 @@ class DailyTopicButton(
                     "No external web sources were attached; this response uses background reference material.", ephemeral=True
                 )
                 return
-            lines = [f"• [{s.get('title', 'Source')}]({s['url']}) *(retrieved {s.get('date', '')})*" for s in sources]
+            lines = [line for line in (_format_source_line(s) for s in sources) if line]
             await interaction.response.send_message("\n".join(lines), ephemeral=True)
             return
 
@@ -290,7 +376,7 @@ class WeeklyTopicButton(
                     "No external web sources were attached; this response uses background reference material.", ephemeral=True
                 )
                 return
-            lines = [f"• [{s.get('title', 'Source')}]({s['url']}) *(retrieved {s.get('date', '')})*" for s in sources]
+            lines = [line for line in (_format_source_line(s) for s in sources) if line]
             await interaction.response.send_message("\n".join(lines), ephemeral=True)
             return
 
@@ -543,10 +629,13 @@ class TopicsCog(
                 self.bot.db,
                 self.bot.config,
                 category=category,
-                difficulty="intermediate",
+                difficulty="beginner" if kind == "daily" else "intermediate",
                 use_web=True,
                 is_scheduled=True,
                 allow_sensitive=False,
+                # Plain-language questions anyone can argue, not debate-circuit motions.
+                style="general",
+                cadence=kind,
             )
             topic_id = await self.bot.db.save_topic_history(
                 guild_id=guild.id,
@@ -577,15 +666,29 @@ class TopicsCog(
 
             if kind == "daily":
                 role = resolve_role(guild, self.bot.config.topic_of_the_day_role_id, "Topic of the Day")
-                ping = role.mention if role else None
-                allowed = discord.AllowedMentions(roles=[role]) if role else discord.AllowedMentions.none()
-                embed = _build_topic_embed(data, category, title_prefix="📅 Topic of the Day")
-                msg = await channel.send(content=ping, embed=embed, view=build_daily_view(topic_id), allowed_mentions=allowed)
-            else:
-                embed = _build_topic_embed(data, category, title_prefix="🗓️ Topic of the Week")
-                msg = await channel.send(
-                    embed=embed, view=build_weekly_view(topic_id), allowed_mentions=discord.AllowedMentions.none()
+                role_mention = role.mention if role else None
+                allowed = (
+                    discord.AllowedMentions(roles=[role], users=False, everyone=False)
+                    if role
+                    else discord.AllowedMentions.none()
                 )
+                view = build_daily_view(topic_id)
+            else:
+                role_mention = None
+                allowed = discord.AllowedMentions.none()
+                view = build_weekly_view(topic_id)
+
+            content = render_topic_plaintext(
+                data, category, kind=kind, role_mention=role_mention
+            )
+            msg = await channel.send(
+                content=content,
+                view=view,
+                allowed_mentions=allowed,
+                # Without this Discord renders a link preview for each source,
+                # which is exactly the embed this post is meant to avoid.
+                suppress_embeds=True,
+            )
 
             await self.bot.db.upsert_topic_schedule(
                 guild_id=guild.id,
@@ -643,7 +746,7 @@ class TopicsCog(
         )
         await interaction.followup.send(embed=_build_topic_embed(data, cat))
 
-    @app_commands.command(name="current", description="Generate a current-events motion using live Tavily web search")
+    @app_commands.command(name="current", description="Generate a current-events motion from live web search")
     @app_commands.describe(category="Topic category")
     @app_commands.guild_only()
     async def topic_current(

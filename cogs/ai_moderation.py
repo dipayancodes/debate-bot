@@ -6,7 +6,7 @@ import asyncio
 import logging
 import re
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -18,7 +18,12 @@ from utils.groq_moderator import (
     GroqModerator,
     ModerationDecision,
     extract_promotion_candidates,
-    looks_non_english_candidate,
+)
+from utils.text_rules import (
+    child_safety_tripwire,
+    contains_personal_identifiers,
+    detect_language,
+    find_targets,
 )
 from utils.mod_actions import (
     apply_escalation_punishments,
@@ -332,6 +337,12 @@ class AIConfigView(discord.ui.View):
                 f"**Text Reasoning Model:** `{groq.active_text_model}`\n"
                 f"**Safety Model:** `{groq.active_safety_model}`\n"
                 f"**Sensitivity:** `{sensitivity}` • **Confidence Threshold:** `{threshold:.2f}`\n"
+                f"**Intent rules:** direct-target required "
+                f"`{self.cog.bot.config.conduct_requires_direct_target}` • "
+                f"auto-action on direct threats only "
+                f"`{self.cog.bot.config.auto_action_only_direct_threats}`\n"
+                f"**Language check:** deterministic (script + word markers), "
+                f"AI fallback `{self.cog.bot.config.language_detection_use_ai}`\n"
                 f"**Mod Log Channel:** {f'<#{mod_ch}>' if mod_ch else '*Not set*'}\n"
                 f"**Escalation Rules:** `{self.cog.bot.config.warnings_before_mute}` active warnings "
                 f"(rolling `{self.cog.bot.config.warning_active_minutes}`-minute window) → 24-hour Muted role; "
@@ -770,21 +781,49 @@ class AIModerationCog(
                         # generic text pass and double-notify staff.
                         return
 
-        # English-only enforcement exempts designated language spaces and forums.
+        # English-only enforcement. Decided WITHOUT a model: Unicode script and
+        # distinctive word markers are deterministic, so Hindi, Spanish, Russian
+        # and so on are caught identically every time. A model is consulted only
+        # for the genuinely ambiguous middle band, and only if explicitly enabled.
         if self.bot.config.english_only_enabled and job.content:
             ch_obj = guild.get_channel_or_thread(job.channel_id)
             lang_allowed = ch_obj is not None and self._is_language_allowed_channel(ch_obj)
-            if not lang_allowed and looks_non_english_candidate(job.content):
-                lang_res = await self.groq.evaluate_language(job.content)
-                if not lang_res["is_english"] and lang_res["confidence"] >= 0.85:
+            if not lang_allowed:
+                verdict = detect_language(job.content)
+                language = verdict.language
+                confidence = verdict.confidence
+                detected_by = verdict.method
+
+                if verdict.needs_ai and self.bot.config.language_detection_use_ai:
+                    lang_res = await self.groq.evaluate_language(job.content)
+                    if not lang_res["is_english"]:
+                        language = lang_res["detected_language"]
+                        confidence = lang_res["confidence"]
+                        detected_by = "ai"
+                        verdict = replace(
+                            verdict, is_english=False, language=language, confidence=confidence
+                        )
+
+                if not verdict.is_english and confidence >= self.bot.config.language_min_confidence:
+                    markers = (
+                        f" Markers: {', '.join(verdict.marker_hits[:4])}."
+                        if verdict.marker_hits
+                        else ""
+                    )
                     lang_decision = ModerationDecision(
                         action="delete_warn",
                         severity=45,
-                        category=f"non_english:{lang_res['detected_language']}",
+                        category=f"non_english:{language}",
                         targeted_user=None,
-                        reason=f"Non-English message ({lang_res['detected_language']}) outside approved language spaces. {lang_res['reason']}",
-                        context_summary=f"Channel #{job.channel_name} requires English.",
-                        confidence=lang_res["confidence"],
+                        reason=(
+                            f"This channel is English-only. The message was written in "
+                            f"{language}, so it was removed."
+                        ),
+                        context_summary=(
+                            f"#{job.channel_name} requires English. Detected {language} "
+                            f"by {detected_by} at {confidence:.2f} confidence.{markers}"
+                        ),
+                        confidence=confidence,
                         evidence=[str(job.message_id)],
                         source="language",
                     )
@@ -793,7 +832,7 @@ class AIModerationCog(
                         member,
                         job,
                         lang_decision,
-                        removed_item_label=f"Non-English message in <#{job.channel_id}>",
+                        removed_item_label=f"Non-English ({language}) message in <#{job.channel_id}>",
                         log_type="language",
                         dm_kind="language",
                         immediate_delete=False,
@@ -807,6 +846,62 @@ class AIModerationCog(
         context_msgs, summary_hint = self.context_store.get_snapshot(
             job.channel_id, exclude_message_id=job.message_id
         )
+
+        # Who, if anyone, is this aimed at? Decided deterministically from the
+        # mention list, the reply target and the names of people in the channel.
+        participant_names = {
+            str(entry.get("author") or ""): int(entry.get("author_id") or 0)
+            for entry in context_msgs
+            if entry.get("author") and entry.get("author_id")
+        }
+        ref = job.referenced_message or {}
+        targeting = find_targets(
+            job.content,
+            reply_author_id=int(ref["author_id"]) if ref.get("author_id") else None,
+            author_id=job.author_id,
+            participant_names=participant_names,
+        )
+
+        # A message that addresses nobody in this server cannot be a threat
+        # against anybody in it. Arguing that a profession, a government or a
+        # historical regime deserves violence is debate, not misconduct -- so it
+        # is allowed here without ever reaching the model.
+        #
+        # This applies to forum posts as well: "Should we kill all the lawyers?"
+        # is a legitimate debate topic, not a threat.
+        #
+        # Two deterministic signals bypass the gate because they can cause real
+        # harm with no addressee: real-world identifying details (doxxing) and
+        # sexual language about minors. Both only route for evaluation and human
+        # review; neither punishes on its own.
+        scan_text = f"{job.forum_title or ''}\n{job.content}".strip()
+        has_identifiers, identifier_kinds = contains_personal_identifiers(scan_text)
+        minor_tripwire = child_safety_tripwire(scan_text)
+
+        if (
+            self.bot.config.conduct_requires_direct_target
+            and not targeting.has_target
+            and not has_identifiers
+            and not minor_tripwire
+        ):
+            log.debug(
+                "Message %s addresses no specific member (groups=%s, discussion=%s); "
+                "allowed without an AI call",
+                job.message_id,
+                targeting.group_terms[:3],
+                targeting.is_discussion_framed,
+            )
+            return
+
+        targeting_payload = {
+            "has_target": targeting.has_target,
+            "detected_via": list(targeting.via),
+            "target_names": list(targeting.target_names),
+            "group_terms": list(targeting.group_terms),
+            "is_discussion_framed": targeting.is_discussion_framed,
+            "personal_identifiers_present": list(identifier_kinds),
+            "minor_safety_review_requested": minor_tripwire,
+        }
         target_payload = {
             "id": str(job.message_id),
             "author_id": str(job.author_id),
@@ -826,6 +921,8 @@ class AIModerationCog(
             sensitivity=sensitivity,
             confidence_threshold=threshold,
             is_edit=job.is_edit,
+            targeting=targeting_payload,
+            only_direct_threats=self.bot.config.auto_action_only_direct_threats,
         )
 
         if decision.error:
@@ -1330,6 +1427,49 @@ class AIModerationCog(
             if prior_context
             else []
         )
+
+        # Show the deterministic layer first; it decides most real messages.
+        lang = detect_language(message_text)
+        targeting = find_targets(
+            message_text,
+            author_id=interaction.user.id,
+            participant_names={"Member1": 1} if prior_context else None,
+        )
+        has_identifiers, identifier_kinds = contains_personal_identifiers(message_text)
+        minor_tripwire = child_safety_tripwire(message_text)
+
+        rules_lines = [
+            f"**Language:** `{lang.language}` • english=`{lang.is_english}` • "
+            f"confidence `{lang.confidence:.2f}` • via `{lang.method}`",
+            f"**Specific person addressed:** `{targeting.has_target}`"
+            + (f" (via {', '.join(targeting.via)})" if targeting.via else ""),
+            f"**Group/abstract terms:** `{', '.join(targeting.group_terms[:5]) or 'none'}`",
+            f"**Framed as discussion/hypothetical:** `{targeting.is_discussion_framed}`",
+            f"**Personal identifiers:** `{', '.join(identifier_kinds) or 'none'}`",
+            f"**Minor-safety review trip-wire:** `{minor_tripwire}`",
+        ]
+
+        gated_out = (
+            self.bot.config.conduct_requires_direct_target
+            and not targeting.has_target
+            and not has_identifiers
+            and not minor_tripwire
+        )
+        if gated_out:
+            embed = make_embed(
+                title="🧪 Moderation Dry-Run — `allow` (no AI call)",
+                description=(
+                    "\n".join(rules_lines)
+                    + "\n\n**Outcome:** allowed by the deterministic rules. No specific person "
+                    "is addressed, so this cannot be a directed attack and the model was never "
+                    "consulted."
+                ),
+                color=Colors.SUCCESS,
+                footer="Dry-run only: no warning, deletion, or log entry was applied.",
+            )
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
         decision = await self.groq.evaluate_text_context(
             channel_name=getattr(interaction.channel, "name", "test"),
             category_name="DRY_RUN",
@@ -1343,6 +1483,16 @@ class AIModerationCog(
             },
             sensitivity=settings.get("ai_sensitivity", "balanced"),
             confidence_threshold=settings.get("ai_confidence_threshold"),
+            targeting={
+                "has_target": targeting.has_target,
+                "detected_via": list(targeting.via),
+                "target_names": list(targeting.target_names),
+                "group_terms": list(targeting.group_terms),
+                "is_discussion_framed": targeting.is_discussion_framed,
+                "personal_identifiers_present": list(identifier_kinds),
+                "minor_safety_review_requested": minor_tripwire,
+            },
+            only_direct_threats=self.bot.config.auto_action_only_direct_threats,
         )
         color = (
             Colors.SUCCESS
@@ -1350,14 +1500,17 @@ class AIModerationCog(
             else (Colors.INFO if decision.action == "escalate" else Colors.DANGER)
         )
         embed = make_embed(
-            title=f"🧪 AI Moderation Dry-Run — `{decision.action}`",
+            title=f"🧪 Moderation Dry-Run — `{decision.action}`",
             description=(
-                f"**Model:** `{decision.model_used}`\n"
+                "\n".join(rules_lines)
+                + f"\n\n**Model:** `{decision.model_used}`\n"
                 f"**Category:** `{decision.category}` • **Severity:** `{decision.severity}/100` • "
                 f"**Confidence:** `{decision.confidence:.2f}`\n"
-                f"**Targeted User:** `{decision.targeted_user or 'None'}`\n"
+                f"**Topic discussion:** `{decision.is_topic_discussion}` • "
+                f"**Banter:** `{decision.is_joke_or_banter}`\n"
+                f"**Targeted person:** `{decision.targeted_user or 'None'}`\n"
                 f"**Reason:** {decision.reason}\n"
-                f"**Context Summary:** {decision.context_summary or '—'}"
+                f"**Context summary:** {decision.context_summary or '—'}"
             ),
             color=color,
             footer="Dry-run only: no warning, deletion, or log entry was applied.",

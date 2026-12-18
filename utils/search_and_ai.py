@@ -1,4 +1,4 @@
-"""Tavily web search (with budget/cache), trafilatura article extraction, and Groq debate AI tools."""
+"""Keyless web search (cached), topic generation, and Groq debate AI tools."""
 
 from __future__ import annotations
 
@@ -10,11 +10,10 @@ import ssl
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
-import aiohttp
 import httpx
-import trafilatura
 from groq import AsyncGroq
-from tavily import TavilyClient
+
+from utils.web_search import run_search
 
 if TYPE_CHECKING:
     from config import Config
@@ -125,92 +124,55 @@ def resolve_topic_forum_name(category: str, config: Config) -> str:
     return DEFAULT_CATEGORY_FORUM_MAP.get(key, "open-topics")
 
 
-async def _fetch_article_text(session: aiohttp.ClientSession, url: str) -> str:
-    try:
-        async with session.get(url, headers={"User-Agent": "DebateBot/1.0"}) as resp:
-            if resp.status != 200:
-                return ""
-            html = await resp.text(errors="ignore")
-            extracted = await asyncio.to_thread(
-                trafilatura.extract, html, include_comments=False, include_tables=False
-            )
-            return (extracted or "")[:2200]
-    except Exception:
-        return ""
-
-
-async def search_web_with_budget(
+async def search_web_cached(
     db: Database,
     config: Config,
     query: str,
     *,
     user_id: int = 0,
     is_scheduled: bool = False,
+    prefer_news: bool = True,
 ) -> dict[str, Any]:
-    """Run a cached, budget-enforced Tavily basic search and extract top article text."""
+    """Cached, rate-limited live web search. No API key and no paid quota.
+
+    Results come from Google News RSS plus DuckDuckGo. The cache is checked
+    before the rate limit so a repeated question never costs a request, and
+    scheduled posts bypass the per-member limits entirely.
+    """
     now = datetime.now(timezone.utc)
     today_str = now.strftime("%Y-%m-%d")
     month_str = now.strftime("%Y-%m")
-    cache_key = hashlib.sha256(query.strip().lower().encode("utf-8")).hexdigest()
+    cache_key = hashlib.sha256(
+        f"{int(prefer_news)}:{query.strip().lower()}".encode("utf-8")
+    ).hexdigest()
 
     cached = await db.get_search_cache(cache_key, config.search_cache_hours * 3600)
     if cached is not None:
         return cached
 
-    if not config.tavily_api_key:
-        return {"is_live": False, "retrieved_date": today_str, "articles": [], "note": "TAVILY_API_KEY not configured."}
-
-    allowed, note = await db.check_and_consume_search_budget(
+    allowed, note = await db.check_and_consume_search_quota(
         user_id=user_id,
         period_month=month_str,
         today_str=today_str,
         cooldown_seconds=config.search_user_cooldown_seconds,
         daily_cap=config.search_user_daily_cap,
-        global_monthly_budget=config.search_global_monthly_budget,
         is_scheduled=is_scheduled,
     )
     if not allowed:
         return {"is_live": False, "retrieved_date": today_str, "articles": [], "note": note}
 
-    try:
-        client = TavilyClient(api_key=config.tavily_api_key)
-        raw = await asyncio.to_thread(
-            client.search,
-            query=query,
-            search_depth=config.tavily_search_depth,
-            max_results=config.tavily_max_results,
+    payload = (
+        await run_search(
+            query,
+            limit=config.web_search_max_results,
+            prefer_news=prefer_news,
+            extract_articles=config.web_search_extract_articles,
         )
-        results = raw.get("results") or []
-    except Exception as exc:
-        log.warning("Tavily search failed for '%s': %s", query, exc)
-        return {"is_live": False, "retrieved_date": today_str, "articles": [], "note": f"Search error: {exc}"}
+    ).as_dict()
 
-    articles: list[dict[str, str]] = []
-    ssl_ctx = ssl.create_default_context()
-    async with aiohttp.ClientSession(
-        connector=aiohttp.TCPConnector(ssl=ssl_ctx),
-        timeout=aiohttp.ClientTimeout(total=8),
-    ) as session:
-        top_items = results[:3]
-        texts = await asyncio.gather(
-            *(_fetch_article_text(session, item.get("url", "")) for item in top_items)
-        )
-        for item, body in zip(top_items, texts):
-            articles.append(
-                {
-                    "title": str(item.get("title", "Source"))[:140],
-                    "url": str(item.get("url", "")),
-                    "snippet": (body or str(item.get("content", "")))[:1400],
-                }
-            )
-
-    payload = {
-        "is_live": True,
-        "retrieved_date": today_str,
-        "articles": articles,
-        "note": "Live web search",
-    }
-    await db.set_search_cache(cache_key, payload)
+    # Only cache a successful search; a transient failure must not be pinned for hours.
+    if payload["is_live"] and payload["articles"]:
+        await db.set_search_cache(cache_key, payload)
     return payload
 
 
@@ -268,6 +230,36 @@ async def close_ai_clients() -> None:
         await _close_ai_client_locked()
 
 
+GENERAL_FALLBACK_TOPICS: dict[str, str] = {
+    "daily": "Should phones be banned in schools?",
+    "weekly": "Is technology making us more lonely than connected?",
+}
+
+GENERAL_TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
+    "daily": (
+        "trending debate people are arguing about this week",
+        "viral opinion poll divides people",
+        "new rule sparks debate",
+    ),
+    "weekly": (
+        "big question society is debating",
+        "study divides opinion",
+        "cultural debate this month",
+    ),
+}
+
+
+def _topic_search_query(category: str, cadence: str) -> str:
+    """Build a search query aimed at a genuinely arguable, current story."""
+    month = datetime.now(timezone.utc).strftime("%B %Y")
+    if cadence in GENERAL_TOPIC_QUERIES:
+        import random as _random
+
+        angle = _random.choice(GENERAL_TOPIC_QUERIES[cadence])
+        return f"{category} {angle} {month}"
+    return f"latest {category} policy debate news controversy {month}"
+
+
 async def generate_balanced_topic(
     db: Database,
     config: Config,
@@ -278,20 +270,54 @@ async def generate_balanced_topic(
     use_web: bool = False,
     is_scheduled: bool = False,
     allow_sensitive: bool = True,
+    style: str = "formal",
+    cadence: str = "",
 ) -> dict[str, Any]:
-    """Generate a balanced 'This house believes that...' motion with optional live web sources."""
+    """Generate a balanced, two-sided debate topic with optional live web sources.
+
+    ``style="formal"`` produces a competitive-debate motion ("This house believes
+    that..."). ``style="general"`` produces a plain-language question that any
+    member can argue without debate training, which is what the Topic of the
+    Day/Week posts use. ``cadence`` is "daily" or "weekly" and controls scope.
+    """
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     recent_motions = await db.get_recent_motions(config.guild_id or 0, limit=25)
 
     search_data = {"is_live": False, "retrieved_date": today_str, "articles": [], "note": "Background reference"}
     if use_web:
-        query = f"latest {category} policy debate news controversy {datetime.now(timezone.utc).strftime('%B %Y')}"
-        search_data = await search_web_with_budget(
+        query = _topic_search_query(category, cadence)
+        search_data = await search_web_cached(
             db, config, query, user_id=user_id, is_scheduled=is_scheduled
         )
 
     client = await get_ai_client(config)
     if client is None:
+        if style == "general":
+            return {
+                "motion": GENERAL_FALLBACK_TOPICS.get(
+                    cadence, "Should people be allowed to work from home whenever they want?"
+                ),
+                "background": (
+                    "A fallback topic, used because the topic service is unavailable right now."
+                ),
+                "args_for": [
+                    "People get more done without a commute eating their day.",
+                    "It opens up jobs to people who cannot easily travel.",
+                    "Fewer cars on the road every morning.",
+                ],
+                "args_against": [
+                    "Teams lose the small conversations that build trust.",
+                    "New starters learn far less without people around them.",
+                    "It blurs the line between work and home.",
+                ],
+                "key_terms": ["commute", "flexibility", "team culture"],
+                "difficulty": "beginner",
+                "suggested_format": "Casual",
+                "sensitive": False,
+                "sources": [],
+                "is_live": False,
+                "retrieved_date": today_str,
+            }
         return {
             "motion": f"This house believes that {category.lower()} policies should prioritize public transparency over institutional speed.",
             "background": "A balanced debate topic is available from a local fallback.",
@@ -306,19 +332,71 @@ async def generate_balanced_topic(
             "retrieved_date": today_str,
         }
 
-    system_prompt = (
-        "You are an expert debate motion writer. Create balanced, neutral, two-sided motions.\n"
-        "RULES:\n"
-        "1. Phrase the motion starting with 'This house believes that...'.\n"
-        "2. Both sides MUST have strong, defensible arguments.\n"
-        "3. For religion, belief, gender, or identity topics, debate ideas, practices, or policies — NEVER demean believers or any group.\n"
-        "4. Do NOT repeat any motion in recent_motions.\n"
-        f"5. {'Avoid sensitive/NSFW/graphic themes completely.' if not allow_sensitive else 'Mark sensitive=true only if the motion involves polarizing adult/sensitive policy themes.'}\n"
-        "Respond ONLY with valid JSON containing keys:\n"
-        '{"motion": str, "background": str, "args_for": [3 strings], "args_against": [3 strings], '
-        '"key_terms": [3-5 strings], "difficulty": "beginner"|"intermediate"|"advanced", '
-        '"suggested_format": str, "sensitive": bool}'
+    sensitivity_rule = (
+        "Avoid sensitive/NSFW/graphic themes completely."
+        if not allow_sensitive
+        else "Mark sensitive=true only if the topic involves polarizing adult/sensitive themes."
     )
+
+    if style == "general":
+        scope = {
+            "daily": (
+                "Scope: a light but genuinely arguable question that someone can take a side on "
+                "in a single sitting. Think everyday life, work, school, technology, habits, "
+                "money, relationships, culture, sport, or a story people are actually talking "
+                "about right now."
+            ),
+            "weekly": (
+                "Scope: one broad, meaty question that a community can keep discussing for a "
+                "whole week from several angles. Big-picture but still plain-language -- the "
+                "kind of question friends argue about for hours."
+            ),
+        }.get(cadence, "Scope: an everyday question that people can take a side on.")
+
+        system_prompt = (
+            "You write debate topics for a general Discord community. Most members are NOT "
+            "trained debaters -- they are ordinary people who enjoy arguing about things.\n"
+            f"{scope}\n"
+            "RULES:\n"
+            "1. Write the topic as a plain, direct question in everyday English, normally under "
+            "14 words. Example shape: 'Should phones be banned in schools?' or "
+            "'Is it ever okay to lie to a friend?'\n"
+            "2. NEVER use competitive-debate phrasing. Do not start with 'This house believes', "
+            "'This house would', or 'Be it resolved'.\n"
+            "3. NO jargon, no legalese, no policy-paper wording. Banned words unless a normal "
+            "person would say them out loud: framework, paradigm, stakeholder, mandate, "
+            "provision, statutory, jurisprudence, equitable distribution, institutional.\n"
+            "4. A 15-year-old and a 55-year-old must both understand it instantly and have an "
+            "opinion without doing any research.\n"
+            "5. Both sides MUST be genuinely defensible. Avoid anything with one obvious answer.\n"
+            "6. background: 2-3 short sentences of plain context explaining why this is being "
+            "argued about. No statistics the sources do not support.\n"
+            "7. args_for / args_against: exactly 3 each, one short sentence apiece, the kind of "
+            "point a normal person would actually make. No bullet jargon.\n"
+            "8. key_terms: 3-5 everyday words or phrases worth knowing, not technical terms.\n"
+            "9. For religion, belief, gender or identity, debate ideas, practices or policies -- "
+            "NEVER demean believers or any group.\n"
+            "10. Do NOT repeat or closely echo anything in recent_motions.\n"
+            f"11. {sensitivity_rule}\n"
+            "Respond ONLY with valid JSON containing keys:\n"
+            '{"motion": str, "background": str, "args_for": [3 strings], "args_against": [3 strings], '
+            '"key_terms": [3-5 strings], "difficulty": "beginner"|"intermediate"|"advanced", '
+            '"suggested_format": str, "sensitive": bool}'
+        )
+    else:
+        system_prompt = (
+            "You are an expert debate motion writer. Create balanced, neutral, two-sided motions.\n"
+            "RULES:\n"
+            "1. Phrase the motion starting with 'This house believes that...'.\n"
+            "2. Both sides MUST have strong, defensible arguments.\n"
+            "3. For religion, belief, gender, or identity topics, debate ideas, practices, or policies — NEVER demean believers or any group.\n"
+            "4. Do NOT repeat any motion in recent_motions.\n"
+            f"5. {sensitivity_rule}\n"
+            "Respond ONLY with valid JSON containing keys:\n"
+            '{"motion": str, "background": str, "args_for": [3 strings], "args_against": [3 strings], '
+            '"key_terms": [3-5 strings], "difficulty": "beginner"|"intermediate"|"advanced", '
+            '"suggested_format": str, "sensitive": bool}'
+        )
     user_payload = {
         "category": category,
         "requested_difficulty": difficulty,
@@ -343,13 +421,27 @@ async def generate_balanced_topic(
         data = {}
 
     sources = [
-        {"title": a["title"], "url": a["url"], "date": search_data["retrieved_date"]}
+        {
+            "title": a.get("title", "Source"),
+            # Publisher name reads better than a headline in a source list.
+            "source": a.get("source") or a.get("title", "Source"),
+            "url": a["url"],
+            # The article's own publication date when the feed gave one,
+            # otherwise the date we retrieved it.
+            "published": a.get("published") or "",
+            "date": search_data["retrieved_date"],
+        }
         for a in search_data["articles"]
         if a.get("url")
     ][:4]
 
+    default_motion = (
+        GENERAL_FALLBACK_TOPICS.get(cadence, "Should people be allowed to work from home whenever they want?")
+        if style == "general"
+        else f"This house believes that modern {category} frameworks require fundamental reform."
+    )
     return {
-        "motion": str(data.get("motion") or f"This house believes that modern {category} frameworks require fundamental reform."),
+        "motion": str(data.get("motion") or default_motion),
         "background": str(data.get("background") or "A contemporary debate balancing competing societal values."),
         "args_for": list(data.get("args_for") or ["Promotes fairness.", "Addresses systemic gaps.", "Encourages innovation."])[:3],
         "args_against": list(data.get("args_against") or ["Risks unintended costs.", "Disrupts proven stability.", "Lacks clear consensus."])[:3],
@@ -371,10 +463,13 @@ async def run_ai_debate_tool(
     user_input: str,
     user_id: int = 0,
 ) -> dict[str, Any]:
-    """Execute debate practice and research tools (factcheck uses Tavily web search)."""
+    """Execute debate practice and research tools (factcheck/research hit the live web)."""
     search_data = {"is_live": False, "articles": [], "note": ""}
     if tool_kind in ("factcheck", "research", "evidence"):
-        search_data = await search_web_with_budget(db, config, user_input, user_id=user_id)
+        search_data = await search_web_cached(
+            db, config, user_input, user_id=user_id,
+            prefer_news=tool_kind == "factcheck",
+        )
 
     client = await get_ai_client(config)
     if client is None:

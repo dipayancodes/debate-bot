@@ -118,13 +118,12 @@ class Config:
     font_path: str = ""
     font_bold_path: str = ""
 
-    # Groq & Debate AI & Tavily
+    # Groq & Debate AI
     groq_api_key: str = ""
     groq_text_model: str = "openai/gpt-oss-120b"
     groq_safety_model: str = "openai/gpt-oss-safeguard-20b"
     ai_api_key: str = ""
     ai_model: str = ""
-    tavily_api_key: str = ""
 
     # Tickets, Guest Rooms & Personal Voice Rooms
     report_category_id: int | None = None
@@ -213,6 +212,12 @@ class Config:
     moderation_confidence_threshold: float = 0.85
     ai_context_window_messages: int = 20
 
+    # Intent-first moderation behaviour
+    conduct_requires_direct_target: bool = True
+    auto_action_only_direct_threats: bool = True
+    language_detection_use_ai: bool = False
+    language_min_confidence: float = 0.90
+
     # Server Promotion Moderation (Strict)
     promotion_moderation_enabled: bool = True
     own_server_invite_codes: tuple[str, ...] = ()
@@ -221,13 +226,12 @@ class Config:
     promotion_scan_nicknames: bool = True
     promotion_scan_custom_status: bool = False
 
-    # Web Search (Tavily)
-    tavily_search_depth: str = "basic"
-    tavily_max_results: int = 5
+    # Web Search (keyless: Google News RSS + DuckDuckGo)
+    web_search_max_results: int = 5
+    web_search_extract_articles: int = 3
     search_cache_hours: int = 6
     search_user_cooldown_seconds: int = 60
     search_user_daily_cap: int = 5
-    search_global_monthly_budget: int = 900
 
     # Topic Schedules
     topic_daily_time_utc: str = "00:00"
@@ -356,7 +360,6 @@ def load_config(env_file: str | Path | None = None) -> Config:
         ),
         ai_api_key=os.getenv("AI_API_KEY", "").strip(),
         ai_model=os.getenv("AI_MODEL", "").strip(),
-        tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
         report_category_id=_parse_opt_int(os.getenv("REPORT_CATEGORY_ID"), "REPORT_CATEGORY_ID"),
         guest_rooms_category_id=_parse_opt_int(
             os.getenv("GUEST_ROOMS_CATEGORY_ID"), "GUEST_ROOMS_CATEGORY_ID"
@@ -513,6 +516,22 @@ def load_config(env_file: str | Path | None = None) -> Config:
             ),
         ),
         ai_context_window_messages=context_window,
+        conduct_requires_direct_target=_parse_bool(
+            os.getenv("CONDUCT_REQUIRES_DIRECT_TARGET"), True
+        ),
+        auto_action_only_direct_threats=_parse_bool(
+            os.getenv("AUTO_ACTION_ONLY_DIRECT_THREATS"), True
+        ),
+        language_detection_use_ai=_parse_bool(os.getenv("LANGUAGE_DETECTION_USE_AI"), False),
+        language_min_confidence=min(
+            1.0,
+            max(
+                0.5,
+                _parse_float(
+                    os.getenv("LANGUAGE_MIN_CONFIDENCE"), 0.90, "LANGUAGE_MIN_CONFIDENCE"
+                ),
+            ),
+        ),
         warnings_before_mute=max(
             1, _parse_int(os.getenv("WARNINGS_BEFORE_MUTE"), 3, "WARNINGS_BEFORE_MUTE")
         ),
@@ -549,11 +568,18 @@ def load_config(env_file: str | Path | None = None) -> Config:
         promotion_scan_custom_status=_parse_bool(
             os.getenv("PROMOTION_SCAN_CUSTOM_STATUS"), False
         ),
-        tavily_search_depth=(
-            os.getenv("TAVILY_SEARCH_DEPTH", "basic").strip().lower() or "basic"
+        web_search_max_results=min(
+            10,
+            max(1, _parse_int(os.getenv("WEB_SEARCH_MAX_RESULTS"), 5, "WEB_SEARCH_MAX_RESULTS")),
         ),
-        tavily_max_results=max(
-            1, _parse_int(os.getenv("TAVILY_MAX_RESULTS"), 5, "TAVILY_MAX_RESULTS")
+        web_search_extract_articles=min(
+            6,
+            max(
+                0,
+                _parse_int(
+                    os.getenv("WEB_SEARCH_EXTRACT_ARTICLES"), 3, "WEB_SEARCH_EXTRACT_ARTICLES"
+                ),
+            ),
         ),
         search_cache_hours=max(
             1, _parse_int(os.getenv("SEARCH_CACHE_HOURS"), 6, "SEARCH_CACHE_HOURS")
@@ -568,14 +594,6 @@ def load_config(env_file: str | Path | None = None) -> Config:
         ),
         search_user_daily_cap=max(
             1, _parse_int(os.getenv("SEARCH_USER_DAILY_CAP"), 5, "SEARCH_USER_DAILY_CAP")
-        ),
-        search_global_monthly_budget=max(
-            1,
-            _parse_int(
-                os.getenv("SEARCH_GLOBAL_MONTHLY_BUDGET"),
-                900,
-                "SEARCH_GLOBAL_MONTHLY_BUDGET",
-            ),
         ),
         topic_daily_time_utc=os.getenv("TOPIC_DAILY_TIME_UTC", "00:00").strip() or "00:00",
         topic_weekly_time_utc=os.getenv("TOPIC_WEEKLY_TIME_UTC", "00:00").strip() or "00:00",

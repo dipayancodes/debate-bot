@@ -2385,7 +2385,7 @@ class Database:
             )
             await self.conn.commit()
 
-    async def check_and_consume_search_budget(
+    async def check_and_consume_search_quota(
         self,
         *,
         user_id: int,
@@ -2393,23 +2393,17 @@ class Database:
         today_str: str,
         cooldown_seconds: int,
         daily_cap: int,
-        global_monthly_budget: int,
         is_scheduled: bool = False,
     ) -> tuple[bool, str]:
+        """Apply the per-member search cooldown and daily cap, then record the use.
+
+        Web search is keyless, so there is no paid monthly budget to protect --
+        these limits exist only to stop one member spamming the endpoints.
+        Scheduled daily/weekly posts bypass both.
+        """
         now = time.time()
         async with self._lock:
-            cur = await self.conn.execute(
-                "SELECT COALESCE(SUM(monthly_total), 0) AS total FROM search_usage WHERE period_month = ?",
-                (period_month,),
-            )
-            global_total = (await cur.fetchone())["total"]
-
             if not is_scheduled:
-                # Reserve 50 credits for scheduled daily/weekly posts
-                effective_member_cap = max(1, global_monthly_budget - 50)
-                if global_total >= effective_member_cap:
-                    return False, "Monthly member web-search budget reached; using AI knowledge."
-
                 cur = await self.conn.execute(
                     "SELECT * FROM search_usage WHERE period_month = ? AND user_id = ?",
                     (period_month, user_id),

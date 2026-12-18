@@ -584,10 +584,11 @@ class UtilityCog(commands.Cog):
                 f"calls `{stats['text_calls']}` • cache `{stats['cache_hits']}` • "
                 f"retries `{stats['retries']}` • failures `{stats['failures']}`"
             )
-        if not cfg.tavily_api_key:
-            warn.append("**TAVILY_API_KEY not set** — web research falls back to model knowledge.")
-        else:
-            ok.append("**Tavily:** configured for live web research")
+        ok.append(
+            f"**Web search:** keyless (Google News RSS + DuckDuckGo) • "
+            f"`{cfg.web_search_max_results}` results, `{cfg.web_search_extract_articles}` extracted • "
+            f"cache `{cfg.search_cache_hours}h` • `{cfg.search_user_daily_cap}`/day per member"
+        )
 
         automod = self.bot.get_cog("AIModerationCog")
         if automod is not None:
