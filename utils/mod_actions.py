@@ -439,10 +439,19 @@ async def apply_escalation_punishments(
                 target, bot=bot, guild_id=guild.id, reason=explanation or reason,
                 message_source=source, highlighted_message=highlight,
             )
-            if message_id is not None and channel_id is not None and category != "manual_warning":
-                await _post_warning_notice(
-                    bot, guild, target, channel_id, category, explanation or reason
-                )
+
+        # The one-line channel notice is posted whether or not a mute was
+        # applied, and whether or not the DM landed. Most members have DMs from
+        # server members closed, so the DM alone frequently reaches no one --
+        # previously this only ran on the no-mute path, so the member who was
+        # muted was told nothing anywhere they could see it.
+        if message_id is not None and channel_id is not None and category != "manual_warning":
+            await _post_warning_notice(
+                bot, guild, target, channel_id, category, explanation or reason,
+                linger=_NOTICE_LINGER_LANGUAGE
+                if ("language" in category.casefold() or "non_english" in category.casefold())
+                else _NOTICE_LINGER_DEFAULT,
+            )
 
         if not dm_delivered:
             await post_bot_log(
@@ -517,6 +526,13 @@ async def apply_escalation_punishments(
     return outcome
 
 
+# How long the one-line channel notice stays up. Language notices linger
+# longer: they are often the only copy the member actually sees, because DMs
+# from server members are closed by default for many accounts.
+_NOTICE_LINGER_DEFAULT = 10
+_NOTICE_LINGER_LANGUAGE = 45
+
+
 async def _post_warning_notice(
     bot: DebateBot,
     guild: discord.Guild,
@@ -524,6 +540,7 @@ async def _post_warning_notice(
     channel_id: int,
     category: str,
     reason: str,
+    linger: int = 10,
 ) -> None:
     channel = guild.get_channel_or_thread(channel_id)
     if not isinstance(channel, (discord.TextChannel, discord.Thread)):
@@ -549,7 +566,7 @@ async def _post_warning_notice(
             f"{target.mention}, please {request}.{detail}",
             allowed_mentions=discord.AllowedMentions(users=[target], roles=False, everyone=False),
         )
-        asyncio.create_task(_delete_notice_after(notice, 10))
+        asyncio.create_task(_delete_notice_after(notice, linger))
     except discord.HTTPException:
         log.debug("Could not post the brief warning notice in %s", channel_id)
 

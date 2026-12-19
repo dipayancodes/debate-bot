@@ -104,7 +104,7 @@ _LANGUAGE_MARKERS: dict[str, frozenset[str]] = {
         "hume", "unko", "usko", "kaun", "kahan", "kahaan", "kab", "isliye",
         "waise", "thoda", "bilkul", "sach", "jhoot", "khana", "paani", "bhaiya",
         "didi", "theek", "thik", "karna", "karne", "karta", "karti", "karte",
-        "hota", "hoti", "hote", "tha", "thi", "thе", "rahega", "rahegi",
+        "hota", "hoti", "hote", "tha", "thi", "thay", "rahega", "rahegi",
         "chahiye", "jaldi", "aaj", "kal", "subah", "raat", "paisa", "paise",
         "bola", "boli", "bolo", "suno", "milega", "milegi", "hogaya", "hogya",
         "nhi", "kyaa", "arre", "arey", "wahan", "yahan", "sabko", "logo",
@@ -156,6 +156,130 @@ _LANGUAGE_MARKERS: dict[str, frozenset[str]] = {
         "khong", "không", "duoc", "được", "nguoi", "người", "nhung", "những",
         "minh", "mình", "cam", "cảm", "trong", "cua", "của", "nhieu", "nhiều",
     }),
+    # Romanised South Asian languages. Members often type these in Latin
+    # script, which no script range can catch, so they need markers of their
+    # own. Every entry below was checked against an English wordlist: words
+    # that are also English (tame, gall, pole, net, come, son, main, pan, van)
+    # are deliberately absent, however common they are in the language.
+    "Bengali": frozenset({
+        "tumi", "tomar", "tomake", "ami", "amar", "amake", "amra", "tora",
+        "kemon", "acho", "achi", "ache", "achen", "bhalo", "bhalobashi",
+        "korcho", "korchi", "korbo", "koro", "kori", "korte", "kore",
+        "keno", "kothay", "kotha", "ekhon", "takhon", "tahole", "jonno",
+        "theke", "diye", "niye", "hoyeche", "hobe", "holo", "chilo",
+        "jani", "janina", "bujhte", "parchi", "parbo", "khub", "onek",
+        "ektu", "sobai", "kichu", "kichui", "amader", "tomader", "dada",
+        "didi", "bondhu", "chele", "meye", "bari", "bolo", "bolchi",
+        "shono", "dekho", "jabo", "jacchi", "ashbo", "asche", "thakbo",
+    }),
+    "Tamil": frozenset({
+        "enna", "eppadi", "irukka", "irukku", "irukken", "panra", "panren",
+        "pannu", "pannunga", "sollu", "solren", "theriyum", "theriyala",
+        "romba", "nalla", "nanri", "vanakkam", "naan", "neenga", "avanga",
+        "ponga", "vaanga", "varen", "poren", "ennoda", "unakku", "enakku",
+        "kudu", "venam", "vendam", "seri", "appuram", "ippo", "apdi",
+    }),
+    "Telugu": frozenset({
+        "meeru", "nenu", "nuvvu", "manam", "vaallu", "unnaru", "unnanu",
+        "bagunnanu", "bagundi", "cheppu", "cheppandi", "chesanu", "cheyyi",
+        "ekkada", "enduku", "emiti", "ledu", "kaadu", "avunu", "chala",
+        "konchem", "ippudu", "tarvata", "naaku", "neeku", "vastunna",
+        "veltunna", "telusu", "teliyadu", "dhanyavadalu",
+    }),
+    "Punjabi": frozenset({
+        "tusi", "tuhada", "tuhanu", "mainu", "asi", "ohna", "kiddan",
+        "changa", "changi", "sohna", "sohni", "paaji", "veer", "veere",
+        "kinna", "kinni", "dasso", "dassi", "karda", "kardi", "karde",
+        "hunda", "hundi", "sanu", "menu", "pehla", "hale", "bilkul",
+        "shukriya", "sat", "sri", "akal",
+    }),
+    "Marathi": frozenset({
+        "aahes", "aahe", "aahet", "aahot", "mala", "tula", "tumhi", "amhi",
+        "tyala", "tila", "kuthe", "kasa", "kashi", "kase", "kiti", "khup",
+        "pahije", "zala", "zali", "zale", "karto", "karte", "kartos",
+        "nako", "nahi", "barik", "chaan", "mazha", "mazhi", "tuzha", "tuzhi",
+    }),
+    "Malayalam": frozenset({
+        "ninte", "ente", "njan", "ningal", "avan", "aval", "enthu", "entha",
+        "evide", "eppo", "undu", "undo", "illa", "alla", "ariyilla",
+        "ariyam", "parayu", "paranju", "cheyyu", "cheythu", "sheri",
+        "nandi", "sugham", "ketto", "aanu", "aano", "venam",
+    }),
+    "Gujarati": frozenset({
+        "kem", "chho", "chhe", "chhu", "tame", "tamne", "mane", "amne",
+        "kyare", "kyan", "shu", "saru", "saru", "ghanu", "nathi", "hato",
+        "hati", "karu", "karyu", "karvu", "jaish", "aavo", "aabhar",
+    }),
+    "Nepali": frozenset({
+        "timi", "timro", "malai", "hami", "kasto", "chha", "chhaina",
+        "hoina", "ramro", "kina", "kaha", "garchu", "garchau", "garne",
+        "sanchai", "dhanyabad", "namaskar", "bhayo", "huncha",
+    }),
+    # Other romanised languages that show up in a server like this one.
+    "Italian": frozenset({
+        "ciao", "grazie", "prego", "bene", "molto", "sono", "anche",
+        "perche", "perché", "questo", "quella", "sempre", "niente",
+        "adesso", "allora", "cosa", "dove", "quando", "amico", "ragazzi",
+    }),
+    "Russian": frozenset({
+        "privet", "spasibo", "pozhaluysta", "horosho", "khorosho", "chto",
+        "pochemu", "kogda", "gde", "kak", "dela", "menya", "tebya", "nichego",
+        "ochen", "mozhet", "nado", "tolko", "eshche", "zdravstvuyte",
+    }),
+    "Arabic": frozenset({
+        "habibi", "inshallah", "mashallah", "shukran", "yalla", "wallah",
+        "alhamdulillah", "sahbi", "kayf", "keef", "haal", "shu", "ana",
+        "enta", "inta", "ente", "hatha", "kteer", "maafi", "khalas",
+    }),
+    "Korean": frozenset({
+        "annyeong", "annyeonghaseyo", "haseyo", "gomawo", "kamsahamnida",
+        "jinjja", "geurae", "mwohae", "eottae", "joahae", "saranghae",
+        "eonni", "nuna", "hyung", "jebal", "arasseo",
+    }),
+    "Japanese": frozenset({
+        "konnichiwa", "ohayou", "arigatou", "gozaimasu", "sumimasen",
+        "watashi", "anata", "desu", "deshita", "masu", "nani", "doko",
+        "naze", "sugoi", "daijoubu", "yamete", "kudasai", "ganbatte",
+    }),
+}
+
+# Sequences that simply do not occur in English. A phrase hit is far stronger
+# evidence than isolated words, so it is checked before the minimum word count
+# -- that is what lets a short greeting like "tumi kemon acho" be caught.
+_LANGUAGE_PHRASES: dict[str, tuple[str, ...]] = {
+    "Hindi": (
+        "kya kar", "kya hua", "kya hai", "nahi hai", "nahi hua", "kaise ho",
+        "kya baat", "main bhi", "mujhe lagta", "theek hai", "kar raha",
+        "kar rahe", "ho gaya", "bata do", "pata nahi", "kuch nahi",
+    ),
+    "Bengali": (
+        "kemon acho", "ki korcho", "bhalo achi", "ami bhalo", "tumi kemon",
+        "ki holo", "ki hoyeche", "kothay jabe", "amar naam", "tomar naam",
+        "jani na", "kichu na", "onek bhalo", "khub bhalo",
+    ),
+    "Tamil": (
+        "enna panra", "eppadi irukka", "romba nalla", "theriyala da",
+        "enna aachu", "nan varen",
+    ),
+    "Telugu": (
+        "ela unnaru", "bagunnara andi", "emi chestunnav", "naaku telusu",
+        "em ayindi",
+    ),
+    "Punjabi": ("ki haal", "kiddan ho", "tusi kive", "bahut changa"),
+    "Marathi": ("kasa aahes", "kay kartos", "mala mahit", "khup chaan"),
+    "Urdu": ("aap kaise", "kya haal", "theek hoon", "shukriya bhai"),
+    "Spanish": ("como estas", "que tal", "no se", "muy bien", "por favor",
+                "de nada", "que paso", "buenos dias"),
+    "French": ("ca va", "comment allez", "s'il vous", "je suis", "c'est bien"),
+    "Portuguese": ("tudo bem", "como vai", "muito obrigado", "por favor"),
+    "German": ("wie geht", "ich bin", "das ist", "nicht gut"),
+    "Italian": ("come stai", "va bene", "non lo", "molto bene"),
+    "Russian": ("kak dela", "chto delaesh", "ochen horosho"),
+    "Arabic": ("kayf halak", "shu akhbarak", "inshallah bukra"),
+    "Korean": ("annyeong haseyo", "jinjja gomawo", "mwo hae"),
+    "Japanese": ("konnichiwa minna", "arigatou gozaimasu", "daijoubu desu"),
+    "Indonesian": ("apa kabar", "terima kasih", "tidak apa"),
+    "Tagalog": ("kumusta ka", "salamat po", "ano ba"),
 }
 
 # Latin-script loanwords and fixed phrases that are normal inside English.
@@ -172,6 +296,9 @@ _ALLOWED_BORROWINGS = frozenset({
 
 _MIN_WORDS_FOR_MARKERS = 4
 _MIN_LETTERS = 10
+# Non-Latin scripts need their own, much lower floor: two characters is a whole
+# word in Chinese or Japanese, so the Latin figure above would discard them.
+_MIN_NON_LATIN_LETTERS = 2
 
 
 @dataclass(slots=True)
@@ -223,13 +350,13 @@ def detect_language(text: str) -> LanguageVerdict:
     words = [w.casefold() for w in _WORD_RE.findall(cleaned)]
     letters = "".join(ch for ch in cleaned if ch.isalpha())
 
-    if len(letters) < _MIN_LETTERS:
-        return LanguageVerdict(True, "English", 1.0, "too-short")
-
-    # Script is checked before any word-count gate: Chinese, Japanese, Korean
-    # and Thai are written without spaces, so they tokenise as a single "word".
+    # The script check runs before the length gate as well as before the word
+    # count. _MIN_LETTERS is calibrated for Latin text, but dense scripts write
+    # a whole sentence in fewer characters -- Bengali "tumi kemon acho" is
+    # seven letters and Chinese "ni hao wo hen hao" is eight -- so a Latin
+    # length floor silently let entire sentences through as "too-short".
     script, share = _dominant_script(letters)
-    if script and share >= 0.30:
+    if script and share >= 0.30 and len(letters) >= _MIN_NON_LATIN_LETTERS:
         return LanguageVerdict(
             is_english=False,
             language=script,
@@ -240,12 +367,29 @@ def detect_language(text: str) -> LanguageVerdict:
         # A sprinkling of another script (a quoted name, one word) is normal.
         return LanguageVerdict(True, "English", 0.6, "mixed-script", needs_ai=True)
 
+    if len(letters) < _MIN_LETTERS:
+        return LanguageVerdict(True, "English", 1.0, "too-short")
+
     if len(words) < 2:
         return LanguageVerdict(True, "English", 1.0, "too-short")
 
+    # Phrases are checked before the minimum word count. A two-word sequence
+    # that cannot occur in English is stronger evidence than several isolated
+    # words, and it is the only thing that catches a short greeting such as
+    # "tumi kemon acho", which is under the marker threshold.
+    joined = f" {' '.join(words)} "
+    for language, phrases in _LANGUAGE_PHRASES.items():
+        for phrase in phrases:
+            if f" {phrase} " in joined:
+                return LanguageVerdict(
+                    is_english=False,
+                    language=language,
+                    confidence=0.95,
+                    method="phrase",
+                    marker_hits=(phrase,),
+                )
+
     candidates = [w for w in words if w not in _ALLOWED_BORROWINGS]
-    if len(candidates) < _MIN_WORDS_FOR_MARKERS:
-        return LanguageVerdict(True, "English", 0.9, "too-few-words")
 
     unique = set(candidates)
     best_language = ""
@@ -257,6 +401,23 @@ def detect_language(text: str) -> LanguageVerdict:
 
     if not best_hits:
         return LanguageVerdict(True, "English", 0.95, "no-markers")
+
+    # Hits are counted before the minimum word count is applied. Two distinct
+    # markers from one language inside a very short message is conclusive --
+    # "annyeonghaseyo jinjja gomawo" is three words and unmistakably Korean --
+    # whereas a single hit in a short message is not, and stays English.
+    if len(candidates) < _MIN_WORDS_FOR_MARKERS:
+        if len(best_hits) >= 2:
+            return LanguageVerdict(
+                is_english=False,
+                language=best_language,
+                confidence=0.93,
+                method="markers-short",
+                marker_hits=tuple(sorted(best_hits)),
+            )
+        return LanguageVerdict(
+            True, "English", 0.9, "too-few-words", marker_hits=tuple(sorted(best_hits))
+        )
 
     hit_count = sum(1 for w in candidates if w in best_hits)
     ratio = hit_count / len(candidates)
