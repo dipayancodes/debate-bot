@@ -126,32 +126,47 @@ class MuteCog(commands.Cog):
                 description="The configured Muted role could not be found. Role mutes are unavailable.",
             )
             return
-        checked = (
+        # Only genuinely exposed channels are worth reporting, and only to the
+        # log file -- this used to post a wall of text to #bot-logs on every
+        # restart, nearly all of it spurious:
+        #
+        #   * It ignored View Channel. /mute config denies View Channel on every
+        #     channel, and a member who cannot see a channel cannot post in it,
+        #     so a missing send_messages deny there is not a gap.
+        #   * It checked voice permissions on text channels and vice versa. An
+        #     unset permission reads as "not denied", so every text channel was
+        #     flagged for `stream` and `speak`, which mean nothing there.
+        text_perms = (
             "send_messages",
             "send_messages_in_threads",
             "create_public_threads",
             "create_private_threads",
             "add_reactions",
-            "speak",
-            "stream",
         )
-        problems: list[str] = []
+        voice_perms = ("speak", "stream")
+
+        exposed: list[str] = []
         for channel in guild.channels:
             overwrite = channel.overwrites_for(role)
-            not_denied = [name for name in checked if getattr(overwrite, name, None) is not False]
-            if not_denied:
-                problems.append(f"{channel.name} (`{channel.id}`): {', '.join(not_denied)}")
-        if problems:
-            await post_bot_log(
-                self.bot,
-                guild,
-                title="⚠️ Muted Permission Audit",
-                description=(
-                    "The Muted role is not explicitly denied the listed permissions in these channels. "
-                    "Run `/mute config` for channel visibility, then review these restrictions:\n"
-                    + "\n".join(problems[:25])
-                    + (f"\n…and {len(problems) - 25} more." if len(problems) > 25 else "")
-                ),
+            if overwrite.view_channel is False:
+                continue  # invisible to the Muted role; nothing to escape through
+            if isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+                relevant = voice_perms
+            elif isinstance(channel, (discord.TextChannel, discord.ForumChannel)):
+                relevant = text_perms
+            else:
+                continue  # categories inherit to their children; nothing to say here
+            if any(getattr(overwrite, name, None) is not False for name in relevant):
+                exposed.append(f"{channel.name} ({channel.id})")
+
+        if exposed:
+            log.warning(
+                "Muted role is not silenced in %d visible channel(s) in guild %s: %s%s. "
+                "Run /mute config to hide channels from the Muted role.",
+                len(exposed),
+                guild.id,
+                ", ".join(exposed[:10]),
+                f" (+{len(exposed) - 10} more)" if len(exposed) > 10 else "",
             )
 
     @commands.Cog.listener()
