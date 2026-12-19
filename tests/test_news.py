@@ -119,8 +119,12 @@ def test_broad_section_is_filtered_down_to_the_narrow_topic() -> None:
     assert not matches_topic(_story("Smartphone sales rise in Europe", "u"), ai)
 
 
-def test_topics_without_a_must_match_accept_everything() -> None:
-    assert matches_topic(_story("Anything at all", "u"), TOPICS_BY_KEY["politics"])
+def test_no_topic_accepts_an_unrelated_story() -> None:
+    """This asserted the opposite before: that a topic with no gate takes
+    anything. That was the defect which filed house fires under politics."""
+    unrelated = _story("Anything at all", "u")
+    for spec in TOPICS:
+        assert not matches_topic(unrelated, spec), spec.key
 
 
 def test_busiest_freshest_topic_leads_the_digest() -> None:
@@ -249,8 +253,13 @@ def test_every_debate_forum_has_a_topic() -> None:
 
 
 def test_topics_without_a_section_feed_are_marked_wide_only() -> None:
-    """These have no BBC section, so they must be allowed to search wider."""
-    for key in ("philosophy", "religion", "history", "society"):
+    """These have no BBC section, so they must be allowed to search wider.
+
+    Society is deliberately not among them: it now takes BBC's general UK
+    feed, which is where the crime and local news that was polluting politics
+    actually belongs.
+    """
+    for key in ("philosophy", "religion", "history"):
         assert TOPICS_BY_KEY[key].wide_only, key
         assert TOPICS_BY_KEY[key].query, f"{key} needs search terms"
 
@@ -259,6 +268,18 @@ def test_every_topic_has_a_query_to_fall_back_on() -> None:
     for spec in TOPICS:
         assert spec.query, f"{spec.key} has no fallback query"
         assert spec.heading.isupper()
+
+
+def test_every_topic_has_classification_terms() -> None:
+    """A topic with no include terms can never be reached by the classifier."""
+    for spec in TOPICS:
+        assert spec.include, f"{spec.key} has no include terms"
+
+
+def test_society_takes_the_general_uk_feed() -> None:
+    """General UK news is crime and local incidents; it belongs here."""
+    assert "uk" in TOPICS_BY_KEY["society"].bbc_sections
+    assert "uk" not in TOPICS_BY_KEY["politics"].bbc_sections
 
 
 @pytest.mark.parametrize("spec", TOPICS, ids=lambda s: s.key)
@@ -356,3 +377,186 @@ def test_single_message_wrapper_still_returns_the_first() -> None:
     text, used = render_topic_message(spec, stories)
     first_text, first_used = render_topic_messages(spec, stories)[0]
     assert text == first_text and used == first_used
+
+
+# --------------------------------------------------------------------------
+# Classification
+#
+# Stories were previously filed by which feed carried them, so BBC's general
+# UK feed put house fires and road accidents under "Politics and Government".
+# Each story is now scored against all fifteen topics and filed where it
+# scores highest.
+# --------------------------------------------------------------------------
+
+from utils.news_feeds import (  # noqa: E402
+    MIN_TOPIC_SCORE,
+    classify_story,
+    distribute,
+    score_topic,
+)
+
+
+def _classify(title: str, summary: str = "") -> str:
+    story = NewsStory(title=title, url=f"https://bbc/{abs(hash(title))}",
+                      source="BBC News", summary=summary, published_at=NOW)
+    return classify_story(story)[0]
+
+
+# The four stories that were actually misfiled in production.
+@pytest.mark.parametrize("title,summary", [
+    ("Three teens arrested after shopping centre disorder",
+     "Three teenagers were arrested after causing disorder at the Bluewater "
+     "shopping centre. Kent Police said a large number of officers attended."),
+    ("Three dead in overnight house fire in Londonderry",
+     "A house fire killed three adults at the scene. Police said two others "
+     "were taken to hospital because they inhaled smoke."),
+    ("Glasgow carnival ride accident 'was like watching a car crash'",
+     "A 44-year-old woman was seriously injured on a ride and remains in "
+     "hospital with life-threatening injuries."),
+    ("Man, 87, dies and wife critical after pair hit by van",
+     "An 87-year-old man died and his wife was left in critical condition "
+     "after a van hit them while crossing a road."),
+])
+def test_crime_and_accidents_are_not_politics(title: str, summary: str) -> None:
+    """Regression: these four were posted under Politics and Government."""
+    assert _classify(title, summary) == "society"
+
+
+@pytest.mark.parametrize("title,summary,expected", [
+    ("Congress overturns president's veto on files law",
+     "Lawmakers voted to override the veto.", "politics"),
+    ("Prime minister announces cabinet reshuffle",
+     "Downing Street confirmed new ministers.", "politics"),
+    ("Supreme Court rules against government on asylum policy",
+     "Judges delivered their verdict.", "law"),
+    ("Former executive sentenced to six years for fraud",
+     "The jury convicted him last month.", "law"),
+    ("Inflation falls to lowest level in three years",
+     "The central bank welcomed the figures.", "economics"),
+    ("Ethicists question use of embryo screening",
+     "A bioethics panel raised moral concerns.", "philosophy"),
+    ("Pope calls for peace in Christmas address",
+     "The pontiff spoke at the Vatican.", "religion"),
+    ("Astronomers find water on distant exoplanet",
+     "Researchers used a space telescope.", "science"),
+    ("OpenAI releases new reasoning model",
+     "The AI system outperforms earlier chatbots.", "ai"),
+    ("Carbon emissions fall for third year running",
+     "Climate scientists welcomed the drop.", "environment"),
+    ("New vaccine cuts infection rates in trial",
+     "Hospital patients saw fewer symptoms.", "health"),
+    ("Archaeologists uncover Roman villa under car park",
+     "The excavation revealed ancient mosaics.", "history"),
+    ("Universities warn over tuition fee freeze",
+     "Students and teachers protested.", "education"),
+    ("UN Security Council votes on peacekeeping mandate",
+     "Diplomats negotiated the treaty text.", "international"),
+    ("Liverpool beat Arsenal in Premier League thriller",
+     "Two goals in the final ten minutes.", "sports"),
+    ("Netflix drama sweeps the awards season",
+     "The series won four BAFTA nominations.", "entertainment"),
+])
+def test_stories_are_filed_where_they_belong(title: str, summary: str,
+                                             expected: str) -> None:
+    assert _classify(title, summary) == expected
+
+
+def test_every_topic_can_be_reached_by_classification() -> None:
+    """A topic no story can ever reach would silently never be posted."""
+    reachable = {
+        _classify(" ".join(spec.include[:4]), " ".join(spec.include[4:8]))
+        for spec in TOPICS
+    }
+    missing = {spec.key for spec in TOPICS} - reachable
+    assert not missing, f"unreachable topics: {sorted(missing)}"
+
+
+def test_an_excluded_term_vetoes_the_topic_outright() -> None:
+    """Veto rather than subtract: political words in an accident report must
+    not be able to out-vote the fact that it is an accident."""
+    politics = TOPICS_BY_KEY["politics"]
+    story = NewsStory(
+        title="Man dies in crash near parliament",
+        url="https://bbc/1", source="BBC",
+        summary="The government minister said the election campaign would continue.",
+        published_at=NOW,
+    )
+    assert score_topic(story, politics) == 0
+    assert classify_story(story)[0] != "politics"
+
+
+def test_an_unclassifiable_story_is_dropped_not_dumped_somewhere() -> None:
+    assert _classify("Local shop changes its opening hours") == ""
+
+
+def test_a_single_passing_word_is_not_enough() -> None:
+    """One mention in a summary must not file a story under that topic."""
+    story = NewsStory(title="Bakery opens on the high street", url="https://bbc/1",
+                      source="BBC", summary="The owner mentioned the economy.",
+                      published_at=NOW)
+    assert score_topic(story, TOPICS_BY_KEY["economics"]) < MIN_TOPIC_SCORE
+
+
+def test_headline_hits_outweigh_summary_hits() -> None:
+    in_title = NewsStory(title="Election results announced", url="https://bbc/1",
+                         source="BBC", summary="", published_at=NOW)
+    in_summary = NewsStory(title="A quiet day in the village", url="https://bbc/2",
+                           source="BBC", summary="Someone mentioned the election.",
+                           published_at=NOW)
+    politics = TOPICS_BY_KEY["politics"]
+    assert score_topic(in_title, politics) > score_topic(in_summary, politics)
+
+
+def test_short_terms_match_whole_words_only() -> None:
+    """'ai' must not match inside 'said', 'mp' must not match inside 'camp'."""
+    story = NewsStory(title="He said the camp was quiet", url="https://bbc/1",
+                      source="BBC", summary="", published_at=NOW)
+    assert score_topic(story, TOPICS_BY_KEY["ai"]) == 0
+    assert score_topic(story, TOPICS_BY_KEY["politics"]) == 0
+
+
+def test_distribute_sorts_a_mixed_pool_into_topics() -> None:
+    pool = [
+        NewsStory(title="Election results announced", url="https://bbc/1",
+                  source="BBC", published_at=NOW),
+        NewsStory(title="Man arrested after shopping centre disorder",
+                  url="https://bbc/2", source="BBC", published_at=NOW),
+        NewsStory(title="Liverpool beat Arsenal in Premier League match",
+                  url="https://bbc/3", source="BBC", published_at=NOW),
+        NewsStory(title="Nothing much happened here today", url="https://bbc/4",
+                  source="BBC", published_at=NOW),
+    ]
+    buckets = distribute(pool)
+    assert buckets["politics"][0].url == "https://bbc/1"
+    assert buckets["society"][0].url == "https://bbc/2"
+    assert buckets["sports"][0].url == "https://bbc/3"
+    assert not any("https://bbc/4" in s.url for v in buckets.values() for s in v)
+
+
+def test_no_story_lands_in_two_topics() -> None:
+    pool = [
+        NewsStory(title="Election results announced", url="https://bbc/1",
+                  source="BBC", published_at=NOW),
+        NewsStory(title="Supreme Court delivers verdict on appeal",
+                  url="https://bbc/2", source="BBC", published_at=NOW),
+    ]
+    buckets = distribute(pool)
+    urls = [s.url for stories in buckets.values() for s in stories]
+    assert len(urls) == len(set(urls))
+
+
+def test_tracking_parameters_are_stripped_from_links() -> None:
+    """BBC's feed appends at_medium/at_campaign to every URL."""
+    from utils.web_search import _normalise_url
+    dirty = "https://www.bbc.co.uk/news/articles/abc?at_medium=RSS&at_campaign=rss"
+    assert _normalise_url(dirty) == "https://www.bbc.co.uk/news/articles/abc"
+
+
+def test_plurals_match_their_singular_term() -> None:
+    """Listing every word form by hand is what breaks first."""
+    assert _classify("Ethicists question embryo screening",
+                     "A bioethics panel raised moral concerns.") == "philosophy"
+    assert _classify("Archaeologists uncover Roman villa",
+                     "The excavation revealed ancient mosaics.") == "history"
+    assert _classify("Universities warn over tuition fees",
+                     "Students and teachers protested.") == "education"

@@ -38,7 +38,9 @@ from utils.news_feeds import (
     TOPICS,
     NewsStory,
     TopicSpec,
+    collect_pool,
     collect_topic,
+    distribute,
     hydrate_bodies,
     topic_weight,
 )
@@ -192,20 +194,42 @@ class NewsCog(commands.Cog):
 
     async def gather(self, *, exclude: set[str], per_topic: int,
                      max_age_hours: int) -> list[tuple[TopicSpec, list[NewsStory]]]:
-        """Collect and rewrite every topic. Returns only topics with stories."""
+        """Collect, classify and rewrite. Returns only topics with stories.
+
+        Everything is pulled into one pool and then filed by what the story is
+        about, rather than by which feed carried it. A topic left short after
+        that gets a targeted search of its own.
+        """
         collected: list[tuple[TopicSpec, list[NewsStory]]] = []
         seen: set[str] = set(exclude)
 
         async with aiohttp.ClientSession() as session:
+            try:
+                pool = await collect_pool(
+                    session, max_age_hours=max_age_hours, exclude_urls=seen
+                )
+            except Exception as exc:
+                log.warning("Building the news pool failed: %s", exc)
+                pool = []
+            buckets = distribute(pool)
+            log.info("News pool: %d stories classified into %d topics",
+                     len(pool), len(buckets))
+
             for spec in TOPICS:
-                try:
-                    stories = await collect_topic(
-                        session, spec, max_age_hours=max_age_hours,
-                        want=per_topic, exclude_urls=seen,
-                    )
-                except Exception as exc:
-                    log.warning("Collecting %s failed: %s", spec.key, exc)
-                    continue
+                stories = list(buckets.get(spec.key, []))[:per_topic]
+                if len(stories) < per_topic:
+                    # Thin bucket: search specifically for this topic. Normal
+                    # for history, philosophy and religion, which no section
+                    # feed covers.
+                    try:
+                        extra = await collect_topic(
+                            session, spec, max_age_hours=max_age_hours,
+                            want=per_topic - len(stories),
+                            exclude_urls=seen | {s.url for s in stories},
+                        )
+                        stories.extend(extra)
+                    except Exception as exc:
+                        log.warning("Top-up search for %s failed: %s", spec.key, exc)
                 if not stories:
                     log.info("No fresh stories for %s; skipping", spec.key)
                     continue
@@ -213,8 +237,7 @@ class NewsCog(commands.Cog):
                     await hydrate_bodies(session, stories)
                 except Exception as exc:
                     log.debug("Body fetch for %s failed: %s", spec.key, exc)
-                # Claim these URLs now so a story carried by two topics does not
-                # appear twice in the same digest.
+                # Claim these URLs so one story cannot appear under two topics.
                 seen.update(s.url for s in stories)
                 collected.append((spec, stories))
 

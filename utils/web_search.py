@@ -150,7 +150,9 @@ def _normalise_url(url: str) -> str:
         kept = [
             (k, v)
             for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
-            if not k.lower().startswith(("utm_", "fbclid", "gclid", "ref"))
+            if not k.lower().startswith(
+                ("utm_", "fbclid", "gclid", "ref", "at_")
+            )
         ]
         parsed = parsed._replace(query=urllib.parse.urlencode(kept))
     return urllib.parse.urlunsplit(parsed)

@@ -90,60 +90,234 @@ class NewsStory:
 
 @dataclass(slots=True)
 class TopicSpec:
-    """How one debate topic is sourced."""
+    """How one debate topic is sourced and recognised."""
 
     key: str
     heading: str
     bbc_sections: tuple[str, ...] = ()
-    # Terms used for the CNN query and, when a topic has no BBC section, for the
-    # wider search that backs it.
+    # Terms for the CNN query and for the wider search that backs thin topics.
     query: str = ""
     # Topics with no section feed anywhere need the general web, and are the
     # ones most likely to be empty on a given day.
     wide_only: bool = False
-    # Words that must appear in a headline for it to count towards this topic,
-    # used where a section feed is broader than the topic.
-    must_match: tuple[str, ...] = ()
+    # Words that put a story IN this topic. A hit in the headline counts for
+    # more than one in the summary, because headlines name the subject.
+    include: tuple[str, ...] = ()
+    # Words that rule a story OUT of this topic even if something matched.
+    # These carry the load: a section feed is almost always broader than the
+    # topic it is feeding, so without them UK general news lands in politics.
+    exclude: tuple[str, ...] = ()
 
 
 # The server's fifteen debate forums, in forum order. Dynamic ordering at post
 # time decides what actually leads the digest.
+#
+# Every topic carries include/exclude terms. Earlier versions gated only the
+# two narrowest topics and let the rest accept whatever their section feed
+# returned, which put house fires and road accidents under "Politics and
+# Government" because they arrived on BBC's general UK feed. A story is now
+# scored against all fifteen topics and filed where it scores highest.
+
+# Crime, accidents and local incidents. These belong to society, and must not
+# be allowed to drift into politics or law just because of where they aired.
+_INCIDENT = (
+    "arrested", "arrest", "police", "murder", "stabbed", "stabbing", "shot",
+    "shooting", "assault", "robbery", "burglary", "crash", "collision",
+    "accident", "fire", "blaze", "died", "dies", "dead", "death", "killed",
+    "injured", "critical condition", "missing", "rescue", "rescued",
+    "manhunt", "suspect", "victim", "body found", "inquest", "funeral",
+)
+
 TOPICS: tuple[TopicSpec, ...] = (
-    TopicSpec("politics", "POLITICS AND GOVERNMENT", ("politics", "uk"),
-              "politics government election parliament"),
-    TopicSpec("law", "LAW AND JUSTICE", (),
-              "court ruling trial verdict lawsuit supreme court"),
-    TopicSpec("economics", "ECONOMICS AND BUSINESS", ("business",),
-              "economy business markets inflation trade"),
-    TopicSpec("philosophy", "PHILOSOPHY AND ETHICS", (),
-              "ethics moral debate bioethics ethical questions", wide_only=True),
-    TopicSpec("religion", "RELIGION AND BELIEF", (),
-              "religion faith church mosque temple religious freedom", wide_only=True),
-    TopicSpec("science", "SCIENCE AND TECHNOLOGY", ("science", "technology"),
-              "science research discovery study"),
-    TopicSpec("ai", "ARTIFICIAL INTELLIGENCE", ("technology",),
-              "artificial intelligence AI model chatbot",
-              must_match=("ai", "artificial intelligence", "chatbot", "openai",
-                          "anthropic", "machine learning", "algorithm")),
-    TopicSpec("environment", "ENVIRONMENT AND CLIMATE", ("science",),
-              "climate environment emissions wildlife pollution",
-              must_match=("climate", "environment", "emission", "wildlife",
-                          "pollution", "flood", "drought", "wildfire", "species",
-                          "conservation", "weather", "earthquake")),
-    TopicSpec("health", "HEALTH AND MEDICINE", ("health",),
-              "health medicine disease hospital vaccine"),
-    TopicSpec("history", "HISTORY", (),
-              "archaeology historical discovery declassified ancient excavation",
-              wide_only=True),
-    TopicSpec("education", "EDUCATION", ("education",),
-              "education school university students teachers"),
-    TopicSpec("international", "INTERNATIONAL RELATIONS", ("world",),
-              "diplomacy united nations treaty foreign policy summit"),
-    TopicSpec("society", "SOCIETY AND CULTURE", (),
-              "society culture social issues inequality community", wide_only=True),
-    TopicSpec("sports", "SPORTS", ("sport",), "sport match tournament championship"),
-    TopicSpec("entertainment", "ENTERTAINMENT AND MEDIA", ("entertainment",),
-              "film music television media streaming"),
+    TopicSpec(
+        "politics", "POLITICS AND GOVERNMENT", ("politics",),
+        "politics government election parliament policy",
+        include=(
+            "election", "parliament", "congress", "senate", "mp", "mps",
+            "minister", "prime minister", "president", "chancellor", "cabinet",
+            "government", "policy", "legislation", "bill", "law passed",
+            "vote", "voters", "ballot", "referendum", "campaign", "party",
+            "labour", "conservative", "democrat", "republican", "lawmaker",
+            "veto", "coalition", "downing street", "white house", "budget",
+            "manifesto", "reshuffle", "constituency", "devolution",
+        ),
+        # Without this, BBC's general UK feed fills politics with crime.
+        exclude=_INCIDENT + ("match", "goal", "league", "film", "album"),
+    ),
+    TopicSpec(
+        "law", "LAW AND JUSTICE", (),
+        "court ruling trial verdict lawsuit supreme court",
+        include=(
+            "court", "trial", "judge", "jury", "verdict", "sentenced",
+            "sentencing", "convicted", "conviction", "acquitted", "lawsuit",
+            "sued", "prosecutor", "prosecution", "appeal", "appeals court",
+            "supreme court", "high court", "tribunal", "legal challenge",
+            "ruling", "ruled", "plea", "charges filed", "indicted",
+            "injunction", "settlement", "barrister", "attorney general",
+            "human rights case", "extradition",
+        ),
+        exclude=("match", "goal", "league", "album", "box office"),
+    ),
+    TopicSpec(
+        "economics", "ECONOMICS AND BUSINESS", ("business",),
+        "economy business markets inflation trade",
+        include=(
+            "economy", "economic", "market", "markets", "stocks", "shares",
+            "inflation", "recession", "gdp", "trade", "tariff", "tariffs",
+            "exports", "imports", "business", "company", "firm", "earnings",
+            "profit", "losses", "jobs", "unemployment", "wages", "salary",
+            "bank", "central bank", "interest rate", "investment", "investors",
+            "merger", "takeover", "bankruptcy", "startup", "ipo", "currency",
+            "oil price", "housing market", "cost of living",
+        ),
+        exclude=_INCIDENT + ("match", "goal", "league"),
+    ),
+    TopicSpec(
+        "philosophy", "PHILOSOPHY AND ETHICS", (),
+        "ethics moral debate bioethics ethical questions", wide_only=True,
+        include=(
+            "ethics", "ethical", "ethicist", "moral", "morality", "bioethics",
+            "philosophy", "philosopher", "philosophical", "moral dilemma",
+            "right to die", "assisted dying", "consciousness", "free will",
+            "utilitarian", "moral question", "ethics committee",
+        ),
+    ),
+    TopicSpec(
+        "religion", "RELIGION AND BELIEF", (),
+        "religion faith church mosque temple religious freedom", wide_only=True,
+        include=(
+            "religion", "religious", "faith", "church", "mosque", "temple",
+            "synagogue", "gurdwara", "cathedral", "pope", "vatican", "bishop",
+            "archbishop", "priest", "imam", "rabbi", "monk", "clergy",
+            "christian", "muslim", "islam", "hindu", "buddhist", "jewish",
+            "sikh", "worship", "prayer", "pilgrimage", "scripture",
+            "theology", "atheist", "secular",
+        ),
+    ),
+    TopicSpec(
+        "science", "SCIENCE AND TECHNOLOGY", ("science", "technology"),
+        "science research discovery study technology",
+        include=(
+            "research", "researchers", "study", "scientists", "scientific",
+            "discovery", "experiment", "laboratory", "space", "nasa",
+            "spacecraft", "satellite", "rocket", "telescope", "astronomy",
+            "physics", "chemistry", "biology", "genome", "dna", "quantum",
+            "technology", "software", "hardware", "chip", "semiconductor",
+            "smartphone", "app", "internet", "cyber", "hacking", "data breach",
+            "robot", "engineering", "innovation",
+        ),
+        exclude=_INCIDENT,
+    ),
+    TopicSpec(
+        "ai", "ARTIFICIAL INTELLIGENCE", ("technology",),
+        "artificial intelligence AI model chatbot",
+        include=(
+            "artificial intelligence", "ai model", "ai system", "ai tool",
+            "chatbot", "openai", "anthropic", "deepmind", "chatgpt", "claude",
+            "gemini", "llm", "large language model", "machine learning",
+            "neural network", "deepfake", "generative ai", "algorithm",
+            "automation", "self-driving",
+        ),
+    ),
+    TopicSpec(
+        "environment", "ENVIRONMENT AND CLIMATE", ("science",),
+        "climate environment emissions wildlife pollution",
+        include=(
+            "climate", "climate change", "global warming", "emissions",
+            "carbon", "net zero", "pollution", "plastic", "wildlife",
+            "species", "endangered", "biodiversity", "conservation",
+            "deforestation", "rainforest", "ecosystem", "renewable",
+            "solar power", "wind farm", "fossil fuel", "flooding", "flood",
+            "drought", "wildfire", "heatwave", "hurricane", "cyclone",
+            "earthquake", "glacier", "sea level", "recycling",
+        ),
+    ),
+    TopicSpec(
+        "health", "HEALTH AND MEDICINE", ("health",),
+        "health medicine disease hospital vaccine",
+        include=(
+            "health", "healthcare", "hospital", "nhs", "doctor", "doctors",
+            "nurse", "patient", "patients", "disease", "virus", "infection",
+            "outbreak", "epidemic", "pandemic", "vaccine", "vaccination",
+            "cancer", "diabetes", "dementia", "medicine", "drug trial",
+            "treatment", "surgery", "mental health", "therapy", "diagnosis",
+            "obesity", "antibiotic", "clinical trial", "who warns",
+        ),
+    ),
+    TopicSpec(
+        "history", "HISTORY", (),
+        "archaeology historical discovery declassified ancient excavation",
+        wide_only=True,
+        include=(
+            "archaeology", "archaeologist", "archaeological", "excavation",
+            "excavated", "ancient", "artefact", "artifact", "fossil",
+            "historian", "historical", "medieval", "roman", "viking",
+            "egyptian", "prehistoric", "tomb", "ruins", "manuscript",
+            "heritage", "declassified", "anniversary of", "centuries old",
+            "shipwreck", "museum collection",
+        ),
+    ),
+    TopicSpec(
+        "education", "EDUCATION", ("education",),
+        "education school university students teachers",
+        include=(
+            "school", "schools", "pupils", "university", "universities",
+            "student", "students", "teacher", "teachers", "classroom",
+            "curriculum", "exam", "exams", "gcse", "a-level", "ofsted",
+            "tuition fees", "degree", "graduate", "college", "headteacher",
+            "education", "literacy", "apprenticeship", "nursery",
+        ),
+        exclude=_INCIDENT,
+    ),
+    TopicSpec(
+        "international", "INTERNATIONAL RELATIONS", ("world",),
+        "diplomacy united nations treaty foreign policy summit",
+        include=(
+            "united nations", "un security council", "treaty", "summit",
+            "diplomatic", "diplomacy", "embassy", "ambassador", "sanctions",
+            "foreign minister", "foreign secretary", "nato", "european union",
+            "alliance", "ceasefire", "peace talks", "peace deal", "war",
+            "troops", "military", "invasion", "border dispute", "refugees",
+            "aid convoy", "peacekeepers", "bilateral", "trade deal",
+            "geneva", "brussels",
+        ),
+    ),
+    TopicSpec(
+        "society", "SOCIETY AND CULTURE", ("uk",),
+        "society culture social issues inequality community crime",
+        include=_INCIDENT + (
+            "community", "social", "society", "inequality", "poverty",
+            "homeless", "housing", "immigration", "migrants", "asylum",
+            "protest", "protesters", "strike", "charity", "volunteers",
+            "welfare", "benefits", "discrimination", "racism", "gender",
+            "lgbt", "disability", "family", "culture", "tradition",
+            "crime", "knife crime", "antisocial", "disorder", "neighbourhood",
+        ),
+        exclude=("match", "goal", "league", "box office"),
+    ),
+    TopicSpec(
+        "sports", "SPORTS", ("sport",), "sport match tournament championship",
+        include=(
+            "football", "cricket", "tennis", "rugby", "golf", "boxing",
+            "olympics", "olympic", "athletics", "swimming", "cycling",
+            "formula 1", "f1", "premier league", "champions league",
+            "world cup", "match", "fixture", "goal", "goals", "striker",
+            "manager", "coach", "squad", "transfer", "tournament",
+            "championship", "title race", "player", "wicket", "innings",
+        ),
+    ),
+    TopicSpec(
+        "entertainment", "ENTERTAINMENT AND MEDIA", ("entertainment",),
+        "film music television media streaming",
+        include=(
+            "film", "movie", "cinema", "box office", "director", "actor",
+            "actress", "music", "album", "single", "song", "singer", "band",
+            "concert", "tour dates", "festival", "television", "tv series",
+            "drama series", "documentary", "netflix", "bbc one", "streaming",
+            "celebrity", "award", "awards", "oscar", "bafta", "grammy",
+            "theatre", "podcast", "video game",
+        ),
+    ),
 )
 
 TOPICS_BY_KEY = {spec.key: spec for spec in TOPICS}
@@ -274,12 +448,115 @@ def filter_fresh(stories: list[NewsStory], *, max_age_hours: int = 24,
     return fresh
 
 
+_WORD_RE = re.compile(r"[a-z0-9'-]+")
+
+
+def _expand(words: set[str]) -> set[str]:
+    """Add singular forms so plurals match their term and vice versa.
+
+    "Ethicists" in a headline should match the term "ethicist", and "matches"
+    should match "match". Listing every form by hand is what breaks first, so
+    the common English plural endings are stripped here instead.
+    """
+    out = set(words)
+    for word in words:
+        if len(word) > 4 and word.endswith("ies"):
+            out.add(word[:-3] + "y")
+        elif len(word) > 3 and word.endswith("es"):
+            out.add(word[:-2])
+            out.add(word[:-1])
+        elif len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+            out.add(word[:-1])
+    return out
+
+
+def _text_of(story: NewsStory) -> tuple[set[str], set[str], str]:
+    """Return the headline's words, all words, and the full lowercased text.
+
+    Single-word terms are matched against the word sets, never as substrings:
+    "mp" would otherwise match inside "camp" and "ai" inside "said". Only
+    multi-word phrases are matched against the joined text, where a substring
+    match is safe because the phrase already carries its own boundaries.
+    """
+    title = story.title.casefold()
+    blob = f"{title} {story.summary.casefold()}"
+    return (
+        _expand(set(_WORD_RE.findall(title))),
+        _expand(set(_WORD_RE.findall(blob))),
+        blob,
+    )
+
+
+def score_topic(story: NewsStory, spec: TopicSpec) -> int:
+    """How strongly a story belongs to one topic.
+
+    A hit in the headline is worth more than one in the summary, because a
+    headline names its subject while a summary may only mention it in passing.
+    An excluded term vetoes the topic outright rather than subtracting, which
+    is what keeps a road accident out of politics however many political words
+    its summary happens to contain.
+    """
+    title_words, all_words, blob = _text_of(story)
+    for term in spec.exclude:
+        if (" " in term and term in blob) or (term in all_words):
+            return 0
+
+    score = 0
+    for term in spec.include:
+        if " " in term:
+            if term in blob:
+                score += 3 if term in story.title.casefold() else 1
+        elif term in title_words:
+            score += 3
+        elif term in all_words:
+            score += 1
+    return score
+
+
+# A story must clear this to be filed anywhere. One passing word in a summary
+# is not enough to call something a politics story.
+MIN_TOPIC_SCORE = 3
+
+
+def classify_story(story: NewsStory,
+                   specs: tuple[TopicSpec, ...] = ()) -> tuple[str, int]:
+    """File a story under the topic it scores highest for.
+
+    Returns ``(topic_key, score)``, or ``("", 0)`` when nothing fits. Scoring
+    against every topic and taking the best is the point: the alternative --
+    accepting whatever a section feed hands over -- is what put house fires
+    under politics.
+    """
+    candidates = specs or TOPICS
+    best_key, best_score = "", 0
+    for spec in candidates:
+        score = score_topic(story, spec)
+        if score > best_score:
+            best_key, best_score = spec.key, score
+    if best_score < MIN_TOPIC_SCORE:
+        return "", 0
+    return best_key, best_score
+
+
+def distribute(stories: list[NewsStory],
+               specs: tuple[TopicSpec, ...] = ()) -> dict[str, list[NewsStory]]:
+    """Sort a mixed pool of stories into topics, best fit first."""
+    buckets: dict[str, list[tuple[int, NewsStory]]] = {}
+    for story in stories:
+        key, score = classify_story(story, specs)
+        if not key:
+            continue
+        buckets.setdefault(key, []).append((score, story))
+    out: dict[str, list[NewsStory]] = {}
+    for key, scored in buckets.items():
+        scored.sort(key=lambda pair: (pair[0], -(pair[1].age_hours)), reverse=True)
+        out[key] = [story for _score, story in scored]
+    return out
+
+
 def matches_topic(story: NewsStory, spec: TopicSpec) -> bool:
-    """Whether a story from a broad section belongs to a narrower topic."""
-    if not spec.must_match:
-        return True
-    haystack = f"{story.title} {story.summary}".casefold()
-    return any(term in haystack for term in spec.must_match)
+    """Whether a story is a plausible member of one topic."""
+    return score_topic(story, spec) >= MIN_TOPIC_SCORE
 
 
 # ---------------------------------------------------------------------------
@@ -336,47 +613,61 @@ async def fetch_via_google_news(session: aiohttp.ClientSession, query: str, *,
     )
 
 
-async def collect_topic(session: aiohttp.ClientSession, spec: TopicSpec, *,
-                        max_age_hours: int = 24, want: int = 4,
-                        exclude_urls: set[str] | None = None) -> list[NewsStory]:
-    """Gather fresh stories for one topic, best sources first.
+async def collect_pool(session: aiohttp.ClientSession, *, max_age_hours: int = 24,
+                       exclude_urls: set[str] | None = None) -> list[NewsStory]:
+    """Fetch every source once into a single pool of fresh stories.
 
-    BBC first because its feeds are native and carry real summaries, CNN next
-    for the US angle, then the wider web only when the topic is still short --
-    which is the normal case for history, philosophy and religion.
+    Collecting per topic meant fetching the same BBC section several times and,
+    worse, trusting the feed to decide the topic -- which is how general UK
+    news ended up filed as politics. One pool, classified afterwards, fixes
+    both: each story is filed where it scores highest, not where it arrived.
+    """
+    exclude = exclude_urls or set()
+    groups: list[list[NewsStory]] = []
+
+    for section in BBC_FEEDS:
+        groups.append(await fetch_bbc_section(session, section))
+
+    # CNN carries the US angle BBC is thinner on.
+    groups.append(
+        await fetch_via_google_news(session, "news", site="cnn.com",
+                                    hours=max_age_hours, limit=25)
+    )
+
+    merged = filter_fresh(dedupe_stories(groups), max_age_hours=max_age_hours)
+    return [story for story in merged if story.url not in exclude]
+
+
+async def collect_topic(session: aiohttp.ClientSession, spec: TopicSpec, *,
+                        max_age_hours: int = 24, want: int = 3,
+                        exclude_urls: set[str] | None = None) -> list[NewsStory]:
+    """Targeted search for one topic, used to top up a thin bucket.
+
+    This is the path that carries history, philosophy and religion, which have
+    no section feed anywhere. Results are classified like everything else, so a
+    search for "ethics" that returns a football story still gets rejected.
     """
     exclude = exclude_urls or set()
     groups: list[list[NewsStory]] = []
 
     for section in spec.bbc_sections:
-        stories = await fetch_bbc_section(session, section)
-        groups.append([s for s in stories if matches_topic(s, spec)])
+        groups.append(await fetch_bbc_section(session, section))
 
-    if not spec.wide_only:
-        cnn = await fetch_via_google_news(session, spec.query, site="cnn.com",
-                                          hours=max_age_hours)
-        groups.append([s for s in cnn if matches_topic(s, spec)])
+    sites = ("cnn.com", "") if not spec.wide_only else ("", "apnews.com")
+    for site in sites:
+        groups.append(
+            await fetch_via_google_news(session, spec.query, site=site,
+                                        hours=max_age_hours)
+        )
+        candidate = filter_fresh(dedupe_stories(groups), max_age_hours=max_age_hours)
+        candidate = [s for s in candidate
+                     if s.url not in exclude and matches_topic(s, spec)]
+        if len(candidate) >= want:
+            return candidate[:want]
 
     merged = filter_fresh(dedupe_stories(groups), max_age_hours=max_age_hours)
-    merged = [s for s in merged if s.url not in exclude]
-
-    # Still thin -- widen to every outlet rather than post nothing. This is the
-    # path that carries history, philosophy and religion on most days.
-    if len(merged) < want:
-        wide_groups = [merged]
-        for site in ("", "apnews.com", "reuters.com", "aljazeera.com"):
-            extra = await fetch_via_google_news(session, spec.query, site=site,
-                                                hours=max_age_hours)
-            wide_groups.append([s for s in extra if matches_topic(s, spec)])
-            candidate = filter_fresh(dedupe_stories(wide_groups),
-                                     max_age_hours=max_age_hours)
-            candidate = [s for s in candidate if s.url not in exclude]
-            if len(candidate) >= want:
-                merged = candidate
-                break
-            merged = candidate
-
-    return merged[:want]
+    return [s for s in merged
+            if s.url not in exclude and matches_topic(s, spec)][:want]
 
 
 async def hydrate_bodies(session: aiohttp.ClientSession, stories: list[NewsStory], *,
