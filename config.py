@@ -266,6 +266,13 @@ def load_config(env_file: str | Path | None = None) -> Config:
 
     channel_env_keys = {
         "rules": "CHANNEL_RULES",
+        "faq": "CHANNEL_FAQ",
+        "welcome": "CHANNEL_WELCOME",
+        "introductions": "CHANNEL_INTRODUCTIONS",
+        "verification": "CHANNEL_VERIFICATION",
+        "suggestions": "CHANNEL_SUGGESTIONS",
+        "general": "CHANNEL_GENERAL",
+        "debate-chat": "CHANNEL_DEBATE_CHAT",
         "server-guide": "CHANNEL_SERVER_GUIDE",
         "roles": "CHANNEL_ROLES",
         "bot-commands": "CHANNEL_BOT_COMMANDS",

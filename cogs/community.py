@@ -20,11 +20,40 @@ if TYPE_CHECKING:
     from bot import DebateBot
 
 log = logging.getLogger("debate_bot.community")
-_WELCOME_MESSAGES = (
-    "Welcome {member} to Debate! We’re glad you’re here. Start with {rules}, complete {verification}, choose roles in {roles}, and introduce yourself in {introductions}. The full guide is in {guide}. Have a great time here! 👋",
-    "A warm welcome to {member}! Please read {rules}, finish {verification}, and pick your interests in {roles}. We’d love to meet you in {introductions}; you can find your way around in {guide}.",
-    "Welcome aboard, {member}! Begin with {rules} and {verification}, then choose roles in {roles} and say hello in {introductions}. The server guide is waiting in {guide}. We hope you enjoy being part of the community. ✨",
+# A rotating opening line keeps consecutive joins from reading identically,
+# while the body below stays the same so every member gets the same orientation.
+_WELCOME_OPENERS = (
+    "Welcome to **Debate**, {member} — we're glad to have you.",
+    "A warm welcome to {member}. Good to have you with us.",
+    "{member} has joined **Debate**. Welcome aboard.",
+    "Welcome in, {member}. You've found the right place for a proper argument.",
 )
+
+_WELCOME_BODY = """
+This is a community built around **structured, good-faith argument**. People here disagree about politics, law, religion, ethics, science and culture, and they do it without it turning ugly. Whether you want to compete in formal rounds or just argue in the chat, there's room for you.
+
+**Start here**
+> **1.** Read {rules} — short, and genuinely worth the two minutes.
+> **2.** Complete {verification} to unlock the rest of the server.
+> **3.** Pick your interests in {roles} — topics, debate styles, and notification roles are all self-assign.
+> **4.** Say hello in {introductions} so people know who you are.
+
+**Where things happen**
+> {general} — open conversation, no format required.
+> {debate_chat} — argue freely without a formal round.
+> {topic_of_the_day} — a fresh question every day, with the strongest case for each side.
+> {challenge_board} — call someone out for a one-on-one, or accept an open challenge.
+> {live_debates} — timed, judged rounds using real debate formats.
+
+**Two things worth knowing**
+> This server is **English-only** outside {languages} and the other-languages channels, so everyone can follow every argument.
+> **Ranks are earned by debating**, not by chatting. Make real arguments — take a position, support it, respond to the other side — and you'll move up on your own.
+
+Full orientation is in {guide}, and {faq} answers the common questions. If you get stuck or something's wrong, open a ticket in {tickets} and a human will pick it up.
+
+Glad you're here. Go argue with someone.
+"""
+
 _BAD_NAME = "Change Your Name (Debate Mods)"
 _SUSPICIOUS_NAME = re.compile(r"(?:discord\.gg|discord(?:app)?\.com/invite|https?://|@everyone|@here)", re.IGNORECASE)
 _LOOKALIKE_MAP = str.maketrans({
@@ -175,23 +204,61 @@ class CommunityCog(commands.Cog):
         if not isinstance(channel, (discord.TextChannel, discord.Thread)):
             log.warning("Welcome channel unavailable in guild %s", member.guild.id)
             return
-        names = {
-            "rules": self._channel(member.guild, "rules"),
-            "verification": self._channel(member.guild, "verification"),
-            "roles": self._channel(member.guild, "roles"),
-            "introductions": self._channel(member.guild, "introductions"),
-            "guide": member.guild.get_channel(self.bot.config.server_guide_channel_id)
-            if self.bot.config.server_guide_channel_id else self._channel(member.guild, "server-guide"),
+        cfg = self.bot.config
+
+        def link(key: str, fallback: str) -> str:
+            """Prefer the configured ID, fall back to a name lookup, then plain text."""
+            channel = None
+            configured = cfg.channel_ids.get(key)
+            if configured:
+                channel = member.guild.get_channel(configured)
+            if channel is None:
+                channel = self._channel(member.guild, key)
+            return channel.mention if channel is not None else f"#{fallback}"
+
+        guide_channel = (
+            member.guild.get_channel(cfg.server_guide_channel_id)
+            if cfg.server_guide_channel_id
+            else None
+        ) or self._channel(member.guild, "server-guide")
+        language_forum = (
+            member.guild.get_channel(cfg.additional_language_forum_id)
+            if cfg.additional_language_forum_id
+            else None
+        )
+
+        links = {
+            "rules": link("rules", "rules"),
+            "verification": link("verification", "verification"),
+            "roles": link("roles", "roles"),
+            "introductions": link("introductions", "introductions"),
+            "general": link("general", "general"),
+            "debate_chat": link("debate-chat", "debate-chat"),
+            "topic_of_the_day": link("topic-of-the-day", "topic-of-the-day"),
+            "challenge_board": link("challenge-board", "challenge-board"),
+            "live_debates": link("live-debates", "live-debates"),
+            "faq": link("faq", "faq"),
+            "tickets": link("create-ticket", "create-ticket"),
+            "guide": guide_channel.mention if guide_channel is not None else "#server-guide",
+            "languages": language_forum.mention if language_forum is not None else "#languages",
         }
-        if any(ch is None for ch in names.values()):
-            log.warning("Welcome links could not all be resolved in guild %s", member.guild.id)
-        links = {key: channel.mention if channel is not None else f"#{key}" for key, channel in names.items()}
-        index = sum(ord(char) for char in str(member.id)) % len(_WELCOME_MESSAGES)
-        content = _WELCOME_MESSAGES[index].format(member=member.mention, **links)
+        missing = [key for key, value in links.items() if value.startswith("#")]
+        if missing:
+            log.warning(
+                "Welcome links unresolved in guild %s: %s", member.guild.id, ", ".join(missing)
+            )
+
+        index = sum(ord(char) for char in str(member.id)) % len(_WELCOME_OPENERS)
+        opener = _WELCOME_OPENERS[index].format(member=member.mention)
+        content = f"{opener}\n{_WELCOME_BODY.format(**links)}".strip()
         try:
             await channel.send(
-                content,
-                allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False),
+                content[:2000],
+                allowed_mentions=discord.AllowedMentions(
+                    users=[member], roles=False, everyone=False
+                ),
+                # Plain text only: no embed, and no link-preview cards either.
+                suppress_embeds=True,
             )
         except discord.HTTPException:
             log.exception("Could not send welcome for member %s", member.id)

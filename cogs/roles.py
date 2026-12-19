@@ -35,7 +35,7 @@ def _find_role(guild: discord.Guild, name: str) -> discord.Role | None:
     return None
 
 
-def _build_role_hub_embed() -> discord.Embed:
+def build_role_hub_embed() -> discord.Embed:
     return make_embed(
         title="🎭 Server Role Selection",
         description=(
@@ -49,6 +49,10 @@ def _build_role_hub_embed() -> discord.Embed:
         color=Colors.PRIMARY,
         footer="Click any button to open your personal toggle board.",
     )
+
+
+# Kept so older call sites continue to resolve.
+_build_role_hub_embed = build_role_hub_embed
 
 
 def build_role_hub_view() -> discord.ui.View:
@@ -336,7 +340,7 @@ class PostHubShortcutView(discord.ui.View):
             await interaction.response.send_message("Cannot post in this channel.", ephemeral=True)
             return
         await interaction.channel.send(
-            embed=_build_role_hub_embed(), view=build_role_hub_view()
+            embed=build_role_hub_embed(), view=build_role_hub_view()
         )
         button.disabled = True
         button.label = "Panel Posted!"
@@ -722,10 +726,10 @@ class RolesCog(
 
         if target.id == interaction.channel_id:
             await interaction.response.send_message(
-                embed=_build_role_hub_embed(), view=build_role_hub_view()
+                embed=build_role_hub_embed(), view=build_role_hub_view()
             )
         else:
-            await target.send(embed=_build_role_hub_embed(), view=build_role_hub_view())
+            await target.send(embed=build_role_hub_embed(), view=build_role_hub_view())
             await interaction.response.send_message(
                 f"Self-assign Role Panel posted in {target.mention}!", ephemeral=True
             )

@@ -16,13 +16,62 @@ New members start with the <@&1576227188745834519> role. You grow from there by 
 
 ## Our rules in short
 The full rules are in <#1576227797452718141>. Here is the quick version:
-- **Be respectful.** Argue against the idea, never against the person. No insults, harassment, or hate.
+- **Be respectful.** Argue against the idea, never against the person. No insults, harassment, or hate. Attacking an argument as hard as you like is encouraged; attacking the human making it is not.
 - **Use evidence.** Back up your claims. If someone asks for a source, share it. Do not spread false information.
 - **Debate in good faith.** Listen to the other side, do not twist their words, and be willing to say "good point".
 - **English first.** Use English in all channels, except the language spaces (see below).
 - **No advertising.** Do not invite people to other Discord servers or promote them, in channels or in direct messages. Talking about a server in normal conversation is fine.
 - **Keep it clean and legal.** No adult, graphic, or illegal content, and no sharing other people's private information.
 - **Follow the team.** If you disagree with a decision, open a ticket or use <#1576232774602326067> instead of arguing in public.
+
+A fuller explanation of how moderation decides, and what happens if you break a rule, is in the next two sections. Quick answers to common questions are in <#1576232728003739738>.
+
+## How moderation works here
+This is a debate server, so the moderation is built around **what you are trying to do**, not which words you used.
+
+**What is always fine**
+- Arguing that a government, a profession, a class, a regime or an ideology deserves punishment, abolition or even violence. That is political argument, and it is the normal business of this server.
+- Discussing murder, war, genocide, terrorism, crime, slavery, torture or abuse as subjects: historically, legally, morally or journalistically.
+- Quoting a threat, a slur or a crime in order to analyse it, condemn it or argue against it.
+- Hypotheticals, thought experiments, the trolley problem, devil's advocate, fiction, film and lyrics.
+- Blunt disagreement, sarcasm, mockery of an **idea**, dark humour and friendly banter.
+- Strong language and swearing on their own.
+- Criticising public figures, companies and governments.
+
+**What the bot acts on**
+It only steps in when a message is aimed at a **specific real person** and is meant literally:
+- A credible threat of violence or sexual violence.
+- Sustained targeted harassment of a member.
+- Posting someone's real address, workplace, school, phone number or documents.
+- Encouraging someone to harm or kill themselves.
+- Sexual content about anyone who is, or is presented as, a minor.
+- Dehumanising slurs aimed at a person for who they are.
+
+If nobody in this server is being attacked, the bot does not act. If it is unsure, it does not punish you — it sends the message to a human moderator to look at instead.
+
+## What happens if you break a rule
+- **Warnings** expire on a rolling window, and each one expires on its own. Collecting **3 active warnings** gives you the <@&1576227359814721547> role for **24 hours**.
+- Your existing roles are **saved** when you are muted and **restored automatically** when the mute ends, so you do not lose anything.
+- **3 active mute strikes** results in a ban. You will always receive a direct message explaining what happened and how to appeal.
+- Every automated action is logged for the team to review, and moderators can clear warnings.
+
+**If you think a decision was wrong**, say so in <#1576232774602326067> or open a ticket in <#1576232769795653807>. Do not argue about it in public channels — that is the fastest way to make things worse, and the team genuinely does overturn mistakes.
+
+**If someone else breaks the rules**, report it in <#1576232772270432378> rather than replying in kind. For advertising sent to you in direct messages, right-click the message, choose **Apps**, then **Report DM Advertising**.
+
+## About the English-only rule
+Every channel is English-only so that **everyone can follow every argument**. That is the whole reason for the rule — not preference.
+
+If a message is written in another language outside the language spaces, the bot removes it and tells you why. This check does not use AI and does not guess: it reads the writing system and distinctive words, so it behaves exactly the same way every time.
+
+You are completely free to use your own language in <#1576850717602349096>, <#1576850755653206178> and <#1576308833784176841>. Nothing you post there is touched.
+
+## Where the daily and weekly topics come from
+<#1576232962486308988> posts a new question every day at 00:00 UTC, and <#1576232965556670595> posts a bigger one every Monday.
+
+Each post is written fresh from **live web sources**, and includes short background, the strongest arguments for and against, a few terms worth knowing, and links to where the information came from so you can check it yourself. The daily question is deliberately something anyone can take a side on without research; the weekly one is broader and meant to run all week.
+
+Both posts have buttons that open discussion threads, including separate threads for arguing each side.
 
 ## Information channels
 - <#1576227797452718141> : The server rules. Everyone must follow them.

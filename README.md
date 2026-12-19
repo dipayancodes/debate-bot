@@ -87,6 +87,12 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
    .\.venv\Scripts\python.exe bot.py
    ```
 
+### 🙌 Onboarding & Reference Panels
+- **Welcome message** — posted automatically in `#welcome` when a member joins. Plain text, no embed, with a rotating opening line over a fixed orientation body covering the first four steps, where conversation happens, the English-only rule, and how ranks are earned.
+- **`/faqpanel`** — publishes the FAQ to `CHANNEL_FAQ` as consecutive plain-text messages (no embeds). The format table is generated from `DEBATE_FORMATS` and the rank ladder from `PROGRESSION_RANKS`, so the FAQ can never contradict what the bot actually does. Competition speech times quoted are the published NSDA figures.
+- **`/rolespanel`** — posts the Self-Assign Role Hub to `CHANNEL_ROLES`. **This is the one panel that keeps its embed**, since it is a button hub rather than prose.
+- **`/guidepanel`** — publishes `content/server_guide.md` (35 sections) to `#server-guide` as plain text, hash-tracked so re-syncing only edits what changed.
+
 ## Running Tests
 
 ```powershell

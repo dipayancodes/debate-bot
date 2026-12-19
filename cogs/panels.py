@@ -9,7 +9,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from cogs.roles import build_role_hub_embed, build_role_hub_view
+from utils.progression import PROGRESSION_RANKS
 from utils.resolvers import resolve_channel
+from utils.search_and_ai import DEBATE_FORMATS
 
 if TYPE_CHECKING:
     from bot import DebateBot
@@ -232,6 +235,185 @@ def build_rules_messages(guild: discord.Guild, bot: DebateBot) -> list[str]:
 
 
 
+def build_faq_messages(guild: discord.Guild, bot: DebateBot) -> list[str]:
+    """Build the FAQ as plain-text messages (no embeds).
+
+    Answers describe what this bot and server actually do, so the FAQ cannot
+    drift from the implementation. Competition speech times are the published
+    National Speech & Debate Association figures; the server's own `/timer`
+    presets are shortened for Discord and are listed from DEBATE_FORMATS so the
+    two can never disagree.
+    """
+    cfg = bot.config
+
+    def ch(key: str, fallback: str) -> str:
+        configured = cfg.channel_ids.get(key)
+        if configured:
+            channel = guild.get_channel(configured)
+            if channel is not None:
+                return channel.mention
+            return f"<#{configured}>"
+        return _ch_mention(guild, key, bot) or f"#{fallback}"
+
+    rules = ch("rules", "rules")
+    roles_ch = ch("roles", "roles")
+    guide = (
+        guild.get_channel(cfg.server_guide_channel_id).mention
+        if cfg.server_guide_channel_id and guild.get_channel(cfg.server_guide_channel_id)
+        else ch("server-guide", "server-guide")
+    )
+    tickets = ch("create-ticket", "create-ticket")
+    appeals = ch("appeals", "appeals")
+    report = ch("report-a-user", "report-a-user")
+    bot_cmds = ch("bot-commands", "bot-commands")
+    challenge = ch("challenge-board", "challenge-board")
+    live = ch("live-debates", "live-debates")
+    topic_day = ch("topic-of-the-day", "topic-of-the-day")
+    topic_week = ch("topic-of-the-week", "topic-of-the-week")
+    leaderboard = ch("leaderboard", "leaderboard")
+    suggestions = ch("suggestions", "suggestions")
+    language_forum = (
+        guild.get_channel(cfg.additional_language_forum_id).mention
+        if cfg.additional_language_forum_id and guild.get_channel(cfg.additional_language_forum_id)
+        else "#languages"
+    )
+
+    ranks = " → ".join(f"**{name}** ({count:,})" for name, count, _attr in PROGRESSION_RANKS)
+    timer_rows = "\n".join(
+        f"> `{name}` — " + ", ".join(f"{phase} {secs // 60}:{secs % 60:02d}" for phase, secs in spec["phases"])
+        for name, spec in DEBATE_FORMATS.items()
+    )
+
+    sections: list[str] = []
+
+    sections.append(
+        "# ❓ Frequently Asked Questions\n"
+        "Everything below reflects how this server actually works right now. "
+        f"For the full walkthrough see {guide}; for the rules themselves see {rules}."
+    )
+
+    sections.append(
+        "## Getting started\n"
+        "**Do I need debate experience?**\n"
+        "> No. Most members have none. Plenty of people here only ever argue in the chat channels "
+        "and never enter a formal round, and that's a completely normal way to use the server.\n\n"
+        "**How do I actually start?**\n"
+        f"> Read {rules}, grab your interests in {roles_ch}, then pick any argument that looks "
+        f"interesting. {topic_day} is the easiest entry point — there's a new question every day "
+        "with the strongest case already written for both sides.\n\n"
+        "**How do I get roles?**\n"
+        f"> {roles_ch} has a self-assign panel. Click a button, get the role, click again to remove "
+        "it. Topic interests, debate styles, formats, and notification pings are all self-serve. "
+        "Staff, judge, and specialist roles are granted by the team, not self-assigned."
+    )
+
+    sections.append(
+        "## Debating here\n"
+        "**What's the difference between the chat channels and a formal debate?**\n"
+        "> Chat channels are unstructured — jump in any time. A formal debate has sides, rounds, "
+        "timed speeches, and a result that goes on your record.\n\n"
+        "**How do I start a formal debate?**\n"
+        f"> `/debate create` opens a lobby anyone can join. `/debate challenge` calls out one "
+        f"specific person. Open challenges get posted to {challenge} and timed rounds run in "
+        f"{live}.\n\n"
+        "**What happens in a round?**\n"
+        "> A lobby fills up → the host starts it → the bot creates a thread and runs the rounds on "
+        "a timer → voting opens → the result is recorded. Buttons drive the whole thing; you never "
+        "need to remember a command mid-round.\n\n"
+        "**Who decides who won?**\n"
+        "> Audience votes by default. Debaters can't vote in their own debate and everyone gets one "
+        "vote, which you can change while voting is open. Tournament rounds can be scored by Judges "
+        "instead, using `/judge ballot`.\n\n"
+        "**Can I argue a side I don't believe?**\n"
+        "> Yes, and it's encouraged — that's what the **Devil's Advocate** and **Switch-Side** roles "
+        "are for. Arguing a position well is a skill, not a confession."
+    )
+
+    sections.append(
+        "## Formats and timers\n"
+        "**Which formats does the bot run?**\n"
+        f"{timer_rows}\n\n"
+        "> Start one with `/timer start`, then `/timer next`, `/timer pause`, and `/timer skip`. "
+        "The bot announces 30-second and 10-second warnings automatically.\n\n"
+        "**Why are these shorter than real competition times?**\n"
+        "> They're deliberately condensed for Discord. For reference, the official National Speech & "
+        "Debate Association times are: **Lincoln-Douglas** — 6-minute affirmative constructive, "
+        "3-minute cross-examination, 7-minute negative constructive, 3-minute cross-examination, "
+        "4-minute first affirmative rebuttal, 6-minute negative rebuttal, 3-minute second "
+        "affirmative rebuttal. **Public Forum** — four 4-minute speeches, three 3-minute crossfires "
+        "including grand crossfire, and a 2-minute final focus, running about 35 minutes per round. "
+        "`/formats` and `/debate-tools explain-format` cover the rules of each style.\n\n"
+        "**What's a POI?**\n"
+        "> A Point of Information: a brief interjection offered during an opponent's speech, which "
+        "they may accept or decline. Use `/poi` during a live round."
+    )
+
+    sections.append(
+        "## Ranks and stats\n"
+        "**How do I rank up?**\n"
+        "> By making real arguments. The bot counts messages that take a position, give reasoning or "
+        "evidence, rebut someone, or concede a point. Chatter, reactions, one-word replies and "
+        "copy-paste don't count.\n\n"
+        f"**The ladder**\n> {ranks}\n\n"
+        "> Ranks never go down. Once you've earned one, it's yours.\n\n"
+        "**Why didn't my message count?**\n"
+        "> It was probably too short, nearly identical to something you just said, in an excluded "
+        "channel, or it hit the per-minute cap that stops farming. Messages removed by moderation "
+        "are uncounted retroactively.\n\n"
+        "**Where do I see my progress?**\n"
+        f"> `/profile` or `/rank` for your card, `/leaderboard` for the rankings — also posted in "
+        f"{leaderboard} — `/achievements` for badges, and `/stats head-to-head` to compare yourself "
+        f"with another member. Run these in {bot_cmds} to keep other channels clear."
+    )
+
+    sections.append(
+        "## Language and moderation\n"
+        "**Why was my message removed for language?**\n"
+        f"> Channels are **English-only** so every member can follow every argument. "
+        f"{language_forum} and the other-languages channels exist precisely so you can use your own "
+        "language — use those freely.\n\n"
+        "**Will the bot warn me for arguing about violent topics?**\n"
+        "> No. Debating war, crime, capital punishment, terrorism, atrocity or abuse is normal here "
+        "and is explicitly allowed. The bot only acts on an attack aimed at a **specific real "
+        "person** — a credible threat, sustained harassment, doxxing, or content sexualising a "
+        "minor. Arguing that a government, profession or ideology deserves something is political "
+        "speech, not a threat.\n\n"
+        "**How do warnings work?**\n"
+        f"> Warnings expire on a rolling window. {cfg.warnings_before_mute} active warnings leads to "
+        f"a {24}-hour mute; {cfg.mute_strikes_before_ban} active mute strikes leads to a ban. Your "
+        "roles are saved when you're muted and restored when it lifts. Anything the bot is unsure "
+        "about goes to a human instead of being actioned.\n\n"
+        "**I think a moderation action was wrong.**\n"
+        f"> Appeal in {appeals} or open a ticket in {tickets}. Moderators can review and clear "
+        "warnings, and every automated action is logged for staff to check.\n\n"
+        "**Someone is breaking the rules.**\n"
+        f"> Report them in {report}, or right-click their message → **Apps** → **Report DM "
+        f"Advertising** for DM spam. Don't retaliate — let staff handle it."
+    )
+
+    sections.append(
+        "## Everything else\n"
+        "**Can I advertise my server?**\n"
+        "> No. Invite links and recruitment pitches are removed automatically. Partnership enquiries "
+        "go through a ticket.\n\n"
+        "**Can I make my own voice room?**\n"
+        "> Yes — join the **Join to Create** channel and the bot makes one you own. You can rename "
+        "it, set a user limit, lock it, and trust or remove specific people. It deletes itself when "
+        "empty and remembers your settings for next time.\n\n"
+        "**Where do daily and weekly topics come from?**\n"
+        f"> {topic_day} posts every day at 00:00 UTC and {topic_week} every Monday. Both are "
+        "generated fresh from live web sources, with the strongest arguments for and against plus "
+        "links to where the information came from.\n\n"
+        "**I have an idea for the server.**\n"
+        f"> Post it in {suggestions}. Suggestions genuinely do get adopted.\n\n"
+        "**Is the bot open source?**\n"
+        "> Ask staff — the maintainer can point you at it.\n\n"
+        f"**My question isn't here.**\n> Open a ticket in {tickets} and a human will answer."
+    )
+
+    return chunk_sections(sections, 1900)
+
+
 class PanelsCog(commands.Cog):
     """Administrator commands to publish the server Rules and Server Guide panels."""
 
@@ -272,6 +454,78 @@ class PanelsCog(commands.Cog):
             ephemeral=True,
         )
 
+
+    @app_commands.command(
+        name="faqpanel",
+        description="Post the full FAQ as plain-text messages (no embeds)",
+    )
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.guild_only()
+    @app_commands.describe(channel="Channel to post the FAQ in (defaults to the configured #faq)")
+    async def faqpanel_cmd(
+        self, interaction: discord.Interaction, channel: discord.TextChannel | None = None
+    ) -> None:
+        assert interaction.guild is not None
+        target: discord.abc.Messageable | None = channel
+        if target is None:
+            configured = self.bot.config.channel_ids.get("faq")
+            target = interaction.guild.get_channel(configured) if configured else None
+        if target is None:
+            target = interaction.channel
+        if not isinstance(target, (discord.TextChannel, discord.Thread)):
+            await interaction.response.send_message(
+                "Set `CHANNEL_FAQ` or pass a text channel to post the FAQ in.", ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        chunks = build_faq_messages(interaction.guild, self.bot)
+        for chunk in chunks:
+            await target.send(
+                content=chunk,
+                allowed_mentions=discord.AllowedMentions.none(),
+                suppress_embeds=True,
+            )
+        await interaction.followup.send(
+            f"Posted **{len(chunks)}** FAQ message(s) in {target.mention}.", ephemeral=True
+        )
+
+    @app_commands.command(
+        name="rolespanel",
+        description="Post the Self-Assign Role Hub in the configured #roles channel",
+    )
+    @app_commands.describe(channel="Override the destination (defaults to the configured #roles)")
+    @app_commands.checks.has_permissions(manage_roles=True)
+    @app_commands.guild_only()
+    async def rolespanel_cmd(
+        self, interaction: discord.Interaction, channel: discord.TextChannel | None = None
+    ) -> None:
+        """Post the role hub.
+
+        This is the one panel that keeps its embed: it is a navigational hub of
+        buttons, not prose to be read.
+        """
+        assert interaction.guild is not None
+        target: discord.abc.Messageable | None = channel
+        if target is None:
+            configured = self.bot.config.channel_ids.get("roles")
+            target = interaction.guild.get_channel(configured) if configured else None
+        if target is None:
+            target = resolve_channel(interaction.guild, None, "roles", self.bot)
+        if target is None:
+            target = interaction.channel
+        if not isinstance(target, (discord.TextChannel, discord.Thread)):
+            await interaction.response.send_message(
+                "Set `CHANNEL_ROLES` or pass a text channel to post the role panel in.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        await target.send(embed=build_role_hub_embed(), view=build_role_hub_view())
+        await interaction.followup.send(
+            f"Self-Assign Role Hub posted in {target.mention}.", ephemeral=True
+        )
 
 
 async def setup(bot: DebateBot) -> None:

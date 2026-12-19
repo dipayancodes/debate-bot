@@ -80,6 +80,8 @@ HELP_SECTIONS: dict[str, tuple[str, str, str, list[tuple[str, str]]]] = {
         ("/channels lock · unlock", "Lock a channel with a toggle button."),
         ("/reportpanel · /supportpanel", "Post the private ticket panels."),
         ("/rulespanel · /guidepanel", "Publish the rules and the server guide."),
+        ("/faqpanel", "Publish the FAQ as plain text in #faq."),
+        ("/rolespanel", "Post the Self-Assign Role Hub in #roles."),
     ]),
     "utility": ("⚙️", "Utilities", "Utilities & Admin", [
         ("/help · /ping", "This menu, and latency/uptime."),
