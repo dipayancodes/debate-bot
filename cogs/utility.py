@@ -88,6 +88,8 @@ HELP_SECTIONS: dict[str, tuple[str, str, str, list[tuple[str, str]]]] = {
         ("/serverinfo · /userinfo", "Inspect the server or a member."),
         ("/announce", "Publish an announcement with an Acknowledge counter."),
         ("/settings · /setup", "Personal DM reminders, and feature toggles."),
+        ("/inviteinfo", "Who invited a member, and how many they've brought in."),
+        ("/invitesync", "Rebuild the invite-tracking cache (Manage Server)."),
         ("/diagnostics", "Admin health check: config, channels, roles, permissions."),
         ("/sync", "Re-sync slash commands (admin)."),
     ]),
