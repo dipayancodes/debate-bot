@@ -93,6 +93,18 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - **`/rolespanel`** — posts the Self-Assign Role Hub to `CHANNEL_ROLES`. **This is the one panel that keeps its embed**, since it is a button hub rather than prose.
 - **`/guidepanel`** — publishes `content/server_guide.md` (35 sections) to `#server-guide` as plain text, hash-tracked so re-syncing only edits what changed.
 
+### 📨 Invite Tracking
+- Posts a plain-text notice to `INVITE_LOG_CHANNEL_ID` whenever a member **joins** or **leaves**, naming who invited them.
+- Attribution works by snapshotting every invite's use count and diffing it on join, since Discord never reports which invite was used. Three outcomes are reported honestly:
+  - **`invite`** — a member's invite; the creator is named, with the code and destination channel.
+  - **`vanity`** — the server's vanity URL, which has no creator.
+  - **`unknown`** — no counter moved. Real causes include Server Discovery, widget joins, and invites consumed while the bot was offline. It is reported as undetermined rather than guessed.
+- Bots added through OAuth consume no invite, so they are attributed from the audit log instead.
+- Handles the cases that break naive trackers: a **single-use invite is deleted the instant it is used**, so it vanishes from the snapshot entirely and is recovered by elimination; a **per-guild lock** stops two simultaneous joins being credited to one invite; and `on_invite_create`/`on_invite_delete` keep the cache fresh between joins.
+- Attribution is stored in SQLite, so the **leave notice can still name the inviter** long after the member has gone, along with how long they stayed and that inviter's running record (invited / still here / left).
+- `/inviteinfo [member]` looks up a single member; `/invitesync` rebuilds the cache after permission changes.
+- **Requires the Manage Server permission.** Without it the bot cannot read invites at all and every join is reported as undetermined; `/diagnostics` and `/invitesync` both say so plainly.
+
 ## Running Tests
 
 ```powershell

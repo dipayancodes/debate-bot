@@ -557,6 +557,39 @@ class Database:
                     PRIMARY KEY (guild_id, user_id)
                 );
 
+                -- Snapshot of every invite's use count, so a join can be
+                -- attributed by diffing the counts before and after.
+                CREATE TABLE IF NOT EXISTS invite_cache (
+                    guild_id INTEGER NOT NULL,
+                    code TEXT NOT NULL,
+                    uses INTEGER NOT NULL DEFAULT 0,
+                    inviter_id INTEGER,
+                    inviter_name TEXT,
+                    channel_id INTEGER,
+                    max_uses INTEGER DEFAULT 0,
+                    expires_at REAL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (guild_id, code)
+                );
+
+                -- Who invited each member, kept after they leave so the
+                -- departure notice can still name the inviter.
+                CREATE TABLE IF NOT EXISTS member_invites (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'unknown',
+                    invite_code TEXT,
+                    inviter_id INTEGER,
+                    inviter_name TEXT,
+                    invite_channel_id INTEGER,
+                    joined_at REAL NOT NULL,
+                    left_at REAL,
+                    join_count INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (guild_id, user_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_member_invites_inviter
+                    ON member_invites (guild_id, inviter_id);
                 CREATE INDEX IF NOT EXISTS idx_debates_guild_status
                     ON debates (guild_id, status);
                 CREATE INDEX IF NOT EXISTS idx_polls_closed_ends
@@ -2482,6 +2515,167 @@ class Database:
         async with self._lock:
             await self.conn.execute("DELETE FROM debate_timers WHERE id = ?", (timer_id,))
             await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Invite tracking
+    # ------------------------------------------------------------------
+
+    async def replace_invite_cache(
+        self, guild_id: int, invites: list[dict[str, Any]]
+    ) -> None:
+        """Replace the whole cached snapshot for a guild in one transaction."""
+        now = time.time()
+        async with self._lock:
+            await self.conn.execute("DELETE FROM invite_cache WHERE guild_id = ?", (guild_id,))
+            if invites:
+                await self.conn.executemany(
+                    """INSERT INTO invite_cache (
+                        guild_id, code, uses, inviter_id, inviter_name,
+                        channel_id, max_uses, expires_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    [
+                        (
+                            guild_id,
+                            inv["code"],
+                            int(inv.get("uses") or 0),
+                            inv.get("inviter_id"),
+                            inv.get("inviter_name"),
+                            inv.get("channel_id"),
+                            int(inv.get("max_uses") or 0),
+                            inv.get("expires_at"),
+                            now,
+                        )
+                        for inv in invites
+                    ],
+                )
+            await self.conn.commit()
+
+    async def get_invite_cache(self, guild_id: int) -> dict[str, dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT * FROM invite_cache WHERE guild_id = ?", (guild_id,)
+        )
+        return {row["code"]: dict(row) for row in await cur.fetchall()}
+
+    async def upsert_cached_invite(self, guild_id: int, invite: dict[str, Any]) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                """INSERT INTO invite_cache (
+                    guild_id, code, uses, inviter_id, inviter_name,
+                    channel_id, max_uses, expires_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, code) DO UPDATE SET
+                    uses = excluded.uses,
+                    inviter_id = excluded.inviter_id,
+                    inviter_name = excluded.inviter_name,
+                    channel_id = excluded.channel_id,
+                    max_uses = excluded.max_uses,
+                    expires_at = excluded.expires_at""",
+                (
+                    guild_id,
+                    invite["code"],
+                    int(invite.get("uses") or 0),
+                    invite.get("inviter_id"),
+                    invite.get("inviter_name"),
+                    invite.get("channel_id"),
+                    int(invite.get("max_uses") or 0),
+                    invite.get("expires_at"),
+                    time.time(),
+                ),
+            )
+            await self.conn.commit()
+
+    async def delete_cached_invite(self, guild_id: int, code: str) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "DELETE FROM invite_cache WHERE guild_id = ? AND code = ?", (guild_id, code)
+            )
+            await self.conn.commit()
+
+    async def record_member_invite(
+        self,
+        *,
+        guild_id: int,
+        user_id: int,
+        source: str,
+        invite_code: str | None = None,
+        inviter_id: int | None = None,
+        inviter_name: str | None = None,
+        invite_channel_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Store how a member joined. Returns the stored row.
+
+        A rejoin increments ``join_count`` and clears ``left_at``. The original
+        attribution is overwritten, because the new invite is how they got in
+        this time.
+        """
+        now = time.time()
+        async with self._lock:
+            cur = await self.conn.execute(
+                "SELECT join_count FROM member_invites WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            row = await cur.fetchone()
+            join_count = (int(row["join_count"]) + 1) if row else 1
+            await self.conn.execute(
+                """INSERT INTO member_invites (
+                    guild_id, user_id, source, invite_code, inviter_id, inviter_name,
+                    invite_channel_id, joined_at, left_at, join_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                    source = excluded.source,
+                    invite_code = excluded.invite_code,
+                    inviter_id = excluded.inviter_id,
+                    inviter_name = excluded.inviter_name,
+                    invite_channel_id = excluded.invite_channel_id,
+                    joined_at = excluded.joined_at,
+                    left_at = NULL,
+                    join_count = excluded.join_count""",
+                (
+                    guild_id, user_id, source, invite_code, inviter_id, inviter_name,
+                    invite_channel_id, now, join_count,
+                ),
+            )
+            await self.conn.commit()
+        return {
+            "guild_id": guild_id, "user_id": user_id, "source": source,
+            "invite_code": invite_code, "inviter_id": inviter_id,
+            "inviter_name": inviter_name, "invite_channel_id": invite_channel_id,
+            "joined_at": now, "left_at": None, "join_count": join_count,
+        }
+
+    async def get_member_invite(self, guild_id: int, user_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM member_invites WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def mark_member_left(self, guild_id: int, user_id: int) -> dict[str, Any] | None:
+        """Stamp the departure and return the stored invite attribution."""
+        record = await self.get_member_invite(guild_id, user_id)
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE member_invites SET left_at = ? WHERE guild_id = ? AND user_id = ?",
+                (time.time(), guild_id, user_id),
+            )
+            await self.conn.commit()
+        return record
+
+    async def count_invites_by(self, guild_id: int, inviter_id: int) -> dict[str, int]:
+        """How many members this person brought in, and how many are still here."""
+        cur = await self.conn.execute(
+            """SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN left_at IS NULL THEN 1 ELSE 0 END) AS still_here
+            FROM member_invites
+            WHERE guild_id = ? AND inviter_id = ?""",
+            (guild_id, inviter_id),
+        )
+        row = await cur.fetchone()
+        total = int(row["total"] or 0)
+        still = int(row["still_here"] or 0)
+        return {"total": total, "still_here": still, "left": total - still}
 
     async def mark_timer_warned(self, timer_id: int, threshold: int) -> None:
         """Flag a timer's 30s/10s warning as sent so it is announced only once."""
