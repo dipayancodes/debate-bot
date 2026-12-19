@@ -41,6 +41,7 @@ from utils.news_feeds import (
     collect_pool,
     collect_topic,
     distribute,
+    rank_stories,
     hydrate_bodies,
     topic_weight,
 )
@@ -216,7 +217,7 @@ class NewsCog(commands.Cog):
                      len(pool), len(buckets))
 
             for spec in TOPICS:
-                stories = list(buckets.get(spec.key, []))[:per_topic]
+                stories = rank_stories(buckets.get(spec.key, []))[:per_topic]
                 if len(stories) < per_topic:
                     # Thin bucket: search specifically for this topic. Normal
                     # for history, philosophy and religion, which no section
@@ -448,19 +449,32 @@ class NewsCog(commands.Cog):
     async def news_sources(self, interaction: discord.Interaction) -> None:
         """Verify every feed from where the bot actually runs."""
         await interaction.response.defer(ephemeral=True, thinking=True)
-        from utils.news_feeds import BBC_FEEDS, fetch_bbc_section, fetch_via_google_news
+        from utils.news_feeds import (
+            BBC_FEEDS, NEWS_REGIONS, fetch_bbc_section, fetch_regional_top,
+            filter_trusted,
+        )
+        from utils.news_sources import TRUSTED_SOURCES, region_counts
 
         lines: list[str] = []
+        pool: list[NewsStory] = []
         async with aiohttp.ClientSession() as session:
+            for gl, hl in NEWS_REGIONS:
+                got = await fetch_regional_top(session, gl, hl)
+                kept = filter_trusted(got)
+                pool.extend(kept)
+                lines.append(f"{'OK  ' if got else 'FAIL'} {gl} edition: "
+                             f"{len(got)} items, {len(kept)} from vetted outlets")
             for section in BBC_FEEDS:
                 got = await fetch_bbc_section(session, section)
-                lines.append(f"{'OK  ' if got else 'FAIL'} BBC {section}: {len(got)} items")
-            for site, label in (("cnn.com", "CNN"), ("apnews.com", "AP"),
-                                ("reuters.com", "Reuters"),
-                                ("aljazeera.com", "Al Jazeera")):
-                got = await fetch_via_google_news(session, "news", site=site)
-                lines.append(f"{'OK  ' if got else 'FAIL'} {label} via Google News: "
-                             f"{len(got)} items")
+                pool.extend(filter_trusted(got))
+                lines.append(f"{'OK  ' if got else 'FAIL'} BBC {section}: {len(got)}")
+
+        spread = region_counts([s.trust_url for s in pool])
+        lines.append("")
+        lines.append(f"allowlist: {len(set(TRUSTED_SOURCES))} outlets")
+        lines.append("coverage by region: " + ", ".join(
+            f"{k}={v}" for k, v in sorted(spread.items(), key=lambda kv: -kv[1])
+        ))
         body = "\n".join(lines)
         await interaction.followup.send(
             f"**Feed check**\n```\n{body[:1800]}\n```", ephemeral=True

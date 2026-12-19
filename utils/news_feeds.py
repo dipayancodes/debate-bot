@@ -32,6 +32,7 @@ from xml.etree import ElementTree
 
 import aiohttp
 
+from utils.news_sources import is_trusted, source_name, source_tier
 from utils.web_search import (
     USER_AGENT,
     _clean_text,
@@ -74,6 +75,23 @@ class NewsStory:
     body: str = ""
     rewritten: str = ""
     extra_urls: list[str] = field(default_factory=list)
+    # A Google News link is a redirect, not a publisher. The feed's
+    # <source url> attribute names the real outlet, which is what the
+    # allowlist has to be checked against -- before any fetch.
+    publisher_url: str = ""
+
+    @property
+    def trust_url(self) -> str:
+        return self.publisher_url or self.url
+
+    @property
+    def outlet_count(self) -> int:
+        """How many trusted outlets carried this story.
+
+        The prominence signal: a story several independent newsrooms ran is a
+        major story, which is exactly what the digest is meant to surface.
+        """
+        return 1 + len(self.extra_urls)
 
     @property
     def age_hours(self) -> float:
@@ -375,6 +393,9 @@ def parse_feed(xml_text: str, *, default_source: str = "", limit: int = 25,
             or default_source
             or _domain(url)
         )
+        publisher_url = ""
+        if source_el is not None:
+            publisher_url = (source_el.get("url") or "").strip()
         summary = _clean_text(item.findtext("description"))
         # Google News descriptions are a list of related headlines wrapped in
         # HTML, never a summary of the story, so they are discarded.
@@ -387,6 +408,7 @@ def parse_feed(xml_text: str, *, default_source: str = "", limit: int = 25,
                 source=source,
                 summary=summary[:400],
                 published_at=_parse_pubdate(item.findtext("pubDate")),
+                publisher_url=publisher_url,
             )
         )
         if len(stories) >= limit:
@@ -417,7 +439,18 @@ def dedupe_stories(groups: list[list[NewsStory]]) -> list[NewsStory]:
             key = _title_key(story.title)
             if key and key in seen_titles:
                 existing = seen_titles[key]
-                if story.url not in existing.extra_urls and len(existing.extra_urls) < 2:
+                # Keep the more authoritative outlet as the primary citation
+                # and demote the other to an extra link, so a wire service is
+                # cited ahead of a paper that ran the same wire copy.
+                if source_tier(story.trust_url) < source_tier(existing.trust_url):
+                    existing.url, story.url = story.url, existing.url
+                    existing.publisher_url, story.publisher_url = (
+                        story.publisher_url, existing.publisher_url,
+                    )
+                    existing.source, story.source = story.source, existing.source
+                    if not existing.summary:
+                        existing.summary = story.summary
+                if story.url not in existing.extra_urls and len(existing.extra_urls) < 3:
                     existing.extra_urls.append(story.url)
                 seen_urls.add(story.url)
                 continue
@@ -426,6 +459,22 @@ def dedupe_stories(groups: list[list[NewsStory]]) -> list[NewsStory]:
                 seen_titles[key] = story
             merged.append(story)
     return merged
+
+
+def filter_trusted(stories: list[NewsStory]) -> list[NewsStory]:
+    """Drop anything not published by an outlet on the allowlist.
+
+    This is the only guard against fabricated stories: nothing reaches the
+    digest unless a vetted newsroom published it, so an invented domain cannot
+    get in however highly a search ranks it.
+    """
+    kept = []
+    for story in stories:
+        if not is_trusted(story.trust_url):
+            continue
+        story.source = source_name(story.trust_url, story.source)
+        kept.append(story)
+    return kept
 
 
 def filter_fresh(stories: list[NewsStory], *, max_age_hours: int = 24,
@@ -582,6 +631,31 @@ async def _get(session: aiohttp.ClientSession, url: str,
         return ""
 
 
+# Google News regional editions. One national broadcaster gives a national
+# digest, so the pool is drawn from several editions instead -- the user's own
+# region included -- and then filtered to the allowlist.
+NEWS_REGIONS: tuple[tuple[str, str], ...] = (
+    ("IN", "en-IN"),   # India
+    ("US", "en-US"),
+    ("GB", "en-GB"),
+    ("AU", "en-AU"),
+    ("CA", "en-CA"),
+    ("ZA", "en-ZA"),   # South Africa
+    ("SG", "en-SG"),   # Singapore, for Asia-Pacific coverage
+    ("IE", "en-IE"),
+)
+
+GOOGLE_NEWS_TOP = "https://news.google.com/rss"
+
+
+async def fetch_regional_top(session: aiohttp.ClientSession, gl: str,
+                             hl: str) -> list[NewsStory]:
+    """Top stories as one country's edition ranks them."""
+    xml = await _get(session, GOOGLE_NEWS_TOP,
+                     params={"hl": hl, "gl": gl, "ceid": f"{gl}:en"})
+    return parse_feed(xml, limit=30, strip_suffix=True)
+
+
 async def fetch_bbc_section(session: aiohttp.ClientSession, section: str) -> list[NewsStory]:
     url = BBC_FEEDS.get(section)
     if not url:
@@ -615,37 +689,45 @@ async def fetch_via_google_news(session: aiohttp.ClientSession, query: str, *,
 
 async def collect_pool(session: aiohttp.ClientSession, *, max_age_hours: int = 24,
                        exclude_urls: set[str] | None = None) -> list[NewsStory]:
-    """Fetch every source once into a single pool of fresh stories.
+    """Fetch the day's news worldwide, from vetted outlets only.
 
-    Collecting per topic meant fetching the same BBC section several times and,
-    worse, trusting the feed to decide the topic -- which is how general UK
-    news ended up filed as politics. One pool, classified afterwards, fixes
-    both: each story is filed where it scores highest, not where it arrived.
+    Three things happen here that did not when this pulled from one
+    broadcaster:
+
+    * **Breadth.** Several national editions of Google News are read, not just
+      one country's, so the pool is not all-UK or all-US. BBC's own section
+      feeds are still read directly because they are reliable and carry real
+      summaries, but they are now one source among many.
+    * **Trust.** Everything is filtered against the allowlist before it can be
+      considered. A story from a domain nobody vetted never enters the pool.
+    * **Prominence.** Duplicate reports of one story are merged rather than
+      discarded, so the number of independent outlets that ran it becomes the
+      signal for whether it is a major story.
     """
     exclude = exclude_urls or set()
     groups: list[list[NewsStory]] = []
 
+    for gl, hl in NEWS_REGIONS:
+        groups.append(await fetch_regional_top(session, gl, hl))
+
     for section in BBC_FEEDS:
         groups.append(await fetch_bbc_section(session, section))
 
-    # CNN carries the US angle BBC is thinner on.
-    groups.append(
-        await fetch_via_google_news(session, "news", site="cnn.com",
-                                    hours=max_age_hours, limit=25)
-    )
-
-    merged = filter_fresh(dedupe_stories(groups), max_age_hours=max_age_hours)
+    merged = dedupe_stories(groups)
+    merged = filter_trusted(merged)
+    merged = filter_fresh(merged, max_age_hours=max_age_hours)
     return [story for story in merged if story.url not in exclude]
 
 
 async def collect_topic(session: aiohttp.ClientSession, spec: TopicSpec, *,
                         max_age_hours: int = 24, want: int = 3,
                         exclude_urls: set[str] | None = None) -> list[NewsStory]:
-    """Targeted search for one topic, used to top up a thin bucket.
+    """Targeted worldwide search for one topic, to top up a thin bucket.
 
-    This is the path that carries history, philosophy and religion, which have
-    no section feed anywhere. Results are classified like everything else, so a
-    search for "ethics" that returns a football story still gets rejected.
+    This carries history, philosophy and religion, which no section feed
+    covers. Searches run across a few editions rather than one, and results
+    pass the same allowlist and the same classifier as everything else -- a
+    search for "ethics" that returns a football story is still rejected.
     """
     exclude = exclude_urls or set()
     groups: list[list[NewsStory]] = []
@@ -653,21 +735,34 @@ async def collect_topic(session: aiohttp.ClientSession, spec: TopicSpec, *,
     for section in spec.bbc_sections:
         groups.append(await fetch_bbc_section(session, section))
 
-    sites = ("cnn.com", "") if not spec.wide_only else ("", "apnews.com")
-    for site in sites:
-        groups.append(
-            await fetch_via_google_news(session, spec.query, site=site,
-                                        hours=max_age_hours)
+    for gl, hl in (("IN", "en-IN"), ("US", "en-US"), ("GB", "en-GB")):
+        xml = await _get(
+            session, GOOGLE_NEWS_RSS,
+            params={"q": f"when:{max_age_hours}h {spec.query}", "hl": hl,
+                    "gl": gl, "ceid": f"{gl}:en"},
         )
-        candidate = filter_fresh(dedupe_stories(groups), max_age_hours=max_age_hours)
-        candidate = [s for s in candidate
-                     if s.url not in exclude and matches_topic(s, spec)]
+        groups.append(parse_feed(xml, limit=20, strip_suffix=True))
+        candidate = filter_fresh(filter_trusted(dedupe_stories(groups)),
+                                 max_age_hours=max_age_hours)
+        candidate = [c for c in candidate
+                     if c.url not in exclude and matches_topic(c, spec)]
         if len(candidate) >= want:
-            return candidate[:want]
+            return rank_stories(candidate)[:want]
 
-    merged = filter_fresh(dedupe_stories(groups), max_age_hours=max_age_hours)
-    return [s for s in merged
-            if s.url not in exclude and matches_topic(s, spec)][:want]
+    merged = filter_fresh(filter_trusted(dedupe_stories(groups)),
+                          max_age_hours=max_age_hours)
+    keep = [c for c in merged if c.url not in exclude and matches_topic(c, spec)]
+    return rank_stories(keep)[:want]
+
+
+def rank_stories(stories: list[NewsStory]) -> list[NewsStory]:
+    """Major stories first.
+
+    How many independent trusted outlets ran a story is a far better measure
+    of importance than how recently it was filed, so outlet count leads and
+    recency breaks the tie.
+    """
+    return sorted(stories, key=lambda s: (s.outlet_count, -s.age_hours), reverse=True)
 
 
 async def hydrate_bodies(session: aiohttp.ClientSession, stories: list[NewsStory], *,
@@ -690,13 +785,15 @@ async def hydrate_bodies(session: aiohttp.ClientSession, stories: list[NewsStory
             story.source = story.source or _domain(story.url)
 
 
-def topic_weight(stories: list[NewsStory]) -> tuple[int, float]:
+def topic_weight(stories: list[NewsStory]) -> tuple[int, int, float]:
     """Rank topics so the digest opens with the day's strongest section.
 
-    Sorting is by how many fresh stories a topic has, then by how recent its
-    newest story is -- a busy, breaking topic leads; a quiet one sinks.
+    Leading measure is the most-covered story in the topic: a section holding
+    a story that eight newsrooms ran outranks one holding four stories nobody
+    else picked up. Story count and recency break ties.
     """
     if not stories:
-        return (0, 0.0)
+        return (0, 0, 0.0)
+    top_coverage = max(s.outlet_count for s in stories)
     newest = min(s.age_hours for s in stories)
-    return (len(stories), -newest)
+    return (top_coverage, len(stories), -newest)

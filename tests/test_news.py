@@ -131,7 +131,15 @@ def test_busiest_freshest_topic_leads_the_digest() -> None:
     busy = [_story(f"S{i}", f"https://a/{i}", hours=1) for i in range(4)]
     quiet = [_story("Only one", "https://b/1", hours=10)]
     assert topic_weight(busy) > topic_weight(quiet)
-    assert topic_weight([]) == (0, 0.0)
+    assert topic_weight([]) == (0, 0, 0.0)
+
+
+def test_the_most_covered_story_decides_which_topic_leads() -> None:
+    """A story eight newsrooms ran outranks four nobody else picked up."""
+    big = _story("Covered everywhere", "https://a/1", hours=3)
+    big.extra_urls = ["https://b/1", "https://c/1", "https://d/1"]
+    many_small = [_story(f"S{i}", f"https://e/{i}", hours=1) for i in range(4)]
+    assert topic_weight([big]) > topic_weight(many_small)
 
 
 def test_recency_breaks_a_tie_on_story_count() -> None:
@@ -560,3 +568,152 @@ def test_plurals_match_their_singular_term() -> None:
                      "The excavation revealed ancient mosaics.") == "history"
     assert _classify("Universities warn over tuition fees",
                      "Students and teachers protested.") == "education"
+
+
+# --------------------------------------------------------------------------
+# Trust and prominence
+#
+# Sourcing from one broadcaster gave a national digest and a single point of
+# failure. The pool is now drawn worldwide and filtered against an allowlist,
+# which is the only guard that actually works: there is no finite list of
+# unreliable sites, so anything built on exclusion leaks.
+# --------------------------------------------------------------------------
+
+from utils.news_feeds import filter_trusted, rank_stories  # noqa: E402
+from utils.news_sources import (  # noqa: E402
+    TRUSTED_REGIONS,
+    TRUSTED_SOURCES,
+    is_trusted,
+    region_counts,
+    source_name,
+    source_region,
+    source_tier,
+)
+
+
+def _sourced(title: str, url: str, publisher: str, *, hours: int = 2) -> NewsStory:
+    story = NewsStory(title=title, url=url, source="", publisher_url=publisher,
+                      published_at=NOW - timedelta(hours=hours))
+    story.rewritten = "Body."
+    return story
+
+
+@pytest.mark.parametrize("url", [
+    "https://www.bbc.co.uk/news/articles/abc",
+    "https://edition.cnn.com/2026/12/19/story",
+    "https://www.thehindu.com/news/national/story",
+    "https://www3.nhk.or.jp/nhkworld/en/news/story",
+    "https://www.dw.com/en/story/a-123",
+    "https://apnews.com/article/story",
+    "https://www.reuters.com/world/story",
+    "https://www.aljazeera.com/news/2026/story",
+    "https://www.abc.net.au/news/story",
+    "https://www.cbc.ca/news/story",
+])
+def test_vetted_outlets_are_allowed(url: str) -> None:
+    assert is_trusted(url)
+    assert source_name(url)
+
+
+@pytest.mark.parametrize("url", [
+    "https://totally-fake-news-daily.example/story",
+    "https://somerandomblog.wordpress.com/post",
+    "https://news.google.com/rss/articles/xyz",
+    "https://content-farm.biz/article/1",
+    "https://bbc-news-live.example/fake",
+])
+def test_untrusted_and_lookalike_domains_are_blocked(url: str) -> None:
+    """A fabricated story on an invented domain must never reach the digest."""
+    assert not is_trusted(url)
+
+
+def test_a_lookalike_domain_does_not_inherit_trust() -> None:
+    """Subdomain matching must not let 'bbc.co.uk.evil.example' through."""
+    assert is_trusted("https://news.bbc.co.uk/story")
+    assert not is_trusted("https://bbc.co.uk.evil.example/story")
+
+
+def test_filter_trusted_drops_unvetted_stories_and_names_the_publisher() -> None:
+    pool = [
+        _sourced("Real story", "https://news.google.com/rss/a1", "https://www.reuters.com"),
+        _sourced("Fake story", "https://news.google.com/rss/a2", "https://fake.example"),
+    ]
+    kept = filter_trusted(pool)
+    assert len(kept) == 1
+    assert kept[0].source == "Reuters"
+
+
+def test_a_google_news_link_is_judged_by_its_publisher_not_the_redirect() -> None:
+    """Every Google News link is news.google.com until fetched, so the
+    allowlist has to read the feed's <source url> instead."""
+    story = _sourced("Story", "https://news.google.com/rss/articles/x",
+                     "https://www.thehindu.com")
+    assert story.trust_url == "https://www.thehindu.com"
+    assert filter_trusted([story])
+
+
+def test_feed_parsing_captures_the_publisher_url() -> None:
+    xml = f"""<?xml version="1.0"?><rss version="2.0"><channel>
+    <item><title>Story - Reuters</title>
+    <link>https://news.google.com/rss/articles/abc</link>
+    <source url="https://www.reuters.com">Reuters</source>
+    <pubDate>{_rfc(NOW - timedelta(hours=1))}</pubDate></item>
+    </channel></rss>"""
+    story = parse_feed(xml, strip_suffix=True)[0]
+    assert story.publisher_url == "https://www.reuters.com"
+    assert is_trusted(story.trust_url)
+
+
+def test_outlet_count_measures_how_widely_a_story_was_covered() -> None:
+    story = _story("Big story", "https://bbc/1")
+    assert story.outlet_count == 1
+    story.extra_urls = ["https://cnn/1", "https://reuters/1"]
+    assert story.outlet_count == 3
+
+
+def test_widely_covered_stories_rank_above_recent_ones() -> None:
+    """Coverage beats recency: that is what makes a story major."""
+    widely = _story("Covered everywhere", "https://a/1", hours=8)
+    widely.extra_urls = ["https://b/1", "https://c/1"]
+    recent = _story("Just filed, nobody else has it", "https://d/1", hours=1)
+    assert rank_stories([recent, widely])[0].title == "Covered everywhere"
+
+
+def test_the_more_authoritative_outlet_is_cited_first() -> None:
+    """Wire services outrank papers that ran the same wire copy."""
+    paper = _sourced("UN votes on mandate", "https://news.google.com/a1",
+                     "https://www.ndtv.com")
+    wire = _sourced("UN votes on mandate", "https://news.google.com/a2",
+                    "https://www.reuters.com")
+    merged = filter_trusted(dedupe_stories([[paper], [wire]]))
+    assert len(merged) == 1
+    assert merged[0].source == "Reuters"
+    assert merged[0].outlet_count == 2
+
+
+def test_the_allowlist_spans_more_than_the_anglosphere() -> None:
+    """Pulling from one national broadcaster is what made this UK-heavy."""
+    for region in ("india", "asia", "africa", "mideast", "europe",
+                   "americas", "oceania"):
+        assert region in TRUSTED_REGIONS, region
+    assert len(set(TRUSTED_SOURCES)) >= 80
+
+
+def test_region_counts_can_detect_a_one_country_digest() -> None:
+    urls = ["https://www.bbc.co.uk/a", "https://www.thehindu.com/b",
+            "https://www.aljazeera.com/c", "https://apnews.com/d"]
+    counts = region_counts(urls)
+    assert counts["uk"] == 1 and counts["india"] == 1
+    assert counts["mideast"] == 1 and counts["global"] == 1
+
+
+def test_wire_services_are_the_top_tier() -> None:
+    assert source_tier("https://www.reuters.com/x") == 1
+    assert source_tier("https://apnews.com/x") == 1
+    assert source_tier("https://fake.example/x") > 3
+
+
+def test_region_is_reported_for_display() -> None:
+    assert source_region("https://www.thehindu.com/x") == "india"
+    assert source_region("https://www.abc.net.au/x") == "oceania"
+    assert source_region("https://unknown.example/x") == "unknown"
