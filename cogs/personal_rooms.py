@@ -93,15 +93,15 @@ class RoomPanelView(discord.ui.View):
             return False
         return True
 
-    @discord.ui.button(label="Rename", style=discord.ButtonStyle.primary, custom_id="personal-room:rename", row=0)
+    @discord.ui.button(label="Rename", emoji="\U0001f4dd", style=discord.ButtonStyle.primary, custom_id="personal-room:rename", row=0)
     async def rename(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         await interaction.response.send_modal(RenameRoomModal(self.cog, self.channel_id))
 
-    @discord.ui.button(label="Room Limit", style=discord.ButtonStyle.secondary, custom_id="personal-room:limit", row=0)
+    @discord.ui.button(label="Room Limit", emoji="\U0001f465", style=discord.ButtonStyle.secondary, custom_id="personal-room:limit", row=0)
     async def limit(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         await interaction.response.send_modal(RoomLimitModal(self.cog, self.channel_id))
 
-    @discord.ui.button(label="Lock / Unlock", style=discord.ButtonStyle.secondary, custom_id="personal-room:lock", row=0)
+    @discord.ui.button(label="Lock / Unlock", emoji="\U0001f512", style=discord.ButtonStyle.secondary, custom_id="personal-room:lock", row=0)
     async def lock(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         await interaction.response.defer(ephemeral=True)
         try:
@@ -116,12 +116,12 @@ class RoomPanelView(discord.ui.View):
         else:
             await interaction.followup.send("Could not update this room right now.", ephemeral=True)
 
-    @discord.ui.button(label="Trust", style=discord.ButtonStyle.success, custom_id="personal-room:trust", row=1)
+    @discord.ui.button(label="Trust", emoji="\u2705", style=discord.ButtonStyle.success, custom_id="personal-room:trust", row=1)
     async def trust(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         view = TrustMemberView(self.cog, self.channel_id)
         await interaction.response.send_message("Choose a member to trust in this room:", view=view, ephemeral=True)
 
-    @discord.ui.button(label="Untrust", style=discord.ButtonStyle.secondary, custom_id="personal-room:untrust", row=1)
+    @discord.ui.button(label="Untrust", emoji="\u21a9\ufe0f", style=discord.ButtonStyle.secondary, custom_id="personal-room:untrust", row=1)
     async def untrust(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         room = await self.cog.bot.db.get_voice_room(channel_id=self.channel_id)
         trusted = _ids(room or {}, "trusted_ids_json")
@@ -131,13 +131,13 @@ class RoomPanelView(discord.ui.View):
         view = UntrustMemberView(self.cog, self.channel_id, trusted)
         await interaction.response.send_message("Choose a member to untrust:", view=view, ephemeral=True)
 
-    @discord.ui.button(label="Mod", style=discord.ButtonStyle.danger, custom_id="personal-room:mod", row=1)
+    @discord.ui.button(label="Mod", emoji="\U0001f6e1\ufe0f", style=discord.ButtonStyle.danger, custom_id="personal-room:mod", row=1)
     async def mod(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         await interaction.response.send_message(
             "Choose a room action:", view=RoomModActionView(self.cog, self.channel_id), ephemeral=True
         )
 
-    @discord.ui.button(label="Room Log", style=discord.ButtonStyle.secondary, custom_id="personal-room:log", row=1)
+    @discord.ui.button(label="Room Log", emoji="\U0001f4dc", style=discord.ButtonStyle.secondary, custom_id="personal-room:log", row=1)
     async def room_log(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         await self.cog.send_room_log(interaction, self.channel_id)
 
@@ -573,17 +573,43 @@ class PersonalRoomsCog(commands.Cog):
         banned = _ids(room, "banned_ids_json")
         owner_status = "In room" if owner and owner.voice and owner.voice.channel == channel else "Away"
         created = discord.utils.format_dt(datetime.fromtimestamp(created_at, timezone.utc), style="R")
-        embed = make_embed(title="Voice Control Panel", color=Colors.PRIMARY)
-        embed.add_field(name="Room", value=channel.name, inline=True)
-        embed.add_field(name="Owner", value=owner.mention if owner else f"`{room['owner_id']}`", inline=True)
-        embed.add_field(name="Voice Status", value=owner_status, inline=True)
-        embed.add_field(name="Members", value=f"{len(channel.members)} / {limit or 'Unlimited'}", inline=True)
-        embed.add_field(name="Region", value=channel.rtc_region or "Automatic", inline=True)
-        embed.add_field(name="Bitrate", value=f"{channel.bitrate // 1000} kbps", inline=True)
-        embed.add_field(name="Access", value="Locked" if room.get("locked") else "Unlocked", inline=True)
-        embed.add_field(name="Trusted", value=str(len(trusted)), inline=True)
-        embed.add_field(name="Banned", value=str(len(banned)), inline=True)
-        embed.add_field(name="Created", value=created, inline=True)
+        locked = bool(room.get("locked"))
+        # Decoration only: the same ten fields carrying the same values, with
+        # glyphs and a crest thumbnail. Colour follows the lock state so the
+        # panel reads at a glance.
+        embed = make_embed(
+            title="\U0001f3a7\u2002Voice Control Panel",
+            color=Colors.DANGER if locked else Colors.PRIMARY,
+        )
+        if guild.icon:
+            embed.set_thumbnail(url=guild.icon.url)
+        embed.add_field(name="\U0001f3f7\ufe0f\u2002Room", value=f"**{channel.name}**", inline=True)
+        embed.add_field(
+            name="\U0001f451\u2002Owner",
+            value=owner.mention if owner else f"`{room['owner_id']}`",
+            inline=True,
+        )
+        embed.add_field(
+            name="\U0001f3a4\u2002Voice Status",
+            value=f"\U0001f7e2 {owner_status}" if owner_status == "In room" else f"\u26aa {owner_status}",
+            inline=True,
+        )
+        embed.add_field(
+            name="\U0001f465\u2002Members",
+            value=f"**{len(channel.members)}** / {limit or 'Unlimited'}",
+            inline=True,
+        )
+        embed.add_field(name="\U0001f30d\u2002Region", value=channel.rtc_region or "Automatic", inline=True)
+        embed.add_field(name="\U0001f4e1\u2002Bitrate", value=f"{channel.bitrate // 1000} kbps", inline=True)
+        embed.add_field(
+            name="\U0001f6aa\u2002Access",
+            value="\U0001f512 **Locked**" if locked else "\U0001f513 Unlocked",
+            inline=True,
+        )
+        embed.add_field(name="\u2705\u2002Trusted", value=str(len(trusted)), inline=True)
+        embed.add_field(name="\U0001f6ab\u2002Banned", value=str(len(banned)), inline=True)
+        embed.add_field(name="\U0001f556\u2002Created", value=created, inline=True)
+        embed.set_footer(text="Only the room owner can use these controls")
         return embed
 
     async def update_panel(self, guild: discord.Guild, channel_id: int) -> None:

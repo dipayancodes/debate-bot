@@ -30,6 +30,108 @@ LIGHT_TEXT = (248, 250, 253)
 EMERALD = (46, 204, 113)
 CRIMSON = (231, 76, 60)
 
+# Decorative accents drawn from the server crest (navy + ivory + brass).
+# These are deliberately separate from the text colours above: the existing
+# text colours are already contrast-checked against the light card, and a pale
+# gold would not be readable as body text. Gold is used only for rules,
+# emblems, brackets and edge accents -- never for text on a light surface.
+ACCENT_GOLD = (176, 141, 74)
+ACCENT_GOLD_SOFT = (212, 186, 130)
+IVORY = (245, 241, 230)
+NAVY_DEEP = (18, 35, 62)
+HAIRLINE = (240, 244, 249)
+
+_ASSET_DIR = Path(__file__).resolve().parent.parent / "assets"
+_CREST_CACHE: dict[tuple[str, int], Image.Image] = {}
+
+
+def _crest(height: int, *, ivory: bool = False) -> Image.Image | None:
+    """Load the server crest at a given height, cached per size.
+
+    Returns None when the asset is absent so cards still render on an install
+    that has not shipped it.
+    """
+    key = ("ivory" if ivory else "full", height)
+    hit = _CREST_CACHE.get(key)
+    if hit is not None:
+        return hit
+    path = _ASSET_DIR / ("crest_ivory.png" if ivory else "crest.png")
+    if not path.is_file():
+        return None
+    try:
+        with Image.open(path) as raw:
+            img = raw.convert("RGBA")
+        ratio = height / img.height
+        img = img.resize((max(1, round(img.width * ratio)), height), Image.Resampling.LANCZOS)
+    except Exception as exc:  # a broken asset must never break a card
+        log.debug("Crest could not be loaded: %s", exc)
+        return None
+    _CREST_CACHE[key] = img
+    return img
+
+
+def _paste_crest(canvas: Image.Image, box: tuple[int, int], height: int, *, ivory: bool = False,
+                 opacity: float = 1.0) -> int:
+    """Paste the crest and return the width used (0 if unavailable)."""
+    crest = _crest(height, ivory=ivory)
+    if crest is None:
+        return 0
+    if opacity < 1.0:
+        crest = crest.copy()
+        crest.putalpha(crest.getchannel("A").point(lambda a: int(a * opacity)))
+    canvas.paste(crest, box, crest)
+    return crest.width
+
+
+def _hairline_field(img: Image.Image, spacing: int = 26) -> None:
+    """Lay a faint diagonal hairline texture over the page background.
+
+    Drawn before the card body so it only shows in the margin, giving the
+    flat background a little depth without touching anything inside the card.
+    """
+    draw = ImageDraw.Draw(img)
+    w, h = img.size
+    for x in range(-h, w + h, spacing):
+        draw.line((x, 0, x + h, h), fill=HAIRLINE, width=1)
+
+
+def _gold_rule(draw: ImageDraw.ImageDraw, x0: int, x1: int, y: int, *, width: int = 2,
+               color: tuple[int, int, int] = ACCENT_GOLD) -> None:
+    """A single brass rule -- the strongest signal of the crest's palette."""
+    draw.rectangle((x0, y, x1, y + width - 1), fill=color)
+
+
+def _corner_brackets(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int], *,
+                     length: int = 26, width: int = 2,
+                     color: tuple[int, int, int] = ACCENT_GOLD) -> None:
+    """Brass corner brackets just inside the card edge."""
+    x0, y0, x1, y1 = box
+    for (cx, cy, dx, dy) in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
+        draw.line((cx, cy, cx + dx * length, cy), fill=color, width=width)
+        draw.line((cx, cy, cx, cy + dy * length), fill=color, width=width)
+
+
+def _fleuron(draw: ImageDraw.ImageDraw, cx: int, cy: int, *, reach: int = 54,
+             color: tuple[int, int, int] = ACCENT_GOLD) -> None:
+    """A small brass diamond flanked by tapering rules.
+
+    Used in place of a wordmark: it finishes the card without putting any
+    invented text on it.
+    """
+    draw.polygon([(cx, cy - 4), (cx + 4, cy), (cx, cy + 4), (cx - 4, cy)], fill=color)
+    for direction in (-1, 1):
+        start = cx + direction * 10
+        end = cx + direction * reach
+        draw.line((start, cy, end, cy), fill=color, width=1)
+        draw.ellipse(
+            (end + direction * 3 - 2, cy - 2, end + direction * 3 + 2, cy + 2), fill=color
+        )
+
+
+def _spaced(text: str, gap: str = "\u2009") -> str:
+    """Letterspacing for small-caps labels, using thin spaces."""
+    return gap.join(text)
+
 class AvatarCache:
     """In-memory LRU+TTL cache for user avatar bytes."""
 
@@ -81,12 +183,25 @@ async def fetch_avatar_bytes(url: str | None) -> bytes | None:
     return None
 
 
-def _load_font(size: int, *, bold: bool = False, font_path: str = "", bold_path: str = "") -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+def _load_font(size: int, *, bold: bool = False, font_path: str = "", bold_path: str = "",
+               serif: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = []
     if bold and bold_path:
         candidates.append(bold_path)
     if font_path:
         candidates.append(font_path)
+    if serif:
+        # A serif face for card titles only, to match the crest's academic
+        # feel. Falls through to the sans stack wherever it is unavailable.
+        candidates.extend(
+            [
+                "C:/Windows/Fonts/georgiab.ttf" if bold else "C:/Windows/Fonts/georgia.ttf",
+                "C:/Windows/Fonts/timesbd.ttf" if bold else "C:/Windows/Fonts/times.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
+                if bold
+                else "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+            ]
+        )
     if bold:
         candidates.extend(
             [
@@ -153,15 +268,18 @@ def render_profile_card_sync(
     """Render a progression profile card with debate-message progress and match stats."""
     img = Image.new("RGB", (960, 560), BG_DARK)
     draw = ImageDraw.Draw(img)
-    f_title = _load_font(30, bold=True, font_path=font_path, bold_path=bold_path)
+    f_title = _load_font(30, bold=True, font_path=font_path, bold_path=bold_path, serif=True)
     f_sub = _load_font(18, bold=True, font_path=font_path, bold_path=bold_path)
     f_body = _load_font(16, font_path=font_path, bold_path=bold_path)
     f_sm = _load_font(13, bold=True, font_path=font_path, bold_path=bold_path)
     f_stat = _load_font(26, bold=True, font_path=font_path, bold_path=bold_path)
 
+    _hairline_field(img)
     draw.rounded_rectangle((20, 20, 940, 540), radius=18, fill=CARD_BG, outline=BORDER_NAVY, width=2)
     draw.rounded_rectangle((21, 21, 939, 164), radius=16, fill=NAVY)
     draw.rectangle((21, 136, 939, 164), fill=NAVY)
+    _gold_rule(draw, 21, 939, 165, width=3)
+    _paste_crest(img, (862, 40), 86, ivory=True, opacity=0.9)
     draw.ellipse((40, 36, 164, 160), fill=LIGHT_TEXT)
     _paste_circular_avatar(img, avatar_bytes, (48, 44), 108, initials=username)
     draw.text((180, 44), username[:26], fill=LIGHT_TEXT, font=f_title)
@@ -198,6 +316,7 @@ def render_profile_card_sync(
         col_i, row_i = idx % 3, idx // 3
         tx0, ty0 = 48 + col_i * 292, 176 + row_i * 86
         draw.rounded_rectangle((tx0, ty0, tx0 + 276, ty0 + 74), radius=12, fill=CARD_INNER, outline=BORDER_NAVY)
+        draw.rectangle((tx0 + 2, ty0 + 14, tx0 + 4, ty0 + 60), fill=ACCENT_GOLD)
         draw.text((tx0 + 14, ty0 + 12), label, fill=GOLD, font=f_sm)
         draw.text((tx0 + 14, ty0 + 36), value, fill=color, font=f_stat if len(value) <= 10 else f_sub)
 
@@ -217,6 +336,9 @@ def render_profile_card_sync(
         draw.text((524, 474), f"{max(0, next_rank_count - debate_messages):,} to {next_rank_name}", fill=TEXT_WHITE, font=f_sub)
     else:
         draw.text((524, 474), "Highest progression rank", fill=TEXT_WHITE, font=f_sub)
+
+    _corner_brackets(draw, (32, 176, 928, 528))
+    _fleuron(draw, 480, 528)
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -241,19 +363,29 @@ def render_leaderboard_card_sync(
     f_row = _load_font(18, bold=True, font_path=font_path, bold_path=bold_path)
     f_sm = _load_font(15, font_path=font_path, bold_path=bold_path)
 
+    _hairline_field(img)
     draw.rounded_rectangle((20, 20, 940, 660), radius=18, fill=CARD_BG, outline=BORDER_NAVY, width=2)
     draw.rounded_rectangle((21, 21, 939, 82), radius=16, fill=NAVY)
     draw.rectangle((21, 58, 939, 82), fill=NAVY)
-    draw.text((46, 38), title, fill=LIGHT_TEXT, font=f_title)
+    _gold_rule(draw, 21, 939, 83, width=3)
+    crest_w = _paste_crest(img, (44, 28), 48, ivory=True, opacity=0.95)
+    draw.text((44 + crest_w + 16, 38), title, fill=LIGHT_TEXT, font=f_title)
     draw.text((820, 46), f"Page {page + 1}/{total_pages}", fill=LIGHT_TEXT, font=f_sm)
 
     for idx, entry in enumerate(entries[:10]):
         y0 = 88 + idx * 54
-        fill = CARD_INNER if idx % 2 == 0 else (24, 38, 70)
+        # Zebra striping stays within the light palette. This previously
+        # alternated to a dark navy left over from the old dark theme, which
+        # made every second row dark-on-dark and effectively unreadable.
+        fill = CARD_INNER if idx % 2 == 0 else CARD_BG
         draw.rounded_rectangle((42, y0, 918, y0 + 46), radius=10, fill=fill, outline=BORDER_NAVY)
 
         rank_num = entry["rank"]
         rank_col = GOLD_BRIGHT if rank_num <= 3 else TEXT_MUTED
+        if rank_num <= 3:
+            # Brass edge on the podium rows, deepening toward first place.
+            shade = (ACCENT_GOLD, ACCENT_GOLD_SOFT, (196, 176, 142))[rank_num - 1]
+            draw.rectangle((42, y0 + 6, 45, y0 + 40), fill=shade)
         draw.text((60, y0 + 13), f"#{rank_num}", fill=rank_col, font=f_row)
         _paste_circular_avatar(img, entry.get("avatar_bytes"), (110, y0 + 5), 36, initials=entry["name"])
         draw.text((160, y0 + 13), entry["name"][:24], fill=TEXT_WHITE, font=f_row)
@@ -291,13 +423,17 @@ def render_head_to_head_card_sync(
     """Render a 920x420 Head-to-Head comparison PNG card."""
     img = Image.new("RGB", (920, 420), BG_DARK)
     draw = ImageDraw.Draw(img)
-    f_title = _load_font(26, bold=True, font_path=font_path, bold_path=bold_path)
+    f_title = _load_font(26, bold=True, font_path=font_path, bold_path=bold_path, serif=True)
     f_big = _load_font(34, bold=True, font_path=font_path, bold_path=bold_path)
     f_sub = _load_font(17, font_path=font_path, bold_path=bold_path)
 
+    _hairline_field(img)
     draw.rounded_rectangle((20, 20, 900, 400), radius=18, fill=CARD_BG, outline=BORDER_NAVY, width=2)
     draw.rounded_rectangle((21, 21, 899, 82), radius=16, fill=NAVY)
     draw.rectangle((21, 58, 899, 82), fill=NAVY)
+    _gold_rule(draw, 21, 899, 83, width=3)
+    _paste_crest(img, (36, 28), 48, ivory=True, opacity=0.95)
+    _paste_crest(img, (838, 28), 48, ivory=True, opacity=0.95)
     draw.text((460, 44), "HEAD-TO-HEAD COMPARISON", fill=LIGHT_TEXT, font=f_title, anchor="mm")
 
     _paste_circular_avatar(img, avatar_a, (80, 90), 110, initials=name_a)
@@ -316,6 +452,9 @@ def render_head_to_head_card_sync(
     if progress_b > 0:
         draw.rounded_rectangle((698, 294, 698 + max(8, int(174 * min(1, progress_b))), 306), radius=6, fill=(83, 137, 194))
 
+    # Brass centre line separating the two sides, broken around the score.
+    draw.line((460, 196, 460, 316), fill=ACCENT_GOLD_SOFT, width=1)
+    draw.ellipse((456, 252, 464, 260), fill=ACCENT_GOLD)
     draw.text((460, 155), f"{h2h['a_wins']}  —  {h2h['b_wins']}", fill=TEXT_WHITE, font=f_big, anchor="mm")
     draw.text(
         (460, 200),
@@ -356,9 +495,12 @@ def render_simple_summary_card_sync(
     f_sub = _load_font(16, font_path=font_path, bold_path=bold_path)
     f_row = _load_font(17, bold=True, font_path=font_path, bold_path=bold_path)
 
+    _hairline_field(img)
     draw.rounded_rectangle((20, 20, 900, height - 20), radius=18, fill=CARD_BG, outline=BORDER_NAVY, width=2)
     draw.rounded_rectangle((21, 21, 899, 104), radius=16, fill=NAVY)
     draw.rectangle((21, 78, 899, 104), fill=NAVY)
+    _gold_rule(draw, 21, 899, 105, width=3)
+    _paste_crest(img, (824, 26), 60, ivory=True, opacity=0.9)
     draw.text((46, 40), title, fill=LIGHT_TEXT, font=f_title)
     draw.text((46, 74), subtitle, fill=(220, 231, 243), font=f_sub)
 
