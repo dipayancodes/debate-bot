@@ -196,7 +196,7 @@ class Config:
     news_channel_id: int | None = None
     news_role_id: int | None = None
     news_hour_utc: int = 0
-    news_stories_per_topic: int = 4
+    news_stories_per_topic: int = 3
     news_max_age_hours: int = 24
     news_dedupe_days: int = 7
     welcome_channel_id: int | None = None
@@ -491,7 +491,7 @@ def load_config(env_file: str | Path | None = None) -> Config:
         news_role_id=_parse_opt_int(os.getenv("NEWS_ROLE_ID"), "NEWS_ROLE_ID"),
         news_hour_utc=_parse_int(os.getenv("NEWS_HOUR_UTC"), 0, "NEWS_HOUR_UTC"),
         news_stories_per_topic=_parse_int(
-            os.getenv("NEWS_STORIES_PER_TOPIC"), 4, "NEWS_STORIES_PER_TOPIC"
+            os.getenv("NEWS_STORIES_PER_TOPIC"), 3, "NEWS_STORIES_PER_TOPIC"
         ),
         news_max_age_hours=_parse_int(
             os.getenv("NEWS_MAX_AGE_HOURS"), 24, "NEWS_MAX_AGE_HOURS"

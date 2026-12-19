@@ -83,40 +83,62 @@ def _story_block(story: NewsStory, body: str) -> str:
     return f"## {story.title}\n{body}\n{links}\n\n"
 
 
+def render_topic_messages(spec: TopicSpec, stories: list[NewsStory], *,
+                          budget: int = TOPIC_BUDGET,
+                          max_messages: int = 2) -> list[tuple[str, list[NewsStory]]]:
+    """Render one topic as one message, or two when the explanations are long.
+
+    Bodies are full explanations rather than one-line summaries, so three of
+    them no longer fit in a single 2,000-character message. Continuing into a
+    second message keeps both things the digest is for -- covering the day's
+    stories, and explaining each one properly -- instead of trading one away.
+
+    Returns ``(text, stories_included)`` pairs so only stories that actually
+    appear get recorded as posted; anything left over stays eligible tomorrow.
+    """
+    pending = [s for s in stories if (s.best_text or "").strip()]
+    if not pending:
+        return []
+
+    messages: list[tuple[str, list[NewsStory]]] = []
+    index = 0
+    while index < len(pending) and len(messages) < max_messages:
+        heading = f"# {spec.heading}\n\n" if not messages else f"# {spec.heading} (continued)\n\n"
+        out = heading
+        used: list[NewsStory] = []
+        while index < len(pending):
+            story = pending[index]
+            body = (story.best_text or "").strip()
+            block = _story_block(story, body)
+            if len(out) + len(block) > budget:
+                if used:
+                    break  # carry this story into the next message
+                # A single story that overflows an empty message is trimmed
+                # rather than dropped, cutting at a sentence end where possible.
+                room = budget - len(out) - len(_story_block(story, "")) - 1
+                if room < 120:
+                    index += 1
+                    break
+                trimmed = body[:room]
+                cut = max(trimmed.rfind(". "), trimmed.rfind("! "), trimmed.rfind("? "))
+                if cut > 100:
+                    trimmed = trimmed[: cut + 1]
+                block = _story_block(story, trimmed.rstrip())
+            out += block
+            used.append(story)
+            index += 1
+        if used:
+            messages.append((out.rstrip(), used))
+        elif not messages:
+            break
+    return messages
+
+
 def render_topic_message(spec: TopicSpec, stories: list[NewsStory], *,
                          budget: int = TOPIC_BUDGET) -> tuple[str, list[NewsStory]]:
-    """Render one topic, fitting as many stories as the budget allows.
-
-    Returns the message and the stories actually included, so only those get
-    recorded as posted -- a story trimmed for length should be eligible again
-    tomorrow rather than silently consumed.
-    """
-    head = f"# {spec.heading}\n\n"
-    out = head
-    used: list[NewsStory] = []
-    for story in stories:
-        body = (story.best_text or "").strip()
-        if not body:
-            continue
-        block = _story_block(story, body)
-        if len(out) + len(block) > budget:
-            if used:
-                break
-            # First story alone overflows: trim its body rather than drop the
-            # whole topic, cutting at a sentence end where possible.
-            room = budget - len(out) - len(_story_block(story, "")) - 1
-            if room < 120:
-                break
-            trimmed = body[:room]
-            cut = max(trimmed.rfind(". "), trimmed.rfind("! "), trimmed.rfind("? "))
-            if cut > 100:
-                trimmed = trimmed[: cut + 1]
-            block = _story_block(story, trimmed.rstrip())
-        out += block
-        used.append(story)
-    if not used:
-        return "", []
-    return out.rstrip(), used
+    """First message for a topic. Retained for callers that want just one."""
+    rendered = render_topic_messages(spec, stories, budget=budget, max_messages=1)
+    return rendered[0] if rendered else ("", [])
 
 
 class NewsCog(commands.Cog):
@@ -258,17 +280,17 @@ class NewsCog(commands.Cog):
 
             rendered: list[tuple[TopicSpec, str, list[NewsStory]]] = []
             for spec, stories in collected:
-                text, used = render_topic_message(spec, stories)
-                if text and used:
+                for text, used in render_topic_messages(spec, stories):
                     rendered.append((spec, text, used))
             if not rendered:
                 return {"topics": 0, "stories": 0}
 
             total_stories = sum(len(used) for _, _, used in rendered)
+            topic_count = len({spec.key for spec, _, _ in rendered})
             header = build_header(
                 self._role_mention(),
                 datetime.now(timezone.utc),
-                topic_count=len(rendered),
+                topic_count=topic_count,
                 story_count=total_stories,
             )
 
@@ -287,9 +309,9 @@ class NewsCog(commands.Cog):
                 await asyncio.sleep(1.2)
 
             await self.bot.db.record_posted_news(guild_id, posted)
-            log.info("News digest posted: %d topics, %d stories",
-                     len(rendered), total_stories)
-            return {"topics": len(rendered), "stories": total_stories}
+            log.info("News digest posted: %d topics, %d stories, %d messages",
+                     topic_count, total_stories, len(rendered) + 1)
+            return {"topics": topic_count, "stories": total_stories}
         finally:
             self._running = False
 
@@ -386,12 +408,14 @@ class NewsCog(commands.Cog):
             )
             return
         await self._rewrite(spec, stories)
-        text, _used = render_topic_message(spec, stories)
-        await interaction.followup.send(
-            text[:DISCORD_LIMIT] or "Nothing renderable.",
-            ephemeral=True,
-            suppress_embeds=True,
-        )
+        rendered = render_topic_messages(spec, stories)
+        if not rendered:
+            await interaction.followup.send("Nothing renderable.", ephemeral=True)
+            return
+        for text, _used in rendered:
+            await interaction.followup.send(
+                text[:DISCORD_LIMIT], ephemeral=True, suppress_embeds=True
+            )
 
     @news_group.command(
         name="sources",

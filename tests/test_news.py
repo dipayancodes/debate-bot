@@ -268,3 +268,91 @@ def test_each_topic_renders_a_valid_message(spec) -> None:
     assert text.startswith(f"# {spec.heading}")
     assert len(text) <= TOPIC_BUDGET
     assert len(used) == 3
+
+
+# --------------------------------------------------------------------------
+# Long explanations across two messages
+#
+# Bodies are full explanations rather than one-line summaries, so a topic's
+# stories do not always fit one 2,000-character message. Continuing into a
+# second message keeps coverage without shortening the explanations.
+# --------------------------------------------------------------------------
+
+from cogs.news import render_topic_messages  # noqa: E402
+
+LONG_BODY = (
+    "The United States Congress has voted to make the government's files public, "
+    "going against the president, who had tried to stop the law. In the American "
+    "system a president can refuse to approve a law, which is called a veto, but "
+    "Congress can cancel that refusal if a large enough majority votes to do so. "
+    "That is what happened this week. The law is now in force, so the documents "
+    "must be released within a set period."
+)
+
+
+def test_three_full_explanations_fit_one_message() -> None:
+    """The normal case: fuller bodies still fit without continuing."""
+    spec = TOPICS_BY_KEY["politics"]
+    stories = [_story(f"A reasonably long headline number {i}", f"https://bbc/{i}",
+                      text=LONG_BODY) for i in range(3)]
+    messages = render_topic_messages(spec, stories)
+    assert len(messages) == 1
+    assert len(messages[0][1]) == 3
+    assert len(messages[0][0]) <= DISCORD_LIMIT
+
+
+def test_a_topic_continues_rather_than_dropping_stories() -> None:
+    spec = TOPICS_BY_KEY["politics"]
+    stories = [_story(f"Headline number {i}", f"https://bbc/{i}",
+                      text=LONG_BODY * 2) for i in range(4)]
+    messages = render_topic_messages(spec, stories)
+    assert len(messages) > 1, "long stories should continue, not vanish"
+    for text, _used in messages:
+        assert len(text) <= DISCORD_LIMIT
+
+
+def test_continuation_messages_are_labelled() -> None:
+    spec = TOPICS_BY_KEY["politics"]
+    stories = [_story(f"Headline {i}", f"https://bbc/{i}", text=LONG_BODY * 2)
+               for i in range(4)]
+    messages = render_topic_messages(spec, stories)
+    assert messages[0][0].startswith(f"# {spec.heading}\n")
+    assert "(continued)" not in messages[0][0]
+    for text, _ in messages[1:]:
+        assert text.startswith(f"# {spec.heading} (continued)")
+
+
+def test_no_story_appears_in_two_messages() -> None:
+    spec = TOPICS_BY_KEY["politics"]
+    stories = [_story(f"Headline {i}", f"https://bbc/{i}", text=LONG_BODY * 2)
+               for i in range(4)]
+    messages = render_topic_messages(spec, stories)
+    urls = [s.url for _, used in messages for s in used]
+    assert len(urls) == len(set(urls))
+
+
+def test_continuation_is_capped_so_one_topic_cannot_flood_the_channel() -> None:
+    spec = TOPICS_BY_KEY["politics"]
+    stories = [_story(f"Headline {i}", f"https://bbc/{i}", text=LONG_BODY * 2)
+               for i in range(30)]
+    messages = render_topic_messages(spec, stories)
+    assert len(messages) <= 2
+
+
+def test_only_rendered_stories_are_returned_for_recording() -> None:
+    """Stories pushed past the cap must stay eligible for tomorrow."""
+    spec = TOPICS_BY_KEY["politics"]
+    stories = [_story(f"Headline {i}", f"https://bbc/{i}", text=LONG_BODY * 2)
+               for i in range(30)]
+    messages = render_topic_messages(spec, stories)
+    recorded = {s.url for _, used in messages for s in used}
+    assert len(recorded) < len(stories)
+
+
+def test_single_message_wrapper_still_returns_the_first() -> None:
+    spec = TOPICS_BY_KEY["politics"]
+    stories = [_story(f"Headline {i}", f"https://bbc/{i}", text=LONG_BODY)
+               for i in range(3)]
+    text, used = render_topic_message(spec, stories)
+    first_text, first_used = render_topic_messages(spec, stories)[0]
+    assert text == first_text and used == first_used
