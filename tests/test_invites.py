@@ -251,3 +251,127 @@ async def test_notice_is_posted_without_embeds(db: Database) -> None:
     assert kwargs["suppress_embeds"] is True
     assert "embed" not in kwargs and "embeds" not in kwargs
     assert kwargs["allowed_mentions"].everyone is False
+
+
+# --------------------------------------------------------------------------
+# Log-channel diagnosis
+#
+# _log_channel returns None for several distinct reasons. Collapsing them into
+# one message made a configured-but-invisible channel report itself as an unset
+# environment variable, so each cause is asserted separately here.
+# --------------------------------------------------------------------------
+
+def _diag_cog(
+    channel_id: int | None,
+    *,
+    cached=None,
+    thread=None,
+    fetch_exc: Exception | None = None,
+    fetched=None,
+) -> tuple[InvitesCog, MagicMock]:
+    bot = MagicMock()
+    bot.config = Config(token="dummy", invite_log_channel_id=channel_id)
+    bot.fetch_channel = AsyncMock(side_effect=fetch_exc, return_value=fetched)
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = 1
+    guild.name = "Debate"
+    guild.me = MagicMock()
+    guild.get_channel.return_value = cached
+    guild.get_thread.return_value = thread
+    return InvitesCog(bot), guild
+
+
+def _text_channel(view: bool = True, send: bool = True) -> MagicMock:
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.mention = "<#1583735106722598992>"
+    channel.permissions_for.return_value = MagicMock(view_channel=view, send_messages=send)
+    return channel
+
+
+@pytest.mark.asyncio
+async def test_unset_env_var_says_so_and_mentions_restarting() -> None:
+    cog, guild = _diag_cog(None)
+    usable, message = await cog.describe_log_channel(guild)
+    assert usable is False
+    assert "INVITE_LOG_CHANNEL_ID" in message and "restart" in message
+
+
+@pytest.mark.asyncio
+async def test_working_channel_reports_usable() -> None:
+    cog, guild = _diag_cog(1583735106722598992, cached=_text_channel())
+    usable, message = await cog.describe_log_channel(guild)
+    assert usable is True
+    assert message == "<#1583735106722598992>"
+
+
+@pytest.mark.asyncio
+async def test_invisible_channel_is_not_blamed_on_the_env_var() -> None:
+    """The regression: a 403 must not be reported as an unset variable."""
+    cog, guild = _diag_cog(
+        1583735106722598992,
+        fetch_exc=discord.Forbidden(MagicMock(status=403), "no access"),
+    )
+    usable, message = await cog.describe_log_channel(guild)
+    assert usable is False
+    assert "cannot see it" in message
+    assert "View Channel" in message
+    assert "is not set" not in message
+
+
+@pytest.mark.asyncio
+async def test_nonexistent_channel_points_at_the_id() -> None:
+    cog, guild = _diag_cog(
+        999, fetch_exc=discord.NotFound(MagicMock(status=404), "nope")
+    )
+    usable, message = await cog.describe_log_channel(guild)
+    assert usable is False
+    assert "does not exist" in message
+
+
+@pytest.mark.asyncio
+async def test_missing_send_permission_is_distinguished_from_missing_channel() -> None:
+    cog, guild = _diag_cog(1583735106722598992, cached=_text_channel(send=False))
+    usable, message = await cog.describe_log_channel(guild)
+    assert usable is False
+    assert "Send Messages" in message
+
+
+@pytest.mark.asyncio
+async def test_thread_ids_resolve_via_get_thread() -> None:
+    """guild.get_channel never returns threads, so a thread ID needs get_thread."""
+    thread = MagicMock(spec=discord.Thread)
+    thread.mention = "<#555>"
+    thread.permissions_for.return_value = MagicMock(view_channel=True, send_messages=True)
+    cog, guild = _diag_cog(555, cached=None, thread=thread)
+    usable, message = await cog.describe_log_channel(guild)
+    assert usable is True
+    assert message == "<#555>"
+
+
+@pytest.mark.asyncio
+async def test_channel_in_another_guild_is_rejected() -> None:
+    other = MagicMock(spec=discord.TextChannel)
+    other.guild = MagicMock(id=99)
+    other.guild.name = "Other Server"
+    cog, guild = _diag_cog(1583735106722598992, fetched=other)
+    usable, message = await cog.describe_log_channel(guild)
+    assert usable is False
+    assert "different server" in message
+
+
+@pytest.mark.asyncio
+async def test_unreachable_channel_logs_a_warning_rather_than_dropping_silently(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cog, guild = _diag_cog(1583735106722598992)  # configured, nothing in cache
+    with caplog.at_level("WARNING"):
+        await cog._post(guild, "notice")
+    assert any("unusable" in r.message or "unusable" in str(r.msg) for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_unconfigured_post_stays_quiet(caplog: pytest.LogCaptureFixture) -> None:
+    cog, guild = _diag_cog(None)
+    with caplog.at_level("WARNING"):
+        await cog._post(guild, "notice")
+    assert not caplog.records

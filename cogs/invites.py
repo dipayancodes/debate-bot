@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -140,6 +141,17 @@ class InvitesCog(commands.Cog):
         await self.bot.db.replace_invite_cache(guild.id, list(snapshot.values()))
         self._primed.add(guild.id)
         log.info("Primed %d invite(s) for guild %s", len(snapshot), guild.id)
+        # Report the destination at startup: a configured-but-unreachable
+        # channel would otherwise drop every notice without a trace.
+        try:
+            usable, explanation = await self.describe_log_channel(guild)
+            plain = re.sub(r"[*`]", "", explanation)
+            if usable:
+                log.info("Invite notices for guild %s post to %s", guild.id, plain)
+            else:
+                log.warning("Invite notices for guild %s are NOT posting: %s", guild.id, plain)
+        except Exception:  # diagnosis must never break priming
+            log.exception("Could not check the invite log channel for guild %s", guild.id)
         return True
 
     @commands.Cog.listener()
@@ -255,16 +267,114 @@ class InvitesCog(commands.Cog):
     # ------------------------------------------------------------------
 
     def _log_channel(self, guild: discord.Guild) -> discord.TextChannel | discord.Thread | None:
+        """Resolve the configured log channel from cache, or None.
+
+        Kept synchronous and cache-only so the join/leave hot path never makes
+        an API call. ``describe_log_channel`` does the slower, precise
+        diagnosis for the commands that report configuration problems.
+        """
+        channel, _reason = self._resolve_cached(guild)
+        return channel
+
+    def _resolve_cached(
+        self, guild: discord.Guild
+    ) -> tuple[discord.TextChannel | discord.Thread | None, str]:
+        """Return ``(channel, reason)`` where reason explains any failure.
+
+        ``guild.get_channel`` never returns threads, so threads are looked up
+        separately -- otherwise a thread ID silently resolves to nothing.
+        """
         channel_id = self.bot.config.invite_log_channel_id
         if not channel_id:
-            return None
-        channel = guild.get_channel(channel_id)
-        return channel if isinstance(channel, (discord.TextChannel, discord.Thread)) else None
+            return None, "not_configured"
+
+        found: Any = guild.get_channel(channel_id) or guild.get_thread(channel_id)
+        if found is None:
+            # Absent from cache. Either the channel does not exist, or the bot
+            # has no View Channel permission on it -- an invisible channel is
+            # never sent to us at all, so the two look identical from here.
+            return None, "not_visible"
+        if not isinstance(found, (discord.TextChannel, discord.Thread)):
+            return None, f"wrong_type:{type(found).__name__}"
+        return found, "ok"
+
+    async def describe_log_channel(self, guild: discord.Guild) -> tuple[bool, str]:
+        """Diagnose the log channel precisely. Returns ``(usable, explanation)``.
+
+        Falls back to an API fetch when the cache misses, which separates "the
+        channel does not exist" from "the bot cannot see it" -- the single most
+        common cause of a configured-but-silent invite log.
+        """
+        channel_id = self.bot.config.invite_log_channel_id
+        if not channel_id:
+            return False, (
+                "no channel is configured \u2014 set `INVITE_LOG_CHANNEL_ID` in `.env` "
+                "and restart the bot"
+            )
+
+        channel, reason = self._resolve_cached(guild)
+        if reason == "ok" and channel is not None:
+            perms = channel.permissions_for(guild.me)
+            missing = [
+                name
+                for name, ok in (
+                    ("View Channel", perms.view_channel),
+                    ("Send Messages", perms.send_messages),
+                )
+                if not ok
+            ]
+            if missing:
+                return False, (
+                    f"{channel.mention} is configured, but the bot is missing "
+                    f"**{'** and **'.join(missing)}** there"
+                )
+            return True, channel.mention
+
+        if reason.startswith("wrong_type"):
+            kind = reason.split(":", 1)[1]
+            return False, (
+                f"`{channel_id}` is a **{kind}**, not a text channel or thread \u2014 "
+                "notices cannot be posted there"
+            )
+
+        # Cache miss: ask the API which of the two causes it is.
+        try:
+            fetched = await self.bot.fetch_channel(channel_id)
+        except discord.Forbidden:
+            return False, (
+                f"channel `{channel_id}` exists but the bot cannot see it \u2014 grant it "
+                "**View Channel** and **Send Messages** there"
+            )
+        except discord.NotFound:
+            return False, (
+                f"channel `{channel_id}` does not exist \u2014 check "
+                "`INVITE_LOG_CHANNEL_ID` in `.env`"
+            )
+        except discord.HTTPException as exc:
+            return False, f"channel `{channel_id}` could not be checked ({exc.__class__.__name__})"
+
+        guild_of = getattr(fetched, "guild", None)
+        if guild_of is not None and guild_of.id != guild.id:
+            return False, (
+                f"channel `{channel_id}` belongs to a different server "
+                f"(**{guild_of.name}**) \u2014 check `INVITE_LOG_CHANNEL_ID`"
+            )
+        return False, (
+            f"channel `{channel_id}` is not usable as an invite log "
+            f"(resolved to a **{type(fetched).__name__}**)"
+        )
 
     async def _post(self, guild: discord.Guild, content: str) -> None:
-        channel = self._log_channel(guild)
+        channel, reason = self._resolve_cached(guild)
         if channel is None:
-            log.debug("No invite log channel configured for guild %s", guild.id)
+            if reason == "not_configured":
+                log.debug("No invite log channel configured for guild %s", guild.id)
+            else:
+                # Configured but unusable -- warn, or this failure is invisible.
+                log.warning(
+                    "Invite log channel %s unusable for guild %s (%s); notice dropped",
+                    self.bot.config.invite_log_channel_id, guild.id, reason,
+                )
             return
         try:
             await channel.send(
@@ -422,10 +532,13 @@ class InvitesCog(commands.Cog):
             )
             return
         cache = await self.bot.db.get_invite_cache(interaction.guild.id)
-        channel = self._log_channel(interaction.guild)
-        where = channel.mention if channel else "`INVITE_LOG_CHANNEL_ID` is not set"
+        usable, explanation = await self.describe_log_channel(interaction.guild)
+        if usable:
+            tail = f"Join and leave notices post to {explanation}."
+        else:
+            tail = f"\u26a0\ufe0f Notices are **not** being posted: {explanation}."
         await interaction.followup.send(
-            f"Cached **{len(cache)}** invite(s). Join and leave notices post to {where}.",
+            f"Cached **{len(cache)}** invite(s). {tail}",
             ephemeral=True,
         )
 
