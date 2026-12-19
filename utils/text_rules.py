@@ -294,6 +294,51 @@ _ALLOWED_BORROWINGS = frozenset({
     "vis", "versa", "ad", "hoc", "hominem", "priori", "facto", "etc",
 })
 
+# Closed-class English words. These are used as POSITIVE evidence of English:
+# running prose in English is roughly a quarter to two thirds function words,
+# while a language we have no marker table for scores zero. That difference is
+# what lets an unknown language be routed to the model without calling it on
+# every message.
+_ENGLISH_FUNCTION_WORDS = frozenset("""
+the a an is are was were be been being am
+i you he she it we they me him her us them my your his its our their
+to of in on at for with from by about as into like through after over
+between out against during without before under around among
+and but or if because so than that this these those then when where how why
+what which who whom whose
+not no yes do does did have has had will would can could should shall may
+might must
+there here all any some more most other such only own same just very too also
+even still well
+dont cant wont im ive thats whats lets hes shes theyre youre aint gonna wanna
+got get getting going went said says say
+""".split())
+
+# Below this many words, an English message can legitimately contain no
+# function words at all ("nice argument bro", "awesome job everyone"), so the
+# signal is only trusted on longer messages.
+_MIN_WORDS_FOR_FUNCTION_WORD_TEST = 5
+
+
+def english_function_word_ratio(text: str) -> tuple[float, int]:
+    """Return the share of words that are English function words, and the count.
+
+    A ratio of zero across five or more words means the message is almost
+    certainly not English, even when we cannot name the language.
+    """
+    words = [w.casefold() for w in _WORD_RE.findall(_scrub(text))]
+    if not words:
+        return 0.0, 0
+    hits = sum(1 for w in words if w in _ENGLISH_FUNCTION_WORDS)
+    return hits / len(words), len(words)
+
+
+def looks_unlike_english(text: str) -> bool:
+    """True when a message of real length contains no English function words."""
+    ratio, count = english_function_word_ratio(text)
+    return count >= _MIN_WORDS_FOR_FUNCTION_WORD_TEST and ratio == 0.0
+
+
 _MIN_WORDS_FOR_MARKERS = 4
 _MIN_LETTERS = 10
 # Non-Latin scripts need their own, much lower floor: two characters is a whole
@@ -400,6 +445,14 @@ def detect_language(text: str) -> LanguageVerdict:
             best_language, best_hits = language, hits
 
     if not best_hits:
+        # No marker matched, but that only means the language is not in our
+        # tables -- it is not evidence of English. If the message carries no
+        # English function words either, hand it to the model rather than
+        # assuming English. Nothing is actioned from this tier on its own.
+        if looks_unlike_english(cleaned):
+            return LanguageVerdict(
+                True, "English", 0.4, "unlike-english", needs_ai=True
+            )
         return LanguageVerdict(True, "English", 0.95, "no-markers")
 
     # Hits are counted before the minimum word count is applied. Two distinct
@@ -435,6 +488,14 @@ def detect_language(text: str) -> LanguageVerdict:
     if len(best_hits) >= 2 or ratio >= 0.20:
         return LanguageVerdict(
             True, "English", 0.5, "weak-markers",
+            needs_ai=True, marker_hits=tuple(sorted(best_hits)),
+        )
+    # A single marker is weak on its own, but a single marker in a message that
+    # also carries no English function words is not -- that combination was
+    # letting languages we only partly cover fall through as English.
+    if looks_unlike_english(cleaned):
+        return LanguageVerdict(
+            True, "English", 0.4, "unlike-english",
             needs_ai=True, marker_hits=tuple(sorted(best_hits)),
         )
     return LanguageVerdict(True, "English", 0.9, "few-markers", marker_hits=tuple(sorted(best_hits)))

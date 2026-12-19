@@ -215,7 +215,7 @@ class Config:
     # Intent-first moderation behaviour
     conduct_requires_direct_target: bool = True
     auto_action_only_direct_threats: bool = True
-    language_detection_use_ai: bool = False
+    language_detection_use_ai: bool = True
     language_min_confidence: float = 0.90
 
     # Server Promotion Moderation (Strict)
@@ -529,7 +529,7 @@ def load_config(env_file: str | Path | None = None) -> Config:
         auto_action_only_direct_threats=_parse_bool(
             os.getenv("AUTO_ACTION_ONLY_DIRECT_THREATS"), True
         ),
-        language_detection_use_ai=_parse_bool(os.getenv("LANGUAGE_DETECTION_USE_AI"), False),
+        language_detection_use_ai=_parse_bool(os.getenv("LANGUAGE_DETECTION_USE_AI"), True),
         language_min_confidence=min(
             1.0,
             max(

@@ -117,3 +117,74 @@ def test_plain_english_is_never_actioned(text: str) -> None:
 ])
 def test_quoted_foreign_terms_inside_english_are_not_actioned(text: str) -> None:
     assert not detect_language(text).actionable
+
+
+# --------------------------------------------------------------------------
+# Routing to the model
+#
+# The marker tables can only cover languages someone thought to add. The
+# function-word signal is what catches the rest: English prose is roughly a
+# quarter to two thirds closed-class words, while a language we have no table
+# for scores zero. A zero score is not a verdict -- it only sends the message
+# to the model, which makes the final call.
+# --------------------------------------------------------------------------
+
+from utils.text_rules import english_function_word_ratio, looks_unlike_english  # noqa: E402
+
+UNCOVERED_LANGUAGES = [
+    "kiel vi fartas mi estas bone",            # Esperanto
+    "hoe gaat het met jou vandaag",            # Dutch
+    "jak sie masz dzisiaj przyjacielu",        # Polish
+    "ce mai faci prietene astazi bine",        # Romanian
+    "mit csinalsz ma barátom jol vagyok",      # Hungarian
+    "sawatdee krap sabai dee mai khun",        # Thai, romanised
+]
+
+
+@pytest.mark.parametrize("text", UNCOVERED_LANGUAGES)
+def test_languages_without_a_marker_table_reach_the_model(text: str) -> None:
+    verdict = detect_language(text)
+    assert verdict.needs_ai or not verdict.is_english, (
+        f"{text!r} was silently allowed: {verdict.method}"
+    )
+    # Never actioned on the deterministic layer alone.
+    if verdict.needs_ai:
+        assert not verdict.actionable
+
+
+@pytest.mark.parametrize("text", PLAIN_ENGLISH)
+def test_english_never_reaches_the_model(text: str) -> None:
+    """Every AI call costs money and latency, so English must not trigger one."""
+    verdict = detect_language(text)
+    assert not verdict.needs_ai, f"{text!r} would cost an AI call ({verdict.method})"
+
+
+@pytest.mark.parametrize("text", [
+    "nice argument bro",
+    "awesome job everyone",
+    "congrats mate well played",
+    "gg wp",
+])
+def test_short_english_without_function_words_is_not_flagged(text: str) -> None:
+    """Short English legitimately has no function words; the test needs length."""
+    assert not looks_unlike_english(text)
+
+
+def test_function_word_ratio_separates_english_from_other_languages() -> None:
+    english_ratio, english_words = english_function_word_ratio(
+        "I think the motion is flawed and here is why"
+    )
+    other_ratio, other_words = english_function_word_ratio(
+        "jak sie masz dzisiaj przyjacielu moj"
+    )
+    assert english_words >= 5 and other_words >= 5
+    assert english_ratio > 0.2
+    assert other_ratio == 0.0
+
+
+@pytest.mark.parametrize("language,text", ROMANISED + NATIVE_SCRIPT)
+def test_covered_languages_are_decided_without_the_model(language: str, text: str) -> None:
+    """Anything in the tables is settled deterministically, with no AI call."""
+    verdict = detect_language(text)
+    assert verdict.actionable, f"{language} needed the model: {verdict.method}"
+    assert not verdict.needs_ai
