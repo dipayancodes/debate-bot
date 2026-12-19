@@ -191,7 +191,6 @@ class Config:
     rank_excluded_channel_ids: tuple[int, ...] = ()
     progression_thresholds: tuple[int, ...] = (0, 10_000, 20_000, 30_000, 40_000, 50_000, 60_000, 70_000)
     member_milestones_channel_id: int | None = None
-    invite_log_channel_id: int | None = None
     welcome_channel_id: int | None = None
     server_guide_channel_id: int | None = None
 
@@ -478,9 +477,6 @@ def load_config(env_file: str | Path | None = None) -> Config:
         ),
         member_milestones_channel_id=_parse_opt_int(
             os.getenv("MEMBER_MILESTONES_CHANNEL_ID"), "MEMBER_MILESTONES_CHANNEL_ID"
-        ),
-        invite_log_channel_id=_parse_opt_int(
-            os.getenv("INVITE_LOG_CHANNEL_ID"), "INVITE_LOG_CHANNEL_ID"
         ),
         welcome_channel_id=_parse_opt_int(
             os.getenv("WELCOME_CHANNEL_ID"), "WELCOME_CHANNEL_ID"

@@ -39,7 +39,6 @@ EXTENSIONS = (
     "cogs.progression",
     "cogs.guide",
     "cogs.community",
-    "cogs.invites",
     "cogs.personal_rooms",
     "cogs.tickets",
     "cogs.panels",
