@@ -93,6 +93,17 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - **`/rolespanel`** — posts the Self-Assign Role Hub to `CHANNEL_ROLES`. **This is the one panel that keeps its embed**, since it is a button hub rather than prose.
 - **`/guidepanel`** — publishes `content/server_guide.md` (35 sections) to `#server-guide` as plain text, hash-tracked so re-syncing only edits what changed.
 
+### 📰 Daily News Digest
+- Posts once a day at `NEWS_HOUR_UTC` (default 00:00 UTC = 5:30 AM IST) to `NEWS_CHANNEL_ID`.
+- **Header message** pings `NEWS_ROLE_ID` and opens with plain prose, not a markdown heading — push notifications render markdown raw, so a leading `#` would show up literally on a phone. The opening line rotates so it doesn't read identically every morning.
+- **One message per topic**, ordered so the day's busiest, freshest topic leads. Each carries that topic's stories rewritten by the model into plain English, explaining jargon inline ("overrode the veto" → "overruled the president's block on the bill") because members need to understand a story before they can debate it.
+- **Sources**: BBC section feeds natively — they map almost one-to-one onto the debate forums and carry real summaries. CNN through a Google News `site:` search, since CNN's own feed stopped in April 2023, as did Reuters' in 2020 and AP's own feed. AP, Reuters and Al Jazeera back up thin topics; history, philosophy, religion and society have no section feed anywhere and fall through to a wider search.
+- **Nothing is padded.** A topic with no fresh story is skipped for the day.
+- **No embeds anywhere**: `suppress_embeds=True` plus angle-bracketed URLs, so a link cannot sprout a preview card even if one method fails.
+- **Only the header is crossposted.** Discord allows about 10 publishes per channel per hour and a digest is ~15 messages, so publishing all of them would fail part way through; followers get one clean notification instead.
+- **Posted URLs are recorded** for `NEWS_DEDUPE_DAYS`, so a run cannot repeat a story the server has already seen.
+- `/news run` posts on demand, `/news preview <topic>` builds one topic privately without posting, and `/news sources` checks which feeds are reachable from where the bot actually runs.
+
 ## Running Tests
 
 ```powershell

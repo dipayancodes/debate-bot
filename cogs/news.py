@@ -1,0 +1,424 @@
+"""Daily news digest for the announcement channel.
+
+Posts one digest a day at 00:00 UTC: a short anchor-style header that pings the
+news role, then one plain-text message per debate topic, each carrying that
+topic's freshest stories rewritten in plain English with bare source links.
+
+Three constraints shape the design, and all three are Discord's rather than
+ours:
+
+* **2,000 characters a message.** Fifteen topics with three or four stories
+  each is roughly 27,000 characters, so the digest cannot be one message. One
+  message per topic is the natural unit and lands near 1,300-1,800 characters.
+* **10 publishes per channel per hour.** Crossposting all fifteen messages
+  would fail partway through, so only the header is published. Followers get
+  one notification rather than fifteen, which is also what keeps a followed
+  channel followed.
+* **Push notifications render markdown raw.** A ``#`` heading as the first line
+  of the pinged message shows up as a literal ``#`` on a phone, so the header
+  is deliberately plain prose.
+
+Embeds are suppressed two ways -- the message flag and angle-bracketed URLs --
+because the digest must never sprout a link preview card.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+from datetime import datetime, timezone
+
+import aiohttp
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+
+from utils.news_feeds import (
+    TOPICS,
+    NewsStory,
+    TopicSpec,
+    collect_topic,
+    hydrate_bodies,
+    topic_weight,
+)
+from utils.search_and_ai import rewrite_news_stories
+
+log = logging.getLogger(__name__)
+
+DISCORD_LIMIT = 2000
+# Leave room for the topic heading and a safety margin against a long headline.
+TOPIC_BUDGET = 1900
+
+# Rotated so the digest does not open with the same sentence every morning.
+# Plain prose on purpose: this is the line a phone notification previews.
+_OPENERS: tuple[str, ...] = (
+    "Good morning. These are the top stories making news around the world today",
+    "Here is your daily briefing — the stories leading the news around the world today",
+    "Good morning. Here is what the world is talking about today",
+    "Today's headlines, in brief — the stories leading the news around the world",
+)
+
+
+def _fmt_date(when: datetime) -> str:
+    # %-d is not portable to Windows, where this bot runs.
+    return f"{when.day} {when.strftime('%B %Y')}"
+
+
+def build_header(role_mention: str, when: datetime, *, topic_count: int,
+                 story_count: int, seed: int | None = None) -> str:
+    """The pinged message. Plain prose, no markdown heading."""
+    rng = random.Random(seed if seed is not None else when.toordinal())
+    opener = rng.choice(_OPENERS)
+    weekday = when.strftime("%A")
+    return (
+        f"{role_mention}\n\n"
+        f"{opener} — {weekday}, {_fmt_date(when)}.\n"
+        f"{story_count} stories across {topic_count} topics, in plain English, with sources."
+    )
+
+
+def _story_block(story: NewsStory, body: str) -> str:
+    links = " · ".join(f"<{u}>" for u in [story.url, *story.extra_urls][:3])
+    return f"## {story.title}\n{body}\n{links}\n\n"
+
+
+def render_topic_message(spec: TopicSpec, stories: list[NewsStory], *,
+                         budget: int = TOPIC_BUDGET) -> tuple[str, list[NewsStory]]:
+    """Render one topic, fitting as many stories as the budget allows.
+
+    Returns the message and the stories actually included, so only those get
+    recorded as posted -- a story trimmed for length should be eligible again
+    tomorrow rather than silently consumed.
+    """
+    head = f"# {spec.heading}\n\n"
+    out = head
+    used: list[NewsStory] = []
+    for story in stories:
+        body = (story.best_text or "").strip()
+        if not body:
+            continue
+        block = _story_block(story, body)
+        if len(out) + len(block) > budget:
+            if used:
+                break
+            # First story alone overflows: trim its body rather than drop the
+            # whole topic, cutting at a sentence end where possible.
+            room = budget - len(out) - len(_story_block(story, "")) - 1
+            if room < 120:
+                break
+            trimmed = body[:room]
+            cut = max(trimmed.rfind(". "), trimmed.rfind("! "), trimmed.rfind("? "))
+            if cut > 100:
+                trimmed = trimmed[: cut + 1]
+            block = _story_block(story, trimmed.rstrip())
+        out += block
+        used.append(story)
+    if not used:
+        return "", []
+    return out.rstrip(), used
+
+
+class NewsCog(commands.Cog):
+    """Collects, rewrites and posts the daily news digest."""
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+        self._running = False
+        self._last_run_date: str = ""
+
+    async def cog_load(self) -> None:
+        self.news_loop.start()
+
+    async def cog_unload(self) -> None:
+        self.news_loop.cancel()
+
+    # ------------------------------------------------------------------
+    # Scheduling
+    # ------------------------------------------------------------------
+
+    @tasks.loop(minutes=1)
+    async def news_loop(self) -> None:
+        """Fire once at the configured UTC hour.
+
+        A minute loop with a date guard rather than ``tasks.loop(time=...)``:
+        it survives a restart in the middle of the target minute without either
+        double-posting or skipping the day.
+        """
+        cfg = self.bot.config
+        if not getattr(cfg, "news_enabled", True) or not cfg.news_channel_id:
+            return
+        now = datetime.now(timezone.utc)
+        if now.hour != getattr(cfg, "news_hour_utc", 0) or now.minute != 0:
+            return
+        today = now.strftime("%Y-%m-%d")
+        if self._last_run_date == today:
+            return
+        self._last_run_date = today
+        try:
+            await self.run_digest()
+        except Exception:
+            log.exception("Daily news digest failed")
+
+    @news_loop.before_loop
+    async def _before(self) -> None:
+        await self.bot.wait_until_ready()
+
+    # ------------------------------------------------------------------
+    # The digest
+    # ------------------------------------------------------------------
+
+    async def gather(self, *, exclude: set[str], per_topic: int,
+                     max_age_hours: int) -> list[tuple[TopicSpec, list[NewsStory]]]:
+        """Collect and rewrite every topic. Returns only topics with stories."""
+        collected: list[tuple[TopicSpec, list[NewsStory]]] = []
+        seen: set[str] = set(exclude)
+
+        async with aiohttp.ClientSession() as session:
+            for spec in TOPICS:
+                try:
+                    stories = await collect_topic(
+                        session, spec, max_age_hours=max_age_hours,
+                        want=per_topic, exclude_urls=seen,
+                    )
+                except Exception as exc:
+                    log.warning("Collecting %s failed: %s", spec.key, exc)
+                    continue
+                if not stories:
+                    log.info("No fresh stories for %s; skipping", spec.key)
+                    continue
+                try:
+                    await hydrate_bodies(session, stories)
+                except Exception as exc:
+                    log.debug("Body fetch for %s failed: %s", spec.key, exc)
+                # Claim these URLs now so a story carried by two topics does not
+                # appear twice in the same digest.
+                seen.update(s.url for s in stories)
+                collected.append((spec, stories))
+
+        for spec, stories in collected:
+            await self._rewrite(spec, stories)
+        return collected
+
+    async def _rewrite(self, spec: TopicSpec, stories: list[NewsStory]) -> None:
+        payload = [
+            {
+                "id": str(i),
+                "title": s.title,
+                "material": s.body or s.summary,
+            }
+            for i, s in enumerate(stories)
+            if (s.body or s.summary)
+        ]
+        if not payload:
+            return
+        try:
+            rewrites = await rewrite_news_stories(self.bot.config, spec.heading, payload)
+        except Exception as exc:
+            log.warning("Rewrite call for %s failed: %s", spec.key, exc)
+            return
+        for i, story in enumerate(stories):
+            text = rewrites.get(str(i))
+            if text:
+                story.rewritten = text
+
+    async def run_digest(self, *, channel: discord.abc.Messageable | None = None,
+                         announce: bool = True) -> dict[str, int]:
+        """Build and post the digest. Returns a small summary for logging."""
+        cfg = self.bot.config
+        guild_id = cfg.guild_id or 0
+        target = channel
+        if target is None:
+            resolved = self.bot.get_channel(cfg.news_channel_id)
+            if resolved is None:
+                log.warning("News channel %s not found or not visible to the bot",
+                            cfg.news_channel_id)
+                return {"topics": 0, "stories": 0}
+            target = resolved
+
+        if self._running:
+            log.info("News digest already running; skipping this trigger")
+            return {"topics": 0, "stories": 0}
+        self._running = True
+        try:
+            exclude = await self.bot.db.get_recent_news_urls(
+                guild_id, within_days=getattr(cfg, "news_dedupe_days", 7)
+            )
+            collected = await self.gather(
+                exclude=exclude,
+                per_topic=getattr(cfg, "news_stories_per_topic", 4),
+                max_age_hours=getattr(cfg, "news_max_age_hours", 24),
+            )
+            if not collected:
+                log.warning("News digest found no fresh stories in any topic")
+                return {"topics": 0, "stories": 0}
+
+            # Strongest topic first: most fresh stories, then most recent.
+            collected.sort(key=lambda pair: topic_weight(pair[1]), reverse=True)
+
+            rendered: list[tuple[TopicSpec, str, list[NewsStory]]] = []
+            for spec, stories in collected:
+                text, used = render_topic_message(spec, stories)
+                if text and used:
+                    rendered.append((spec, text, used))
+            if not rendered:
+                return {"topics": 0, "stories": 0}
+
+            total_stories = sum(len(used) for _, _, used in rendered)
+            header = build_header(
+                self._role_mention(),
+                datetime.now(timezone.utc),
+                topic_count=len(rendered),
+                story_count=total_stories,
+            )
+
+            head_msg = await self._send(target, header)
+            # Only the header is published: fifteen crossposts would exceed
+            # Discord's limit of ten per channel per hour.
+            if announce and head_msg is not None:
+                await self._publish(head_msg)
+
+            posted: list[tuple[str, str, str]] = []
+            for spec, text, used in rendered:
+                sent = await self._send(target, text)
+                if sent is not None:
+                    posted.extend((s.url, spec.key, s.title) for s in used)
+                # Stay well clear of the per-channel send rate limit.
+                await asyncio.sleep(1.2)
+
+            await self.bot.db.record_posted_news(guild_id, posted)
+            log.info("News digest posted: %d topics, %d stories",
+                     len(rendered), total_stories)
+            return {"topics": len(rendered), "stories": total_stories}
+        finally:
+            self._running = False
+
+    # ------------------------------------------------------------------
+    # Discord plumbing
+    # ------------------------------------------------------------------
+
+    def _role_mention(self) -> str:
+        role_id = getattr(self.bot.config, "news_role_id", 0)
+        return f"<@&{role_id}>" if role_id else ""
+
+    async def _send(self, target: discord.abc.Messageable,
+                    content: str) -> discord.Message | None:
+        try:
+            return await target.send(
+                content[:DISCORD_LIMIT],
+                suppress_embeds=True,
+                allowed_mentions=discord.AllowedMentions(
+                    roles=True, users=False, everyone=False
+                ),
+            )
+        except discord.HTTPException as exc:
+            log.warning("Could not post news message: %s", exc)
+            return None
+
+    async def _publish(self, message: discord.Message) -> None:
+        """Crosspost the header, if the channel is an announcement channel."""
+        channel = message.channel
+        if not isinstance(channel, discord.TextChannel) or not channel.is_news():
+            return
+        try:
+            await message.publish()
+        except discord.HTTPException as exc:
+            # A 429 here means the 10/hour publish budget is spent; the digest
+            # itself is already posted, so this is worth a line and nothing more.
+            log.warning("Could not publish the news header: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Commands
+    # ------------------------------------------------------------------
+
+    news_group = app_commands.Group(
+        name="news", description="Daily news digest controls."
+    )
+
+    @news_group.command(name="run", description="Post the news digest now (admin).")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def news_run(self, interaction: discord.Interaction,
+                       announce: bool = True) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        result = await self.run_digest(announce=announce)
+        if not result["stories"]:
+            await interaction.followup.send(
+                "No digest was posted — no fresh stories were found, or the news "
+                "channel is not reachable. Check the logs for which.",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            f"Posted **{result['stories']}** stories across "
+            f"**{result['topics']}** topics.",
+            ephemeral=True,
+        )
+
+    @news_group.command(
+        name="preview",
+        description="Build the digest and show it here without posting (admin).",
+    )
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def news_preview(self, interaction: discord.Interaction,
+                           topic: str | None = None) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        cfg = self.bot.config
+        specs = [s for s in TOPICS if topic is None or s.key == topic.casefold()]
+        if not specs:
+            await interaction.followup.send(
+                f"Unknown topic. Options: {', '.join(s.key for s in TOPICS)}",
+                ephemeral=True,
+            )
+            return
+        async with aiohttp.ClientSession() as session:
+            spec = specs[0]
+            stories = await collect_topic(
+                session, spec,
+                max_age_hours=getattr(cfg, "news_max_age_hours", 24),
+                want=getattr(cfg, "news_stories_per_topic", 4),
+            )
+            if stories:
+                await hydrate_bodies(session, stories)
+        if not stories:
+            await interaction.followup.send(
+                f"No fresh stories found for **{spec.heading}** right now.",
+                ephemeral=True,
+            )
+            return
+        await self._rewrite(spec, stories)
+        text, _used = render_topic_message(spec, stories)
+        await interaction.followup.send(
+            text[:DISCORD_LIMIT] or "Nothing renderable.",
+            ephemeral=True,
+            suppress_embeds=True,
+        )
+
+    @news_group.command(
+        name="sources",
+        description="Check which news feeds are reachable right now (admin).",
+    )
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def news_sources(self, interaction: discord.Interaction) -> None:
+        """Verify every feed from where the bot actually runs."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        from utils.news_feeds import BBC_FEEDS, fetch_bbc_section, fetch_via_google_news
+
+        lines: list[str] = []
+        async with aiohttp.ClientSession() as session:
+            for section in BBC_FEEDS:
+                got = await fetch_bbc_section(session, section)
+                lines.append(f"{'OK  ' if got else 'FAIL'} BBC {section}: {len(got)} items")
+            for site, label in (("cnn.com", "CNN"), ("apnews.com", "AP"),
+                                ("reuters.com", "Reuters"),
+                                ("aljazeera.com", "Al Jazeera")):
+                got = await fetch_via_google_news(session, "news", site=site)
+                lines.append(f"{'OK  ' if got else 'FAIL'} {label} via Google News: "
+                             f"{len(got)} items")
+        body = "\n".join(lines)
+        await interaction.followup.send(
+            f"**Feed check**\n```\n{body[:1800]}\n```", ephemeral=True
+        )
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(NewsCog(bot))

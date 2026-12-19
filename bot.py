@@ -44,6 +44,7 @@ EXTENSIONS = (
     "cogs.panels",
     "cogs.rankings",
     "cogs.topics",
+    "cogs.news",
     "cogs.arena",
     "cogs.utility",
 )

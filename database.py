@@ -557,6 +557,19 @@ class Database:
                     PRIMARY KEY (guild_id, user_id)
                 );
 
+                -- Every story URL the daily news digest has posted, so a
+                -- run cannot repeat a story the server has already seen. Rows
+                -- are pruned on write rather than kept forever.
+                CREATE TABLE IF NOT EXISTS posted_news (
+                    guild_id INTEGER NOT NULL,
+                    url TEXT NOT NULL,
+                    topic TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    posted_at REAL NOT NULL,
+                    PRIMARY KEY (guild_id, url)
+                );
+                CREATE INDEX IF NOT EXISTS idx_posted_news_time
+                    ON posted_news (guild_id, posted_at);
                 CREATE INDEX IF NOT EXISTS idx_debates_guild_status
                     ON debates (guild_id, status);
                 CREATE INDEX IF NOT EXISTS idx_polls_closed_ends
@@ -2482,6 +2495,48 @@ class Database:
         async with self._lock:
             await self.conn.execute("DELETE FROM debate_timers WHERE id = ?", (timer_id,))
             await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Daily news digest
+    # ------------------------------------------------------------------
+
+    async def get_recent_news_urls(
+        self, guild_id: int, *, within_days: int = 7
+    ) -> set[str]:
+        """URLs posted recently, used to keep a digest from repeating itself."""
+        cutoff = time.time() - within_days * 86400
+        async with self._lock:
+            cur = await self._conn.execute(
+                "SELECT url FROM posted_news WHERE guild_id = ? AND posted_at >= ?",
+                (guild_id, cutoff),
+            )
+            rows = await cur.fetchall()
+        return {row[0] for row in rows}
+
+    async def record_posted_news(
+        self, guild_id: int, items: list[tuple[str, str, str]], *, keep_days: int = 30
+    ) -> int:
+        """Record posted stories as ``(url, topic, title)`` and prune old rows.
+
+        Pruning happens here rather than on a timer so the table stays bounded
+        without needing its own background task.
+        """
+        if not items:
+            return 0
+        now = time.time()
+        async with self._lock:
+            await self._conn.executemany(
+                """INSERT OR REPLACE INTO posted_news
+                   (guild_id, url, topic, title, posted_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                [(guild_id, url, topic, title[:300], now) for url, topic, title in items],
+            )
+            await self._conn.execute(
+                "DELETE FROM posted_news WHERE guild_id = ? AND posted_at < ?",
+                (guild_id, now - keep_days * 86400),
+            )
+            await self._conn.commit()
+        return len(items)
 
     async def mark_timer_warned(self, timer_id: int, threshold: int) -> None:
         """Flag a timer's 30s/10s warning as sent so it is announced only once."""

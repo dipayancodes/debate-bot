@@ -191,6 +191,14 @@ class Config:
     rank_excluded_channel_ids: tuple[int, ...] = ()
     progression_thresholds: tuple[int, ...] = (0, 10_000, 20_000, 30_000, 40_000, 50_000, 60_000, 70_000)
     member_milestones_channel_id: int | None = None
+    # Daily news digest
+    news_enabled: bool = True
+    news_channel_id: int | None = None
+    news_role_id: int | None = None
+    news_hour_utc: int = 0
+    news_stories_per_topic: int = 4
+    news_max_age_hours: int = 24
+    news_dedupe_days: int = 7
     welcome_channel_id: int | None = None
     server_guide_channel_id: int | None = None
 
@@ -478,6 +486,17 @@ def load_config(env_file: str | Path | None = None) -> Config:
         member_milestones_channel_id=_parse_opt_int(
             os.getenv("MEMBER_MILESTONES_CHANNEL_ID"), "MEMBER_MILESTONES_CHANNEL_ID"
         ),
+        news_enabled=_parse_bool(os.getenv("NEWS_ENABLED"), True),
+        news_channel_id=_parse_opt_int(os.getenv("NEWS_CHANNEL_ID"), "NEWS_CHANNEL_ID"),
+        news_role_id=_parse_opt_int(os.getenv("NEWS_ROLE_ID"), "NEWS_ROLE_ID"),
+        news_hour_utc=_parse_int(os.getenv("NEWS_HOUR_UTC"), 0, "NEWS_HOUR_UTC"),
+        news_stories_per_topic=_parse_int(
+            os.getenv("NEWS_STORIES_PER_TOPIC"), 4, "NEWS_STORIES_PER_TOPIC"
+        ),
+        news_max_age_hours=_parse_int(
+            os.getenv("NEWS_MAX_AGE_HOURS"), 24, "NEWS_MAX_AGE_HOURS"
+        ),
+        news_dedupe_days=_parse_int(os.getenv("NEWS_DEDUPE_DAYS"), 7, "NEWS_DEDUPE_DAYS"),
         welcome_channel_id=_parse_opt_int(
             os.getenv("WELCOME_CHANNEL_ID"), "WELCOME_CHANNEL_ID"
         ),
