@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 _DEFAULT_CREATE_ROOM_HUB_CHANNEL_ID = 1578656347942158466
 _DEFAULT_CREATE_ROOM_CATEGORY_ID = 1578656105117126696
@@ -256,9 +257,107 @@ class Config:
         return self.ai_model or self.groq_text_model
 
 
-def load_config(env_file: str | Path | None = None) -> Config:
-    """Load and validate configuration from .env and process environment."""
+
+log = logging.getLogger(__name__)
+
+# Settings whose value is a credential. These are NEVER read from
+# .env.example, whatever it contains: that file is committed to the
+# repository, so on a public repo anything in it is world-readable the moment
+# it is pushed. Secrets belong in .env, which is gitignored.
+_SECRET_SUFFIXES = (
+    "_TOKEN", "_API_KEY", "_APIKEY", "_KEY", "_SECRET", "_PASSWORD",
+    "_PASS", "_CREDENTIALS", "_PRIVATE_KEY", "_WEBHOOK", "_WEBHOOK_URL",
+    "_DSN", "_CONNECTION_STRING",
+)
+# A webhook URL is a credential in its own right: holding it is enough to post
+# as the bot, so it is treated like a token rather than like a channel ID.
+_SECRET_NAMES = frozenset({
+    "TOKEN", "PASSWORD", "SECRET", "WEBHOOK_URL", "DATABASE_URL",
+})
+
+
+def is_secret_setting(name: str) -> bool:
+    """Whether a setting holds a credential rather than configuration."""
+    upper = name.upper()
+    return upper in _SECRET_NAMES or upper.endswith(_SECRET_SUFFIXES)
+
+
+def looks_like_real_secret(value: str) -> bool:
+    """Rough check for a credential someone pasted where a placeholder belongs.
+
+    Deliberately loose: a false alarm costs one log line, while a missed one
+    means a live token sitting in a public repository.
+    """
+    candidate = value.strip().strip("'\"")
+    if len(candidate) < 20:
+        return False
+    placeholder_markers = (
+        "your", "here", "xxx", "placeholder", "change", "example",
+        "replace", "...", "<", ">", "put-", "add-",
+    )
+    lowered = candidate.casefold()
+    return not any(marker in lowered for marker in placeholder_markers)
+
+
+def load_shared_defaults(path: str | Path = ".env.example") -> int:
+    """Fill in any setting .env did not provide, from .env.example.
+
+    .env.example is the shared, committed half of the configuration: channel
+    IDs, role IDs and feature toggles, none of which are secret -- a Discord
+    ID is visible to every member of the server anyway. Keeping them there
+    means they can be edited and reviewed like code, and that .env holds only
+    the two things that genuinely must stay private.
+
+    Precedence runs real environment variables, then .env, then this file, so
+    anything set in .env still wins.
+
+    Returns how many settings were filled in.
+    """
+    try:
+        values = dotenv_values(path)
+    except OSError as exc:
+        log.debug("Could not read %s: %s", path, exc)
+        return 0
+
+    filled = 0
+    exposed: list[str] = []
+    for key, value in values.items():
+        if not key or value is None or not value.strip():
+            continue
+        if is_secret_setting(key):
+            # Never loaded from here, even if present. Warn loudly when the
+            # value looks real, because the file is in the repository.
+            if looks_like_real_secret(value):
+                exposed.append(key)
+            continue
+        if key not in os.environ:
+            os.environ[key] = value
+            filled += 1
+
+    if exposed:
+        log.error(
+            "SECURITY: %s in %s %s a real value. That file is committed to the "
+            "repository, so the value is exposed to anyone who can read it. "
+            "It was NOT loaded. Move it to .env and rotate it.",
+            ", ".join(sorted(exposed)), path,
+            "holds" if len(exposed) == 1 else "hold",
+        )
+    return filled
+
+
+def load_config(env_file: str | Path | None = None,
+                example_file: str | Path | None = ".env.example") -> Config:
+    """Load and validate configuration.
+
+    Three layers, highest priority first: real environment variables, then
+    .env, then .env.example. The last holds everything that is not a secret,
+    so the private file stays down to the credentials alone.
+    """
     load_dotenv(dotenv_path=env_file, override=False)
+    if example_file:
+        filled = load_shared_defaults(example_file)
+        if filled:
+            log.info("Loaded %d shared setting(s) from %s", filled, example_file)
 
     token = (os.getenv("TOKEN") or os.getenv("DISCORD_BOT_TOKEN") or "").strip()
     if not token:

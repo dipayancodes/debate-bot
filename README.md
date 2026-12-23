@@ -104,6 +104,19 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - **Posted URLs are recorded** for `NEWS_DEDUPE_DAYS`, so a run cannot repeat a story the server has already seen.
 - `/news run` posts on demand, `/news preview <topic>` builds one topic privately without posting, and `/news sources` checks which feeds are reachable from where the bot actually runs.
 
+### ⚙️ Configuration
+Settings are read from three places, highest priority first:
+
+1. **Real environment variables**
+2. **`.env`** — private, gitignored, **secrets only**
+3. **`.env.example`** — committed, everything else
+
+Channel IDs, role IDs and feature toggles live in `.env.example` on purpose. A Discord ID is visible to every member of the server anyway, so there is nothing to protect, and keeping them in the committed file means they can be edited and reviewed like code rather than by hand in a private file. `.env` then holds only the handful of values that genuinely must stay private.
+
+**Credentials are never read from `.env.example`.** The loader classifies a setting as a credential by name — `TOKEN`, any `*_API_KEY`, `*_SECRET`, `*_PASSWORD`, `*_TOKEN`, a webhook URL or a database URL — and skips it, whatever the file contains. If such a setting holds a value that looks real rather than a placeholder, the bot logs a `SECURITY` error at startup naming it and telling you to rotate it. The repository is public, so a token committed there is exposed the moment it is pushed; a test asserts the real `.env.example` carries no live credential.
+
+**`.env` wins where both files set the same key.** If a value is changed in `.env.example` but the same key is also present in `.env`, the private copy is used. Delete the key from `.env` for the shared value to take effect.
+
 ## Running Tests
 
 ```powershell
