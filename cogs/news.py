@@ -27,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import aiohttp
 import discord
@@ -188,6 +188,44 @@ class NewsCog(commands.Cog):
     @news_loop.before_loop
     async def _before(self) -> None:
         await self.bot.wait_until_ready()
+        self._report_schedule()
+
+    def _report_schedule(self) -> None:
+        """Say at boot whether the digest can run, and when it next will.
+
+        The loop returns early and silently when it is not configured, so a
+        missing NEWS_CHANNEL_ID looked exactly like a working bot that simply
+        had nothing to say. It is now stated once at startup.
+        """
+        cfg = self.bot.config
+        problems: list[str] = []
+        if not getattr(cfg, "news_enabled", True):
+            problems.append("NEWS_ENABLED is false")
+        if not cfg.news_channel_id:
+            problems.append("NEWS_CHANNEL_ID is not set in .env")
+        elif self.bot.get_channel(cfg.news_channel_id) is None:
+            problems.append(
+                f"channel {cfg.news_channel_id} is not visible to the bot "
+                "(check View Channel)"
+            )
+        if not getattr(cfg, "news_role_id", 0):
+            problems.append("NEWS_ROLE_ID is not set, so nobody will be pinged")
+
+        if problems:
+            log.warning("Daily news digest will NOT run: %s", "; ".join(problems))
+            return
+
+        hour = getattr(cfg, "news_hour_utc", 0)
+        now = datetime.now(timezone.utc)
+        nxt = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+        if nxt <= now:
+            nxt += timedelta(days=1)
+        hours_away = (nxt - now).total_seconds() / 3600
+        log.info(
+            "Daily news digest armed: posts to channel %s at %02d:00 UTC "
+            "(next run in %.1f hours)",
+            cfg.news_channel_id, hour, hours_away,
+        )
 
     # ------------------------------------------------------------------
     # The digest
@@ -400,10 +438,28 @@ class NewsCog(commands.Cog):
             ephemeral=True,
         )
 
+    async def topic_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        """Offer the fifteen categories as a picker.
+
+        The parameter was free text with no options, so the only way to learn
+        a category's name was to read the source. Discord allows 25 choices
+        and all fifteen fit.
+        """
+        needle = (current or "").casefold()
+        return [
+            app_commands.Choice(name=spec.heading.title(), value=spec.key)
+            for spec in TOPICS
+            if not needle or needle in spec.key or needle in spec.heading.casefold()
+        ][:25]
+
     @news_group.command(
         name="preview",
-        description="Build the digest and show it here without posting (admin).",
+        description="Build one category and show it here without posting (admin).",
     )
+    @app_commands.describe(topic="Which category to build. Leave empty for the first one.")
+    @app_commands.autocomplete(topic=topic_autocomplete)
     @app_commands.checks.has_permissions(manage_guild=True)
     async def news_preview(self, interaction: discord.Interaction,
                            topic: str | None = None) -> None:
@@ -412,7 +468,9 @@ class NewsCog(commands.Cog):
         specs = [s for s in TOPICS if topic is None or s.key == topic.casefold()]
         if not specs:
             await interaction.followup.send(
-                f"Unknown topic. Options: {', '.join(s.key for s in TOPICS)}",
+                "Unknown category. Pick one from the list that appears as you "
+                "type, or use one of these:\n"
+                + ", ".join(f"`{spec.key}`" for spec in TOPICS),
                 ephemeral=True,
             )
             return

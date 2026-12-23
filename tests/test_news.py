@@ -717,3 +717,146 @@ def test_region_is_reported_for_display() -> None:
     assert source_region("https://www.thehindu.com/x") == "india"
     assert source_region("https://www.abc.net.au/x") == "oceania"
     assert source_region("https://unknown.example/x") == "unknown"
+
+
+# --------------------------------------------------------------------------
+# Scheduling and configuration
+#
+# The digest silently never ran for four days because NEWS_CHANNEL_ID was
+# absent from .env: the loop returned on its first line every tick, which is
+# indistinguishable from a working bot with nothing to say.
+# --------------------------------------------------------------------------
+
+from unittest.mock import MagicMock  # noqa: E402
+
+import discord  # noqa: E402
+
+from cogs.news import NewsCog  # noqa: E402
+from config import Config  # noqa: E402
+
+
+def _cog(**overrides):
+    bot = MagicMock()
+    channel = overrides.pop("_channel", "default")
+    bot.config = Config(token="dummy", **overrides)
+    if channel == "default":
+        channel = MagicMock(spec=discord.TextChannel) if overrides.get(
+            "news_channel_id") else None
+    bot.get_channel.return_value = channel
+    cog = NewsCog.__new__(NewsCog)
+    cog.bot = bot
+    cog._running = False
+    cog._last_run_date = ""
+    return cog
+
+
+def test_missing_channel_id_is_reported_loudly(caplog) -> None:
+    """The exact production failure: no NEWS_* keys at all."""
+    with caplog.at_level("WARNING"):
+        _cog()._report_schedule()
+    assert caplog.records
+    message = caplog.records[0].getMessage()
+    assert "will NOT run" in message
+    assert "NEWS_CHANNEL_ID" in message
+
+
+def test_an_invisible_channel_is_distinguished_from_an_unset_one(caplog) -> None:
+    with caplog.at_level("WARNING"):
+        _cog(news_channel_id=999, news_role_id=1, _channel=None)._report_schedule()
+    message = caplog.records[0].getMessage()
+    assert "not visible" in message
+    assert "NEWS_CHANNEL_ID is not set" not in message
+
+
+def test_a_missing_role_is_flagged_even_though_posting_would_work(caplog) -> None:
+    with caplog.at_level("WARNING"):
+        _cog(news_channel_id=123)._report_schedule()
+    assert "NEWS_ROLE_ID" in caplog.records[0].getMessage()
+
+
+def test_a_configured_digest_announces_its_next_run(caplog) -> None:
+    with caplog.at_level("INFO"):
+        _cog(news_channel_id=123, news_role_id=456,
+             news_hour_utc=0)._report_schedule()
+    message = caplog.records[-1].getMessage()
+    assert "armed" in message
+    assert "00:00 UTC" in message
+    assert "next run in" in message
+
+
+def test_disabled_is_reported_rather_than_silent(caplog) -> None:
+    with caplog.at_level("WARNING"):
+        _cog(news_enabled=False, news_channel_id=1,
+             news_role_id=2)._report_schedule()
+    assert "NEWS_ENABLED" in caplog.records[0].getMessage()
+
+
+# --------------------------------------------------------------------------
+# Category picker
+# --------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_autocomplete_offers_every_category() -> None:
+    """The topic parameter was free text, so the names were undiscoverable."""
+    choices = await NewsCog.topic_autocomplete(_cog(), MagicMock(), "")
+    assert len(choices) == len(TOPICS) == 15
+    assert {c.value for c in choices} == {spec.key for spec in TOPICS}
+
+
+@pytest.mark.asyncio
+async def test_autocomplete_filters_as_you_type() -> None:
+    cog = _cog()
+    assert [c.value for c in
+            await NewsCog.topic_autocomplete(cog, MagicMock(), "sci")] == ["science"]
+    assert [c.value for c in
+            await NewsCog.topic_autocomplete(cog, MagicMock(), "relig")] == ["religion"]
+
+
+@pytest.mark.asyncio
+async def test_autocomplete_matches_the_display_heading_too() -> None:
+    """Someone typing "artificial" should find the ai category."""
+    choices = await NewsCog.topic_autocomplete(_cog(), MagicMock(), "artificial")
+    assert [c.value for c in choices] == ["ai"]
+
+
+@pytest.mark.asyncio
+async def test_autocomplete_never_exceeds_discords_limit() -> None:
+    choices = await NewsCog.topic_autocomplete(_cog(), MagicMock(), "")
+    assert len(choices) <= 25
+
+
+# --------------------------------------------------------------------------
+# Per-category sourcing
+# --------------------------------------------------------------------------
+
+def test_every_category_has_a_source_of_its_own() -> None:
+    """A category with neither a curated section nor a query is unreachable."""
+    for spec in TOPICS:
+        assert spec.google_topics or spec.query, spec.key
+
+
+def test_categories_without_a_curated_section_still_have_a_search() -> None:
+    for key in ("law", "philosophy", "religion", "history", "education"):
+        spec = TOPICS_BY_KEY[key]
+        assert not spec.google_topics
+        assert len(spec.query) > 20, f"{key} needs a real search query"
+
+
+def test_queries_are_search_expressions_not_keyword_soup() -> None:
+    """Bare term lists match loosely; OR expressions target the category."""
+    for spec in TOPICS:
+        assert " OR " in spec.query, f"{spec.key}: {spec.query!r}"
+
+
+def test_the_pool_draws_on_several_editions_and_sections() -> None:
+    from utils.news_feeds import POOL_REGIONS
+    sections = {t for spec in TOPICS for t in spec.google_topics}
+    assert len(POOL_REGIONS) >= 3, "one edition gives a one-country digest"
+    assert len(sections) >= 6, "narrow categories starve on a general feed alone"
+
+
+def test_business_and_sport_map_to_their_own_curated_sections() -> None:
+    assert "BUSINESS" in TOPICS_BY_KEY["economics"].google_topics
+    assert "SPORTS" in TOPICS_BY_KEY["sports"].google_topics
+    assert "HEALTH" in TOPICS_BY_KEY["health"].google_topics
+    assert "WORLD" in TOPICS_BY_KEY["international"].google_topics

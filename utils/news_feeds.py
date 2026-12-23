@@ -125,6 +125,10 @@ class TopicSpec:
     # These carry the load: a section feed is almost always broader than the
     # topic it is feeding, so without them UK general news lands in politics.
     exclude: tuple[str, ...] = ()
+    # Google News topic sections. Google curates these across every publisher
+    # it indexes, so a category sourced from one is drawn from the whole news
+    # web rather than from one broadcaster's desk.
+    google_topics: tuple[str, ...] = ()
 
 
 # The server's fifteen debate forums, in forum order. Dynamic ordering at post
@@ -148,192 +152,231 @@ _INCIDENT = (
 
 TOPICS: tuple[TopicSpec, ...] = (
     TopicSpec(
-        "politics", "POLITICS AND GOVERNMENT", ("politics",),
-        "politics government election parliament policy",
+        'politics', 'POLITICS AND GOVERNMENT',
+        google_topics=('NATION', 'WORLD'),
+        bbc_sections=('politics',),
+        query='government OR parliament OR election OR legislation OR "prime minister" OR president',
         include=(
-            "election", "parliament", "congress", "senate", "mp", "mps",
-            "minister", "prime minister", "president", "chancellor", "cabinet",
-            "government", "policy", "legislation", "bill", "law passed",
-            "vote", "voters", "ballot", "referendum", "campaign", "party",
-            "labour", "conservative", "democrat", "republican", "lawmaker",
-            "veto", "coalition", "downing street", "white house", "budget",
-            "manifesto", "reshuffle", "constituency", "devolution",
+            'election', 'parliament', 'congress', 'senate', 'mp', 'mps',
+            'minister', 'prime minister', 'president', 'chancellor',
+            'cabinet', 'government', 'policy', 'legislation', 'bill',
+            'law passed', 'vote', 'voters', 'ballot', 'referendum',
+            'campaign', 'party', 'labour', 'conservative', 'democrat',
+            'republican', 'lawmaker', 'veto', 'coalition', 'downing street',
+            'white house', 'budget', 'manifesto', 'reshuffle',
+            'constituency', 'devolution',
         ),
-        # Without this, BBC's general UK feed fills politics with crime.
-        exclude=_INCIDENT + ("match", "goal", "league", "film", "album"),
+        exclude=_INCIDENT + ('match', 'goal', 'league', 'film', 'album'),
     ),
     TopicSpec(
-        "law", "LAW AND JUSTICE", (),
-        "court ruling trial verdict lawsuit supreme court",
+        'law', 'LAW AND JUSTICE',
+        google_topics=(),
+        bbc_sections=(),
+        query='"court ruling" OR "supreme court" OR "trial verdict" OR lawsuit OR sentenced OR convicted',
         include=(
-            "court", "trial", "judge", "jury", "verdict", "sentenced",
-            "sentencing", "convicted", "conviction", "acquitted", "lawsuit",
-            "sued", "prosecutor", "prosecution", "appeal", "appeals court",
-            "supreme court", "high court", "tribunal", "legal challenge",
-            "ruling", "ruled", "plea", "charges filed", "indicted",
-            "injunction", "settlement", "barrister", "attorney general",
-            "human rights case", "extradition",
+            'court', 'trial', 'judge', 'jury', 'verdict', 'sentenced',
+            'sentencing', 'convicted', 'conviction', 'acquitted', 'lawsuit',
+            'sued', 'prosecutor', 'prosecution', 'appeal', 'appeals court',
+            'supreme court', 'high court', 'tribunal', 'legal challenge',
+            'ruling', 'ruled', 'plea', 'charges filed', 'indicted',
+            'injunction', 'settlement', 'barrister', 'attorney general',
+            'human rights case', 'extradition',
         ),
-        exclude=("match", "goal", "league", "album", "box office"),
-    ),
-    TopicSpec(
-        "economics", "ECONOMICS AND BUSINESS", ("business",),
-        "economy business markets inflation trade",
-        include=(
-            "economy", "economic", "market", "markets", "stocks", "shares",
-            "inflation", "recession", "gdp", "trade", "tariff", "tariffs",
-            "exports", "imports", "business", "company", "firm", "earnings",
-            "profit", "losses", "jobs", "unemployment", "wages", "salary",
-            "bank", "central bank", "interest rate", "investment", "investors",
-            "merger", "takeover", "bankruptcy", "startup", "ipo", "currency",
-            "oil price", "housing market", "cost of living",
-        ),
-        exclude=_INCIDENT + ("match", "goal", "league"),
-    ),
-    TopicSpec(
-        "philosophy", "PHILOSOPHY AND ETHICS", (),
-        "ethics moral debate bioethics ethical questions", wide_only=True,
-        include=(
-            "ethics", "ethical", "ethicist", "moral", "morality", "bioethics",
-            "philosophy", "philosopher", "philosophical", "moral dilemma",
-            "right to die", "assisted dying", "consciousness", "free will",
-            "utilitarian", "moral question", "ethics committee",
+        exclude=(
+            'match', 'goal', 'league', 'album', 'box office',
         ),
     ),
     TopicSpec(
-        "religion", "RELIGION AND BELIEF", (),
-        "religion faith church mosque temple religious freedom", wide_only=True,
+        'economics', 'ECONOMICS AND BUSINESS',
+        google_topics=('BUSINESS',),
+        bbc_sections=('business',),
+        query='economy OR inflation OR markets OR trade OR unemployment OR "central bank"',
         include=(
-            "religion", "religious", "faith", "church", "mosque", "temple",
-            "synagogue", "gurdwara", "cathedral", "pope", "vatican", "bishop",
-            "archbishop", "priest", "imam", "rabbi", "monk", "clergy",
-            "christian", "muslim", "islam", "hindu", "buddhist", "jewish",
-            "sikh", "worship", "prayer", "pilgrimage", "scripture",
-            "theology", "atheist", "secular",
+            'economy', 'economic', 'market', 'markets', 'stocks', 'shares',
+            'inflation', 'recession', 'gdp', 'trade', 'tariff', 'tariffs',
+            'exports', 'imports', 'business', 'company', 'firm', 'earnings',
+            'profit', 'losses', 'jobs', 'unemployment', 'wages', 'salary',
+            'bank', 'central bank', 'interest rate', 'investment',
+            'investors', 'merger', 'takeover', 'bankruptcy', 'startup',
+            'ipo', 'currency', 'oil price', 'housing market',
+            'cost of living',
         ),
+        exclude=_INCIDENT + ('match', 'goal', 'league'),
     ),
     TopicSpec(
-        "science", "SCIENCE AND TECHNOLOGY", ("science", "technology"),
-        "science research discovery study technology",
-        include=(
-            "research", "researchers", "study", "scientists", "scientific",
-            "discovery", "experiment", "laboratory", "space", "nasa",
-            "spacecraft", "satellite", "rocket", "telescope", "astronomy",
-            "physics", "chemistry", "biology", "genome", "dna", "quantum",
-            "technology", "software", "hardware", "chip", "semiconductor",
-            "smartphone", "app", "internet", "cyber", "hacking", "data breach",
-            "robot", "engineering", "innovation",
-        ),
-        exclude=_INCIDENT,
-    ),
-    TopicSpec(
-        "ai", "ARTIFICIAL INTELLIGENCE", ("technology",),
-        "artificial intelligence AI model chatbot",
-        include=(
-            "artificial intelligence", "ai model", "ai system", "ai tool",
-            "chatbot", "openai", "anthropic", "deepmind", "chatgpt", "claude",
-            "gemini", "llm", "large language model", "machine learning",
-            "neural network", "deepfake", "generative ai", "algorithm",
-            "automation", "self-driving",
-        ),
-    ),
-    TopicSpec(
-        "environment", "ENVIRONMENT AND CLIMATE", ("science",),
-        "climate environment emissions wildlife pollution",
-        include=(
-            "climate", "climate change", "global warming", "emissions",
-            "carbon", "net zero", "pollution", "plastic", "wildlife",
-            "species", "endangered", "biodiversity", "conservation",
-            "deforestation", "rainforest", "ecosystem", "renewable",
-            "solar power", "wind farm", "fossil fuel", "flooding", "flood",
-            "drought", "wildfire", "heatwave", "hurricane", "cyclone",
-            "earthquake", "glacier", "sea level", "recycling",
-        ),
-    ),
-    TopicSpec(
-        "health", "HEALTH AND MEDICINE", ("health",),
-        "health medicine disease hospital vaccine",
-        include=(
-            "health", "healthcare", "hospital", "nhs", "doctor", "doctors",
-            "nurse", "patient", "patients", "disease", "virus", "infection",
-            "outbreak", "epidemic", "pandemic", "vaccine", "vaccination",
-            "cancer", "diabetes", "dementia", "medicine", "drug trial",
-            "treatment", "surgery", "mental health", "therapy", "diagnosis",
-            "obesity", "antibiotic", "clinical trial", "who warns",
-        ),
-    ),
-    TopicSpec(
-        "history", "HISTORY", (),
-        "archaeology historical discovery declassified ancient excavation",
+        'philosophy', 'PHILOSOPHY AND ETHICS',
+        google_topics=(),
+        bbc_sections=(),
+        query='ethics OR "ethical debate" OR bioethics OR "moral question" OR "assisted dying"',
         wide_only=True,
         include=(
-            "archaeology", "archaeologist", "archaeological", "excavation",
-            "excavated", "ancient", "artefact", "artifact", "fossil",
-            "historian", "historical", "medieval", "roman", "viking",
-            "egyptian", "prehistoric", "tomb", "ruins", "manuscript",
-            "heritage", "declassified", "anniversary of", "centuries old",
-            "shipwreck", "museum collection",
+            'ethics', 'ethical', 'ethicist', 'moral', 'morality',
+            'bioethics', 'philosophy', 'philosopher', 'philosophical',
+            'moral dilemma', 'right to die', 'assisted dying',
+            'consciousness', 'free will', 'utilitarian', 'moral question',
+            'ethics committee',
         ),
     ),
     TopicSpec(
-        "education", "EDUCATION", ("education",),
-        "education school university students teachers",
+        'religion', 'RELIGION AND BELIEF',
+        google_topics=(),
+        bbc_sections=(),
+        query='religion OR church OR mosque OR temple OR "religious freedom" OR "faith leaders"',
+        wide_only=True,
         include=(
-            "school", "schools", "pupils", "university", "universities",
-            "student", "students", "teacher", "teachers", "classroom",
-            "curriculum", "exam", "exams", "gcse", "a-level", "ofsted",
-            "tuition fees", "degree", "graduate", "college", "headteacher",
-            "education", "literacy", "apprenticeship", "nursery",
+            'religion', 'religious', 'faith', 'church', 'mosque', 'temple',
+            'synagogue', 'gurdwara', 'cathedral', 'pope', 'vatican',
+            'bishop', 'archbishop', 'priest', 'imam', 'rabbi', 'monk',
+            'clergy', 'christian', 'muslim', 'islam', 'hindu', 'buddhist',
+            'jewish', 'sikh', 'worship', 'prayer', 'pilgrimage', 'scripture',
+            'theology', 'atheist', 'secular',
+        ),
+    ),
+    TopicSpec(
+        'science', 'SCIENCE AND TECHNOLOGY',
+        google_topics=('SCIENCE', 'TECHNOLOGY'),
+        bbc_sections=('science', 'technology'),
+        query='"scientific study" OR "research finding" OR "space mission" OR discovery',
+        include=(
+            'research', 'researchers', 'study', 'scientists', 'scientific',
+            'discovery', 'experiment', 'laboratory', 'space', 'nasa',
+            'spacecraft', 'satellite', 'rocket', 'telescope', 'astronomy',
+            'physics', 'chemistry', 'biology', 'genome', 'dna', 'quantum',
+            'technology', 'software', 'hardware', 'chip', 'semiconductor',
+            'smartphone', 'app', 'internet', 'cyber', 'hacking',
+            'data breach', 'robot', 'engineering', 'innovation',
         ),
         exclude=_INCIDENT,
     ),
     TopicSpec(
-        "international", "INTERNATIONAL RELATIONS", ("world",),
-        "diplomacy united nations treaty foreign policy summit",
+        'ai', 'ARTIFICIAL INTELLIGENCE',
+        google_topics=('TECHNOLOGY',),
+        bbc_sections=('technology',),
+        query='"artificial intelligence" OR "AI model" OR "machine learning" OR chatbot',
         include=(
-            "united nations", "un security council", "treaty", "summit",
-            "diplomatic", "diplomacy", "embassy", "ambassador", "sanctions",
-            "foreign minister", "foreign secretary", "nato", "european union",
-            "alliance", "ceasefire", "peace talks", "peace deal", "war",
-            "troops", "military", "invasion", "border dispute", "refugees",
-            "aid convoy", "peacekeepers", "bilateral", "trade deal",
-            "geneva", "brussels",
+            'artificial intelligence', 'ai model', 'ai system', 'ai tool',
+            'chatbot', 'openai', 'anthropic', 'deepmind', 'chatgpt',
+            'claude', 'gemini', 'llm', 'large language model',
+            'machine learning', 'neural network', 'deepfake',
+            'generative ai', 'algorithm', 'automation', 'self-driving',
         ),
     ),
     TopicSpec(
-        "society", "SOCIETY AND CULTURE", ("uk",),
-        "society culture social issues inequality community crime",
+        'environment', 'ENVIRONMENT AND CLIMATE',
+        google_topics=('SCIENCE',),
+        bbc_sections=('science',),
+        query='"climate change" OR emissions OR wildlife OR pollution OR conservation',
+        include=(
+            'climate', 'climate change', 'global warming', 'emissions',
+            'carbon', 'net zero', 'pollution', 'plastic', 'wildlife',
+            'species', 'endangered', 'biodiversity', 'conservation',
+            'deforestation', 'rainforest', 'ecosystem', 'renewable',
+            'solar power', 'wind farm', 'fossil fuel', 'flooding', 'flood',
+            'drought', 'wildfire', 'heatwave', 'hurricane', 'cyclone',
+            'earthquake', 'glacier', 'sea level', 'recycling',
+        ),
+    ),
+    TopicSpec(
+        'health', 'HEALTH AND MEDICINE',
+        google_topics=('HEALTH',),
+        bbc_sections=('health',),
+        query='"public health" OR "disease outbreak" OR vaccine OR hospital OR "medical study"',
+        include=(
+            'health', 'healthcare', 'hospital', 'nhs', 'doctor', 'doctors',
+            'nurse', 'patient', 'patients', 'disease', 'virus', 'infection',
+            'outbreak', 'epidemic', 'pandemic', 'vaccine', 'vaccination',
+            'cancer', 'diabetes', 'dementia', 'medicine', 'drug trial',
+            'treatment', 'surgery', 'mental health', 'therapy', 'diagnosis',
+            'obesity', 'antibiotic', 'clinical trial', 'who warns',
+        ),
+    ),
+    TopicSpec(
+        'history', 'HISTORY',
+        google_topics=(),
+        bbc_sections=(),
+        query='archaeology OR "archaeological discovery" OR "ancient excavation" OR "declassified documents"',
+        wide_only=True,
+        include=(
+            'archaeology', 'archaeologist', 'archaeological', 'excavation',
+            'excavated', 'ancient', 'artefact', 'artifact', 'fossil',
+            'historian', 'historical', 'medieval', 'roman', 'viking',
+            'egyptian', 'prehistoric', 'tomb', 'ruins', 'manuscript',
+            'heritage', 'declassified', 'anniversary of', 'centuries old',
+            'shipwreck', 'museum collection',
+        ),
+    ),
+    TopicSpec(
+        'education', 'EDUCATION',
+        google_topics=(),
+        bbc_sections=('education',),
+        query='schools OR universities OR students OR "education policy" OR exams',
+        include=(
+            'school', 'schools', 'pupils', 'university', 'universities',
+            'student', 'students', 'teacher', 'teachers', 'classroom',
+            'curriculum', 'exam', 'exams', 'gcse', 'a-level', 'ofsted',
+            'tuition fees', 'degree', 'graduate', 'college', 'headteacher',
+            'education', 'literacy', 'apprenticeship', 'nursery',
+        ),
+        exclude=_INCIDENT,
+    ),
+    TopicSpec(
+        'international', 'INTERNATIONAL RELATIONS',
+        google_topics=('WORLD',),
+        bbc_sections=('world',),
+        query='"united nations" OR diplomacy OR treaty OR summit OR sanctions OR ceasefire',
+        include=(
+            'united nations', 'un security council', 'treaty', 'summit',
+            'diplomatic', 'diplomacy', 'embassy', 'ambassador', 'sanctions',
+            'foreign minister', 'foreign secretary', 'nato',
+            'european union', 'alliance', 'ceasefire', 'peace talks',
+            'peace deal', 'war', 'troops', 'military', 'invasion',
+            'border dispute', 'refugees', 'aid convoy', 'peacekeepers',
+            'bilateral', 'trade deal', 'geneva', 'brussels',
+        ),
+    ),
+    TopicSpec(
+        'society', 'SOCIETY AND CULTURE',
+        google_topics=('NATION',),
+        bbc_sections=('uk',),
+        query='"social issues" OR inequality OR housing OR immigration OR protest OR community',
         include=_INCIDENT + (
-            "community", "social", "society", "inequality", "poverty",
-            "homeless", "housing", "immigration", "migrants", "asylum",
-            "protest", "protesters", "strike", "charity", "volunteers",
-            "welfare", "benefits", "discrimination", "racism", "gender",
-            "lgbt", "disability", "family", "culture", "tradition",
-            "crime", "knife crime", "antisocial", "disorder", "neighbourhood",
+            'community', 'social', 'society', 'inequality', 'poverty',
+            'homeless', 'housing', 'immigration', 'migrants', 'asylum',
+            'protest', 'protesters', 'strike', 'charity', 'volunteers',
+            'welfare', 'benefits', 'discrimination', 'racism', 'gender',
+            'lgbt', 'disability', 'family', 'culture', 'tradition', 'crime',
+            'knife crime', 'antisocial', 'disorder', 'neighbourhood',
         ),
-        exclude=("match", "goal", "league", "box office"),
-    ),
-    TopicSpec(
-        "sports", "SPORTS", ("sport",), "sport match tournament championship",
-        include=(
-            "football", "cricket", "tennis", "rugby", "golf", "boxing",
-            "olympics", "olympic", "athletics", "swimming", "cycling",
-            "formula 1", "f1", "premier league", "champions league",
-            "world cup", "match", "fixture", "goal", "goals", "striker",
-            "manager", "coach", "squad", "transfer", "tournament",
-            "championship", "title race", "player", "wicket", "innings",
+        exclude=(
+            'match', 'goal', 'league', 'box office',
         ),
     ),
     TopicSpec(
-        "entertainment", "ENTERTAINMENT AND MEDIA", ("entertainment",),
-        "film music television media streaming",
+        'sports', 'SPORTS',
+        google_topics=('SPORTS',),
+        bbc_sections=('sport',),
+        query='football OR cricket OR tennis OR olympics OR championship OR league',
         include=(
-            "film", "movie", "cinema", "box office", "director", "actor",
-            "actress", "music", "album", "single", "song", "singer", "band",
-            "concert", "tour dates", "festival", "television", "tv series",
-            "drama series", "documentary", "netflix", "bbc one", "streaming",
-            "celebrity", "award", "awards", "oscar", "bafta", "grammy",
-            "theatre", "podcast", "video game",
+            'football', 'cricket', 'tennis', 'rugby', 'golf', 'boxing',
+            'olympics', 'olympic', 'athletics', 'swimming', 'cycling',
+            'formula 1', 'f1', 'premier league', 'champions league',
+            'world cup', 'match', 'fixture', 'goal', 'goals', 'striker',
+            'manager', 'coach', 'squad', 'transfer', 'tournament',
+            'championship', 'title race', 'player', 'wicket', 'innings',
+        ),
+    ),
+    TopicSpec(
+        'entertainment', 'ENTERTAINMENT AND MEDIA',
+        google_topics=('ENTERTAINMENT',),
+        bbc_sections=('entertainment',),
+        query='film OR music OR television OR streaming OR awards OR festival',
+        include=(
+            'film', 'movie', 'cinema', 'box office', 'director', 'actor',
+            'actress', 'music', 'album', 'single', 'song', 'singer', 'band',
+            'concert', 'tour dates', 'festival', 'television', 'tv series',
+            'drama series', 'documentary', 'netflix', 'bbc one', 'streaming',
+            'celebrity', 'award', 'awards', 'oscar', 'bafta', 'grammy',
+            'theatre', 'podcast', 'video game',
         ),
     ),
 )
@@ -646,6 +689,28 @@ NEWS_REGIONS: tuple[tuple[str, str], ...] = (
 )
 
 GOOGLE_NEWS_TOP = "https://news.google.com/rss"
+GOOGLE_NEWS_TOPIC = "https://news.google.com/rss/headlines/section/topic"
+
+# Editions used for the shared pool. Every Google topic is fetched once per
+# edition, so this stays shorter than the full region list; the remaining
+# regions still arrive through the per-category searches, and the allowlist
+# spans all of them either way.
+POOL_REGIONS: tuple[tuple[str, str], ...] = (
+    ("US", "en-US"), ("GB", "en-GB"), ("IN", "en-IN"), ("AU", "en-AU"),
+)
+
+
+async def fetch_google_topic(session: aiohttp.ClientSession, topic: str,
+                             gl: str, hl: str) -> list[NewsStory]:
+    """One of Google's curated sections, as a country's edition ranks it.
+
+    These are the breadth a single broadcaster cannot give: Google assembles
+    each section from every publisher it indexes, so a category sourced from
+    one is drawn from the whole news web.
+    """
+    xml = await _get(session, f"{GOOGLE_NEWS_TOPIC}/{topic}",
+                     params={"hl": hl, "gl": gl, "ceid": f"{gl}:en"})
+    return parse_feed(xml, limit=30, strip_suffix=True)
 
 
 async def fetch_regional_top(session: aiohttp.ClientSession, gl: str,
@@ -691,24 +756,24 @@ async def collect_pool(session: aiohttp.ClientSession, *, max_age_hours: int = 2
                        exclude_urls: set[str] | None = None) -> list[NewsStory]:
     """Fetch the day's news worldwide, from vetted outlets only.
 
-    Three things happen here that did not when this pulled from one
-    broadcaster:
+    The pool is built from Google's curated topic sections across several
+    national editions. Earlier versions read a broadcaster's own sections plus
+    a general headline feed, which meant narrow categories -- law, education,
+    history -- were starved, because a general feed is mostly the day's top
+    politics. Sourcing each section separately gives every category its own
+    supply from the whole news web.
 
-    * **Breadth.** Several national editions of Google News are read, not just
-      one country's, so the pool is not all-UK or all-US. BBC's own section
-      feeds are still read directly because they are reliable and carry real
-      summaries, but they are now one source among many.
-    * **Trust.** Everything is filtered against the allowlist before it can be
-      considered. A story from a domain nobody vetted never enters the pool.
-    * **Prominence.** Duplicate reports of one story are merged rather than
-      discarded, so the number of independent outlets that ran it becomes the
-      signal for whether it is a major story.
+    BBC's direct feeds are still read, because their summaries are real
+    sentences rather than Google's list of related headlines, but they are now
+    one source among many rather than the backbone.
     """
     exclude = exclude_urls or set()
     groups: list[list[NewsStory]] = []
 
-    for gl, hl in NEWS_REGIONS:
-        groups.append(await fetch_regional_top(session, gl, hl))
+    wanted = {t for spec in TOPICS for t in spec.google_topics}
+    for gl, hl in POOL_REGIONS:
+        for topic in sorted(wanted):
+            groups.append(await fetch_google_topic(session, topic, gl, hl))
 
     for section in BBC_FEEDS:
         groups.append(await fetch_bbc_section(session, section))
@@ -722,26 +787,31 @@ async def collect_pool(session: aiohttp.ClientSession, *, max_age_hours: int = 2
 async def collect_topic(session: aiohttp.ClientSession, spec: TopicSpec, *,
                         max_age_hours: int = 24, want: int = 3,
                         exclude_urls: set[str] | None = None) -> list[NewsStory]:
-    """Targeted worldwide search for one topic, to top up a thin bucket.
+    """Search the news web for one category specifically.
 
-    This carries history, philosophy and religion, which no section feed
-    covers. Searches run across a few editions rather than one, and results
-    pass the same allowlist and the same classifier as everything else -- a
-    search for "ethics" that returns a football story is still rejected.
+    Used to top up a category the shared pool left thin, and as the only
+    supply for the four that no curated section covers -- law, philosophy,
+    religion and history. Searching across editions rather than one means a
+    category is not limited to what one country's press happened to run.
+
+    Results pass the same allowlist and the same classifier as everything
+    else, so a search for "ethics" that returns a football story is rejected.
     """
     exclude = exclude_urls or set()
     groups: list[list[NewsStory]] = []
 
+    for topic in spec.google_topics:
+        groups.append(await fetch_google_topic(session, topic, "US", "en-US"))
     for section in spec.bbc_sections:
         groups.append(await fetch_bbc_section(session, section))
 
-    for gl, hl in (("IN", "en-IN"), ("US", "en-US"), ("GB", "en-GB")):
+    for gl, hl in (("US", "en-US"), ("IN", "en-IN"), ("GB", "en-GB")):
         xml = await _get(
             session, GOOGLE_NEWS_RSS,
             params={"q": f"when:{max_age_hours}h {spec.query}", "hl": hl,
                     "gl": gl, "ceid": f"{gl}:en"},
         )
-        groups.append(parse_feed(xml, limit=20, strip_suffix=True))
+        groups.append(parse_feed(xml, limit=25, strip_suffix=True))
         candidate = filter_fresh(filter_trusted(dedupe_stories(groups)),
                                  max_age_hours=max_age_hours)
         candidate = [c for c in candidate
