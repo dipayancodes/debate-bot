@@ -553,3 +553,97 @@ async def test_the_recount_progress_counter_reports_both_totals(db: Database) ->
                                    created_at=0.0, counted=message_id < 3)
     stored, counted = await db.count_all_rank_messages()
     assert (stored, counted) == (5, 3)
+
+
+# ---------------------------------------------------------------------------
+# The startup gate
+#
+# _worker_loop opened with `await self._startup_ready.wait()`. That event is
+# set only at the end of startup preparation, which calls guild.chunk() --
+# a coroutine that waits on gateway member chunks and, if the Server Members
+# intent is off or chunking stalls, never returns and never raises. One hung
+# call there meant the worker drained nothing for the whole run of the bot,
+# so every future a backfill waited on was stranded and a recount sat at
+# "0 counted" forever with nothing logged.
+# ---------------------------------------------------------------------------
+
+def _source(name: str) -> str:
+    return (Path(__file__).resolve().parents[1] / name).read_text(encoding="utf-8")
+
+
+def test_the_worker_does_not_wait_for_startup_preparation() -> None:
+    source = _source("cogs/progression.py")
+    worker = source[source.index("async def _worker_loop"):]
+    worker = worker[: worker.index("async def _process_batch")]
+    assert "_startup_ready.wait()" not in worker, (
+        "gating the worker on startup preparation strands every backfill future"
+    )
+
+
+def test_counting_a_message_does_not_wait_for_startup_preparation() -> None:
+    source = _source("cogs/progression.py")
+    batch = source[source.index("async def _process_batch"):]
+    batch = batch[: batch.index("def _finish_job")]
+    assert "_startup_ready.wait()" not in batch
+    # granting a role is still gated, just never by blocking
+    assert "_startup_ready.is_set()" in batch
+
+
+def test_every_guild_chunk_is_bounded() -> None:
+    """guild.chunk() hangs rather than raising, so it needs a deadline."""
+    source = _source("cogs/progression.py")
+    # A call site always awaits; prose and the constant's comment do not.
+    code = [
+        line.strip() for line in source.splitlines()
+        if "guild.chunk(" in line and "await" in line
+    ]
+    assert len(code) == 1, f"every chunk call needs the timeout helper: {code}"
+    assert "asyncio.wait_for" in code[0], code[0]
+    helper = source[source.index("async def _chunk_guild"):]
+    helper = helper[: helper.index("async def _reconcile_all_members")]
+    assert "asyncio.wait_for" in helper
+    assert "CHUNK_TIMEOUT" in helper
+
+
+def test_a_backfill_never_waits_on_the_worker_forever() -> None:
+    source = _source("cogs/progression.py")
+    backfill = source[source.index("async def _backfill_guild"):]
+    backfill = backfill[: backfill.index("async def _await_batch")]
+    assert "asyncio.gather" not in backfill, (
+        "an unbounded gather here is what makes a stall look like progress"
+    )
+    assert backfill.count("_await_batch") == 2
+
+
+@pytest.mark.asyncio
+async def test_a_dead_worker_is_reported_rather_than_waited_on() -> None:
+    cog = ProgressionCog.__new__(ProgressionCog)
+    cog.queue = asyncio.PriorityQueue()
+    cog._worker = None
+
+    never = asyncio.get_running_loop().create_future()
+    channel = MagicMock()
+    channel.name = "personal"
+
+    with pytest.raises(RuntimeError) as caught:
+        await cog._await_batch([never], channel, timeout=0.05)
+
+    message = str(caught.value)
+    assert "personal" in message
+    assert "Worker alive: False" in message
+    assert "Nothing was lost" in message
+    never.cancel()
+
+
+def test_a_stall_is_only_reported_when_work_is_actually_waiting() -> None:
+    """Between channels the counted total is flat too; that is not a stall."""
+    idle = RecountProgress()
+    idle.queue_depth = 0
+    assert "stopped" not in idle.render()
+
+    stalled = RecountProgress()
+    stalled.queue_depth = 12
+    stalled.stalled = True
+    text = stalled.render()
+    assert "12 queued" in text
+    assert "worker" in text.lower()

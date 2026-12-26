@@ -77,6 +77,14 @@ MAX_JOB_ATTEMPTS = 5
 RECOUNT_EDIT_INTERVAL = 4.0
 RECOUNT_LOG_INTERVAL = 60.0
 
+# Deadlines. Every one of these exists because something that should finish
+# in seconds can instead wait forever, and a scan that waits forever looks
+# exactly like a scan that is working.
+CHUNK_TIMEOUT = 60.0          # guild.chunk() waiting on gateway member chunks
+STARTUP_PREP_TIMEOUT = 300.0  # the one-time role backup and reconcile
+BATCH_WAIT_TIMEOUT = 180.0    # a backfill batch waiting on the worker
+STALL_WARNING_SECONDS = 45.0  # counted total frozen while jobs queue up
+
 
 BAR_WIDTH = 18
 
@@ -118,6 +126,8 @@ class RecountProgress:
     members_done: int = 0
     promotions: int = 0
     skipped: list[str] = field(default_factory=list)
+    queue_depth: int = 0
+    stalled: bool = False
     started_at: float = field(default_factory=time.monotonic)
     finished: bool = False
     failed: str = ""
@@ -146,6 +156,13 @@ class RecountProgress:
             f"**{self.messages_seen:,}** messages read \u2014 "
             f"**{self.messages_counted:,}** counted"
         )
+        if self.queue_depth and not self.finished and not self.failed:
+            lines.append(f"{self.queue_depth} queued for counting")
+        if self.stalled:
+            lines.append(
+                "\u26a0\ufe0f **Nothing has been counted for a while.** The worker "
+                "may have stopped; this will time out rather than hang."
+            )
 
         if self.members_total:
             fraction = self.members_done / self.members_total
@@ -249,22 +266,37 @@ class ProgressionCog(commands.Cog):
 
     async def _prepare_and_backfill(self, guild: discord.Guild) -> None:
         try:
-            await self._backup_and_reset_progression_roles(guild)
-            await self._reconcile_all_members(guild)
+            # Bounded, because everything that grants a role waits on the
+            # event set below. Preparation that overruns is logged and left
+            # behind rather than allowed to hold the rest of the cog back.
+            await asyncio.wait_for(
+                self._prepare_roles(guild), timeout=STARTUP_PREP_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            log.error(
+                "Rank role preparation for guild %s did not finish within %.0fs; "
+                "continuing without it. Counting is unaffected.",
+                guild.id, STARTUP_PREP_TIMEOUT,
+            )
         except Exception:
             log.exception("Could not prepare rank roles in guild %s", guild.id)
         finally:
             self._startup_ready.set()
         await self._backfill_guild(guild)
 
+    async def _prepare_roles(self, guild: discord.Guild) -> None:
+        await self._backup_and_reset_progression_roles(guild)
+        await self._reconcile_all_members(guild)
+
     async def _backup_and_reset_progression_roles(self, guild: discord.Guild) -> None:
         flag = f"progression_roles_reset_{guild.id}"
         if await self.bot.db.migration_flag_exists(flag):
             return
-        try:
-            await guild.chunk(cache=True)
-        except (discord.Forbidden, discord.HTTPException):
-            log.exception("Could not load the member list for the one-time progression role backup")
+        if not await self._chunk_guild(guild):
+            log.warning(
+                "Skipping the one-time progression role backup: the member "
+                "list could not be loaded. It will be retried on next start."
+            )
             return
         roles = progression_roles(guild, self.bot.config)
         role_ids = {role.id for role in roles}
@@ -341,17 +373,37 @@ class ProgressionCog(commands.Cog):
         await self.bot.db.set_migration_flag(flag)
         log.info("Backed up and reset progression roles for %d members in guild %s", len(members), guild.id)
 
+    async def _chunk_guild(self, guild: discord.Guild) -> bool:
+        """Load the member list, giving up rather than waiting forever.
+
+        guild.chunk() waits on member chunks arriving over the gateway. If
+        the Server Members intent is not enabled, or chunking simply stalls,
+        it never returns and never raises -- which previously froze startup
+        preparation, and with it everything waiting on _startup_ready.
+        """
+        if guild.chunked:
+            return True
+        try:
+            await asyncio.wait_for(guild.chunk(cache=True), timeout=CHUNK_TIMEOUT)
+            return True
+        except asyncio.TimeoutError:
+            log.warning(
+                "Timed out loading the member list for guild %s after %.0fs. "
+                "Check that the Server Members intent is enabled in the "
+                "Discord developer portal; ranks will use cached members only.",
+                guild.id, CHUNK_TIMEOUT,
+            )
+        except discord.HTTPException as exc:
+            log.warning("Could not load the member list for guild %s: %s", guild.id, exc)
+        return False
+
     async def _reconcile_all_members(
         self,
         guild: discord.Guild,
         progress: RecountProgress | None = None,
         notify: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
-        if not guild.chunked:
-            try:
-                await guild.chunk(cache=True)
-            except discord.HTTPException:
-                pass
+        await self._chunk_guild(guild)
         members = [member for member in guild.members if not member.bot]
         if progress is not None:
             progress.phase = "Applying ranks"
@@ -712,7 +764,16 @@ class ProgressionCog(commands.Cog):
         await self.queue.put((priority, self._sequence, job))
 
     async def _worker_loop(self) -> None:
-        await self._startup_ready.wait()
+        # This used to wait on _startup_ready before touching the queue. That
+        # made one hung step in startup preparation -- guild.chunk() waiting
+        # on member chunks that never arrive, say -- disable counting for the
+        # entire run of the bot: the worker never drained a single job, so
+        # every future a backfill waited on was stranded, and a recount sat at
+        # "0 counted" indefinitely with nothing logged.
+        #
+        # Writing a counted message to the database is safe before the
+        # one-time role backup finishes. Only granting roles has to wait, and
+        # that is gated at the point of use further down.
         while True:
             _priority, _sequence, first = await self.queue.get()
             jobs = [first]
@@ -733,7 +794,6 @@ class ProgressionCog(commands.Cog):
                     self.queue.task_done()
 
     async def _process_batch(self, jobs: list[RankJob]) -> None:
-        await self._startup_ready.wait()
         pending: list[RankJob] = []
         for job in jobs:
             async with get_user_lock(job.guild_id, job.user_id):
@@ -797,7 +857,11 @@ class ProgressionCog(commands.Cog):
             if inserted and counted:
                 guild = self.bot.get_guild(job.guild_id)
                 member = guild.get_member(job.user_id) if guild else None
-                if member:
+                # Skipped rather than awaited while startup preparation is
+                # still running: a backfill reconciles every member at the
+                # end regardless, so nothing is lost, and the worker keeps
+                # draining instead of blocking behind the role backup.
+                if member and self._startup_ready.is_set():
                     await self._reconcile_member(member, announce=not job.backfill)
         await asyncio.sleep(0.35)
 
@@ -906,6 +970,8 @@ class ProgressionCog(commands.Cog):
                 except Exception:
                     log.debug("Could not post recount progress to the bot log", exc_info=True)
 
+        stall = {"last_counted": -1, "since": time.monotonic()}
+
         async def refresh_counts() -> None:
             try:
                 stored, counted = await self.bot.db.count_all_rank_messages()
@@ -913,6 +979,16 @@ class ProgressionCog(commands.Cog):
                 return
             progress.messages_stored = stored
             progress.messages_counted = counted
+            progress.queue_depth = self.queue.qsize()
+            now = time.monotonic()
+            if counted != stall["last_counted"]:
+                stall["last_counted"] = counted
+                stall["since"] = now
+            # Only a stall: a scan with nothing waiting to be counted is
+            # simply between channels, which is not the same thing.
+            progress.stalled = (
+                progress.queue_depth > 0 and now - stall["since"] > STALL_WARNING_SECONDS
+            )
 
         async def ticker() -> None:
             """Keep the readout moving even inside one very long channel."""
@@ -992,7 +1068,7 @@ class ProgressionCog(commands.Cog):
                         )
                         pending.append(done)
                         if len(pending) >= BATCH_SIZE:
-                            await asyncio.gather(*pending)
+                            await self._await_batch(pending, channel)
                             pending.clear()
                     last_seen = message.id
                     if progress is not None:
@@ -1003,7 +1079,7 @@ class ProgressionCog(commands.Cog):
                         {"id": str(message.id), "author": message.author.display_name, "content": (message.content or "")[:700]}
                     )
                 if pending:
-                    await asyncio.gather(*pending)
+                    await self._await_batch(pending, channel)
                 await self.bot.db.set_rank_cursor(guild.id, channel.id, last_seen, complete=True)
                 total += 1
                 if progress is not None:
@@ -1039,6 +1115,33 @@ class ProgressionCog(commands.Cog):
             description=f"Completed history scan for {total} channels that were available to the bot.",
             color=discord.Color.green(),
         )
+
+    async def _await_batch(
+        self,
+        pending: list[asyncio.Future[None]],
+        channel: Any,
+        timeout: float | None = None,
+    ) -> None:
+        """Wait for a batch of queued messages to be processed, with a limit.
+
+        A backfill hands jobs to the worker and waits on their futures. If
+        the worker is not draining the queue, an unbounded wait here means
+        the scan stops dead with no error and no end -- the exact failure
+        this is here to prevent. A worker that has not touched the queue in
+        three minutes is not slow, it is broken, and saying so is worth more
+        than waiting politely forever.
+        """
+        limit = BATCH_WAIT_TIMEOUT if timeout is None else timeout
+        try:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=limit)
+        except asyncio.TimeoutError:
+            name = getattr(channel, "name", getattr(channel, "id", "?"))
+            alive = self._worker is not None and not self._worker.done()
+            raise RuntimeError(
+                f"The message worker stopped responding while reading #{name}. "
+                f"Worker alive: {alive}. Queue depth: {self.queue.qsize()}. "
+                f"Nothing was lost -- run /rankrecount again after a restart."
+            ) from None
 
     async def _backfill_channels(self, guild: discord.Guild) -> list[Any]:
         result: dict[int, Any] = {}
