@@ -2,10 +2,18 @@
 
 A classifier used to decide whether each message was "genuine debate
 participation", rejecting greetings, casual chat and anything it was unsure
-about. Ordinary conversation therefore scored nothing, voice time was never
-measured at all, and the first rank sat at 10,000 counted messages. These
-tests pin the replacement: a deterministic substance check, voice credited
-for active participation, and a ladder that can actually be climbed.
+about, so ordinary conversation scored nothing and voice time was never
+measured at all. These tests pin the replacement: a deterministic substance
+check, and voice credited only for active participation.
+
+They also pin the deliberate shape of the system. The ladder is a flat
+10,000 points a rank, and voice is weighted low (25 points an hour) and
+capped low (two hours a day) rather than dropped. That weighting is not
+timidity: Discord gives a bot no way to tell a member who is speaking from
+one who is idling unless the bot joins that exact channel, and it may hold
+only one voice connection per server, so presence is the only measurable
+signal and presence is trivially faked. The cap is what makes faking it
+worthless, and several tests below exist to keep it that way.
 """
 
 from __future__ import annotations
@@ -31,6 +39,7 @@ from utils.progression import PROGRESSION_RANKS, rank_index_for_count
 
 prefilter = ProgressionCog._prefilter
 is_active = ProgressionCog.is_actively_in_voice
+is_credited = ProgressionCog.is_credited_voice_channel
 
 
 @pytest_asyncio.fixture
@@ -163,15 +172,15 @@ async def test_voice_time_converts_to_score(db: Database) -> None:
     assert await db.get_voice_seconds(7) == 5 * VOICE_TICK_SECONDS
     assert await db.get_rank_score(
         7, seconds_per_point=VOICE_SECONDS_PER_POINT
-    ) == 1
+    ) == 2
 
 
 @pytest.mark.asyncio
-async def test_an_hour_of_voice_is_worth_twelve_points(db: Database) -> None:
+async def test_an_hour_of_voice_is_worth_twenty_five_points(db: Database) -> None:
     await db.add_voice_seconds(1, 7, 3600, day="2026-12-26")
     assert await db.get_rank_score(
         7, seconds_per_point=VOICE_SECONDS_PER_POINT
-    ) == 12
+    ) == 25
 
 
 @pytest.mark.asyncio
@@ -203,23 +212,26 @@ async def test_messages_and_voice_feed_one_score(db: Database) -> None:
     for message_id in range(10):
         await db.save_rank_message(message_id=message_id, user_id=7,
                                    channel_id=1, created_at=0.0, counted=True)
-    await db.add_voice_seconds(1, 7, 30 * 60, day="2026-12-26")  # 30 min = 6
+    await db.add_voice_seconds(1, 7, 30 * 60, day="2026-12-26")  # 30 min = 12
     assert await db.get_rank_score(
         7, seconds_per_point=VOICE_SECONDS_PER_POINT
-    ) == 16
+    ) == 22
 
 
 # ---------------------------------------------------------------------------
 # The ladder
 # ---------------------------------------------------------------------------
 
-def test_the_first_rank_is_actually_reachable() -> None:
-    """At the per-minute cap the old first rank was ~14 hours of nonstop
-    qualifying argument, so nobody in a small server ever left Newcomer."""
+def test_the_first_rank_cannot_be_rushed_in_an_afternoon() -> None:
+    """These are long-haul ranks by the server owner's choice.
+
+    The per-minute cap is the guard against someone spamming their way up:
+    even flat out at the cap, the first rank is many hours of qualifying
+    messages, so it cannot be farmed in a sitting.
+    """
     first_step = PROGRESSION_RANKS[1][1]
-    assert first_step <= 500
     hours_at_cap = first_step / MAX_COUNTED_PER_MINUTE / 60
-    assert hours_at_cap < 1
+    assert hours_at_cap > 8, f"{hours_at_cap:.1f}h at the per-minute cap"
 
 
 def test_the_ladder_rises_and_starts_at_zero() -> None:
@@ -239,17 +251,116 @@ def test_each_rank_costs_more_than_the_one_before() -> None:
 
 
 @pytest.mark.parametrize("score,expected", [
-    (0, "Newcomer"), (249, "Newcomer"), (250, "Debater"), (749, "Debater"),
-    (750, "Advocate"), (16_000, "Grandmaster"), (999_999, "Grandmaster"),
+    (0, "Newcomer"), (9_999, "Newcomer"), (10_000, "Debater"),
+    (19_999, "Debater"), (20_000, "Advocate"), (30_000, "Orator"),
+    (40_000, "Rhetorician"), (50_000, "Strategist"), (60_000, "Veteran"),
+    (70_000, "Grandmaster"), (999_999, "Grandmaster"),
 ])
 def test_a_score_maps_to_the_right_rank(score: int, expected: str) -> None:
     assert PROGRESSION_RANKS[rank_index_for_count(score)][0] == expected
 
 
-def test_voice_alone_can_carry_a_member_to_the_first_rank() -> None:
-    """Someone who only ever talks should still progress."""
-    hours = PROGRESSION_RANKS[1][1] * VOICE_SECONDS_PER_POINT / 3600
-    assert 5 < hours < 40, f"{hours:.1f} hours to the first rank on voice alone"
+def test_the_ladder_is_a_flat_ten_thousand_a_rank() -> None:
+    """Set deliberately by the server owner; a drift here is a regression."""
+    assert [threshold for _, threshold, _ in PROGRESSION_RANKS] == [
+        0, 10_000, 20_000, 30_000, 40_000, 50_000, 60_000, 70_000
+    ]
+
+
+def test_voice_is_worth_twenty_five_points_an_hour() -> None:
+    assert 3600 / VOICE_SECONDS_PER_POINT == 25
+
+
+def test_voice_credit_is_capped_at_two_hours_a_day() -> None:
+    assert VOICE_DAILY_CAP_SECONDS == 2 * 3600
+    points_a_day = VOICE_DAILY_CAP_SECONDS / VOICE_SECONDS_PER_POINT
+    assert points_a_day == 50
+
+
+def test_a_year_of_voice_alone_does_not_reach_the_second_rank() -> None:
+    """Voice is a bonus, not a path.
+
+    A bot cannot tell speaking from idling without joining the channel, so
+    presence is fakeable. The cap is what makes faking it pointless: even a
+    member credited the full two hours every single day for a year lands
+    just past the first rank and nowhere near the second.
+    """
+    a_year = 365 * VOICE_DAILY_CAP_SECONDS / VOICE_SECONDS_PER_POINT
+    assert PROGRESSION_RANKS[1][1] < a_year < PROGRESSION_RANKS[2][1]
+
+
+@pytest.mark.asyncio
+async def test_idling_past_the_cap_earns_nothing_more(db: Database) -> None:
+    """Ten hours asleep must score exactly what two hours awake scores."""
+    sleeper, arguer = 7, 8
+    for _ in range(10 * 60):  # ten hours of one-minute ticks
+        await db.add_voice_seconds(1, sleeper, VOICE_TICK_SECONDS,
+                                   day="2026-12-26",
+                                   daily_cap_seconds=VOICE_DAILY_CAP_SECONDS)
+    for _ in range(2 * 60):   # two hours of one-minute ticks
+        await db.add_voice_seconds(1, arguer, VOICE_TICK_SECONDS,
+                                   day="2026-12-26",
+                                   daily_cap_seconds=VOICE_DAILY_CAP_SECONDS)
+
+    assert await db.get_voice_seconds(sleeper) == VOICE_DAILY_CAP_SECONDS
+    assert await db.get_rank_score(
+        sleeper, seconds_per_point=VOICE_SECONDS_PER_POINT
+    ) == await db.get_rank_score(
+        arguer, seconds_per_point=VOICE_SECONDS_PER_POINT
+    )
+
+
+# ---------------------------------------------------------------------------
+# Which channels earn credit
+# ---------------------------------------------------------------------------
+
+CREATE_ROOM_CATEGORY = 1578656105117126696
+CREATE_ROOM_HUB = 1578656347942158466
+
+
+def _channel(channel_id: int, category_id: int | None = None) -> MagicMock:
+    channel = MagicMock()
+    channel.id = channel_id
+    channel.category_id = category_id
+    return channel
+
+
+def test_ordinary_voice_channels_earn_credit() -> None:
+    """Every voice channel counts: debate rooms, stages, gaming, lounges."""
+    for channel_id, category in [(111, 900), (222, 901), (333, None)]:
+        assert is_credited(
+            _channel(channel_id, category),
+            create_room_category_id=CREATE_ROOM_CATEGORY,
+            hub_channel_id=CREATE_ROOM_HUB,
+        ), channel_id
+
+
+@pytest.mark.parametrize("channel,reason", [
+    (_channel(5001, CREATE_ROOM_CATEGORY), "a room the join-to-create hub made"),
+    (_channel(CREATE_ROOM_HUB, CREATE_ROOM_CATEGORY), "the hub channel itself"),
+])
+def test_custom_rooms_earn_no_credit(channel: MagicMock, reason: str) -> None:
+    assert not is_credited(
+        channel,
+        create_room_category_id=CREATE_ROOM_CATEGORY,
+        hub_channel_id=CREATE_ROOM_HUB,
+    ), reason
+
+
+def test_a_custom_room_moved_out_of_its_category_still_earns_nothing() -> None:
+    """The category check alone would miss a room a moderator dragged out."""
+    moved = _channel(5002, category_id=901)
+    assert not is_credited(
+        moved,
+        create_room_category_id=CREATE_ROOM_CATEGORY,
+        hub_channel_id=CREATE_ROOM_HUB,
+        custom_room_ids=frozenset({5002}),
+    )
+
+
+def test_channel_eligibility_is_permissive_without_configuration() -> None:
+    """An unconfigured server credits every channel rather than none."""
+    assert is_credited(_channel(777, 900))
 
 
 # ---------------------------------------------------------------------------

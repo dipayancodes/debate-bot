@@ -45,10 +45,20 @@ MIN_MESSAGE_LETTERS = 6
 
 # Voice participation. Credited by polling rather than by timing joins and
 # leaves, so a restart costs at most one tick instead of a whole session.
+#
+# Voice is a bonus, not a path to a rank. A bot cannot hear who is actually
+# speaking without joining that exact channel, and it gets one voice
+# connection per server, so presence is all we can measure and presence is
+# easy to fake by sitting still. The daily cap, not the rate, is what makes
+# idling pointless: past two credited hours a day the clock stops, so a
+# member asleep in a channel for ten hours earns exactly what a member who
+# turned up and argued for two hours earns, and nothing for the other eight.
+# A full year of voice and not one message tops out around 18,000 points --
+# just past the first rank.
 VOICE_TICK_SECONDS = 60
-VOICE_SECONDS_PER_POINT = 300          # five minutes of voice = one point
-VOICE_DAILY_CAP_SECONDS = 10 * 3600    # ten hours a day, so a room left open
-                                       # overnight cannot farm a rank
+VOICE_SECONDS_PER_POINT = 144          # twenty-five points an hour
+VOICE_DAILY_CAP_SECONDS = 2 * 3600     # two hours a day, so idling past that
+                                       # earns nothing at all
 
 
 @dataclass(slots=True)
@@ -269,6 +279,57 @@ class ProgressionCog(commands.Cog):
         ]
         return bool(others)
 
+    @staticmethod
+    def is_credited_voice_channel(
+        channel: discord.abc.GuildChannel,
+        *,
+        create_room_category_id: int | None = None,
+        hub_channel_id: int | None = None,
+        custom_room_ids: frozenset[int] = frozenset(),
+    ) -> bool:
+        """Whether time in this voice channel earns rank credit.
+
+        Every voice channel counts except the member-made custom rooms. A
+        custom room is private space somebody opened for themselves and
+        their friends, so time spent in one is not participation in the
+        community, and crediting it would make the quietest corner of the
+        server the easiest place to farm a rank.
+
+        A room is recognised two ways, because either alone can be wrong: by
+        sitting in the join-to-create category, which catches every room the
+        hub makes, and by being tracked in personal_voice_rooms, which still
+        catches a room that was moved out of that category. The hub channel
+        itself is excluded too -- nobody stays in it, but it costs nothing to
+        be certain.
+
+        The AFK channel is handled by is_actively_in_voice, not here.
+        """
+        if hub_channel_id is not None and channel.id == hub_channel_id:
+            return False
+        if channel.id in custom_room_ids:
+            return False
+        category_id = getattr(channel, "category_id", None)
+        if create_room_category_id is not None and category_id == create_room_category_id:
+            return False
+        return True
+
+    async def _custom_room_ids(self, guild_id: int) -> frozenset[int]:
+        """Channel ids of the member-made rooms this guild currently tracks."""
+        try:
+            rows = await self.bot.db.list_voice_rooms(guild_id)
+        except Exception as exc:
+            # A failed lookup must not silently start crediting custom rooms,
+            # but the category check below still covers every room the hub
+            # made, so a tick is credited on that basis alone.
+            log.warning("Could not list custom voice rooms for guild %s: %s", guild_id, exc)
+            return frozenset()
+        ids: set[int] = set()
+        for row in rows:
+            channel_id = row.get("channel_id") if isinstance(row, dict) else None
+            if channel_id:
+                ids.add(int(channel_id))
+        return frozenset(ids)
+
     @tasks.loop(seconds=VOICE_TICK_SECONDS)
     async def voice_loop(self) -> None:
         """Credit a tick of voice time to everyone currently participating.
@@ -280,9 +341,18 @@ class ProgressionCog(commands.Cog):
         if VOICE_SECONDS_PER_POINT <= 0:
             return
         day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        config = self.bot.config
         for guild in self.bot.guilds:
             promoted: list[discord.Member] = []
+            custom_room_ids = await self._custom_room_ids(guild.id)
             for channel in guild.voice_channels:
+                if not self.is_credited_voice_channel(
+                    channel,
+                    create_room_category_id=getattr(config, "create_room_category_id", None),
+                    hub_channel_id=getattr(config, "create_room_hub_channel_id", None),
+                    custom_room_ids=custom_room_ids,
+                ):
+                    continue
                 for member in channel.members:
                     if member.bot or not self.is_actively_in_voice(member):
                         continue

@@ -8,22 +8,27 @@ import discord
 
 
 # Thresholds are a score, not a message count: text messages and credited
-# voice participation both feed it.
+# voice participation both feed it. One qualifying message is one point, and
+# an hour of credited voice is twenty-five, so the ladder is reached mainly
+# by writing. That is deliberate. Discord gives a bot no way to tell a
+# member who is speaking from one who is idling in a channel unless the bot
+# joins that exact channel, and it can hold only one voice connection per
+# server, so voice time is a proxy at best. It is weighted and capped low
+# (see cogs/progression.py) rather than dropped, which keeps it worth
+# something to the people who debate aloud without making it a way to climb
+# while asleep.
 #
-# The previous ladder started at 10,000 and ran to 70,000, which was
-# calibrated for a server with thousands of active debaters. With a cap of
-# twelve counted messages a minute, the first rank alone was fourteen hours
-# of uninterrupted qualifying argument, and nobody in a community of this
-# size would ever have left Newcomer.
+# The ladder is a flat 10,000 points a rank, set deliberately by the server
+# owner: these are long-haul ranks, not participation badges.
 PROGRESSION_RANKS: tuple[tuple[str, int, str], ...] = (
     ("Newcomer", 0, "newcomer_role_id"),
-    ("Debater", 250, "debater_role_id"),
-    ("Advocate", 750, "advocate_role_id"),
-    ("Orator", 1_750, "orator_role_id"),
-    ("Rhetorician", 3_500, "rhetorician_role_id"),
-    ("Strategist", 6_000, "strategist_role_id"),
-    ("Veteran", 10_000, "veteran_role_id"),
-    ("Grandmaster", 16_000, "grandmaster_role_id"),
+    ("Debater", 10_000, "debater_role_id"),
+    ("Advocate", 20_000, "advocate_role_id"),
+    ("Orator", 30_000, "orator_role_id"),
+    ("Rhetorician", 40_000, "rhetorician_role_id"),
+    ("Strategist", 50_000, "strategist_role_id"),
+    ("Veteran", 60_000, "veteran_role_id"),
+    ("Grandmaster", 70_000, "grandmaster_role_id"),
 )
 
 
