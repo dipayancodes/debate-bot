@@ -190,7 +190,7 @@ class Config:
 
     # Ranks, Welcome & Server Guide Channels
     rank_excluded_channel_ids: tuple[int, ...] = ()
-    progression_thresholds: tuple[int, ...] = (0, 10_000, 20_000, 30_000, 40_000, 50_000, 60_000, 70_000)
+    progression_thresholds: tuple[int, ...] = (0, 250, 750, 1750, 3500, 6000, 10000, 16000)
     member_milestones_channel_id: int | None = None
     # Daily news digest
     news_enabled: bool = True

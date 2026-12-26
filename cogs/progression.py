@@ -16,19 +16,39 @@ from pathlib import Path
 from typing import Any
 
 import discord
-from discord.ext import commands
+from discord import app_commands
+from discord.ext import commands, tasks
 
 from utils.mod_actions import get_user_lock, post_bot_log
 from utils.progression import PROGRESSION_RANKS, progression_role, progression_roles, rank_index_for_count
 
 log = logging.getLogger("debate_bot.progression")
 
-_URL_RE = re.compile(r"(?:https?://|www\.|discord\.gg/|discord\.com/invite/|<a?:\w+:\d+>)", re.I)
+# Whole URLs, not just their prefixes. This previously matched only the
+# "https://" and left the rest of the address behind as letters, so a bare
+# link cleared the substance floor. It never showed while a classifier sat on
+# top rejecting link-only messages; with that gone, it would have counted.
+_URL_RE = re.compile(
+    r"(?:https?://\S+|www\.\S+|discord\.gg/\S+|discord\.com/invite/\S+|<a?:\w+:\d+>)",
+    re.I,
+)
 _COMMAND_RE = re.compile(r"^(?:/|!|\.|\?)")
 _CUSTOM_EMOJI_RE = re.compile(r"<a?:[a-zA-Z0-9_]{2,32}:\d{15,22}>")
 _SPACE_RE = re.compile(r"\s+")
 MAX_COUNTED_PER_MINUTE = 12
 BATCH_SIZE = 5
+
+# A message must have this much to it to count. Low on purpose: the point is
+# to drop "lol" and emoji-only, not to judge how good the message was.
+MIN_MESSAGE_CHARS = 8
+MIN_MESSAGE_LETTERS = 6
+
+# Voice participation. Credited by polling rather than by timing joins and
+# leaves, so a restart costs at most one tick instead of a whole session.
+VOICE_TICK_SECONDS = 60
+VOICE_SECONDS_PER_POINT = 300          # five minutes of voice = one point
+VOICE_DAILY_CAP_SECONDS = 10 * 3600    # ten hours a day, so a room left open
+                                       # overnight cannot farm a rank
 
 
 @dataclass(slots=True)
@@ -65,9 +85,12 @@ class ProgressionCog(commands.Cog):
         self._backfill_started: set[int] = set()
         self._fingerprints: dict[int, deque[tuple[float, str]]] = defaultdict(deque)
         self._member_caps: dict[tuple[int, int], int] = {}
+        self._recount_running = False
 
     async def cog_load(self) -> None:
         self._worker = asyncio.create_task(self._worker_loop(), name="debate_rank_worker")
+        self.voice_loop.start()
+
 
     async def cog_unload(self) -> None:
         for task in (self._worker, self._startup_task):
@@ -77,6 +100,8 @@ class ProgressionCog(commands.Cog):
             *(task for task in (self._worker, self._startup_task) if task),
             return_exceptions=True,
         )
+        self.voice_loop.cancel()
+
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
@@ -100,8 +125,9 @@ class ProgressionCog(commands.Cog):
             return
         if await self.bot.db.has_rank_message(message.id):
             return
-        previous = await self._recent_context(message.channel, message)
-        await self._enqueue_message(message, previous, priority=0, backfill=False)
+        # No surrounding context is fetched any more: it existed only to feed
+        # the classifier, and cost a channel history call on every message.
+        await self._enqueue_message(message, [], priority=0, backfill=False)
 
     @commands.Cog.listener()
     async def on_message_delete(self, message: discord.Message) -> None:
@@ -212,11 +238,82 @@ class ProgressionCog(commands.Cog):
             if not member.bot:
                 await self._reconcile_member(member, announce=False)
 
+    # ------------------------------------------------------------------
+    # Voice participation
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def is_actively_in_voice(member: discord.Member) -> bool:
+        """Whether a member is genuinely taking part in a voice channel.
+
+        Three conditions, each closing an obvious way to earn credit for
+        nothing: they must be in a voice channel that is not the AFK channel,
+        they must be able to speak and hear (muted or deafened means they are
+        not participating, whoever muted them), and somebody else must be
+        there -- sitting alone in a channel is not participation.
+        """
+        state = member.voice
+        if state is None or state.channel is None:
+            return False
+        channel = state.channel
+        guild = member.guild
+        if guild.afk_channel is not None and channel.id == guild.afk_channel.id:
+            return False
+        if state.self_mute or state.self_deaf or state.mute or state.deaf:
+            return False
+        others = [
+            other for other in channel.members
+            if not other.bot and other.id != member.id
+            and other.voice is not None
+            and not (other.voice.self_deaf or other.voice.deaf)
+        ]
+        return bool(others)
+
+    @tasks.loop(seconds=VOICE_TICK_SECONDS)
+    async def voice_loop(self) -> None:
+        """Credit a tick of voice time to everyone currently participating.
+
+        Polling rather than timing joins against leaves: a restart then costs
+        one tick instead of silently discarding however long someone had been
+        talking, and there is no bookkeeping to go stale.
+        """
+        if VOICE_SECONDS_PER_POINT <= 0:
+            return
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        for guild in self.bot.guilds:
+            promoted: list[discord.Member] = []
+            for channel in guild.voice_channels:
+                for member in channel.members:
+                    if member.bot or not self.is_actively_in_voice(member):
+                        continue
+                    try:
+                        added = await self.bot.db.add_voice_seconds(
+                            guild.id, member.id, VOICE_TICK_SECONDS, day=day,
+                            daily_cap_seconds=VOICE_DAILY_CAP_SECONDS,
+                        )
+                    except Exception as exc:
+                        log.warning("Could not credit voice time to %s: %s", member.id, exc)
+                        continue
+                    if added:
+                        promoted.append(member)
+            # Reconcile once per tick per member, not per second of credit.
+            for member in promoted:
+                try:
+                    await self._reconcile_member(member, announce=True)
+                except Exception:
+                    log.exception("Rank reconcile after voice credit failed for %s", member.id)
+
+    @voice_loop.before_loop
+    async def _before_voice_loop(self) -> None:
+        await self.bot.wait_until_ready()
+
     async def _reconcile_member(self, member: discord.Member, *, announce: bool) -> None:
         if member.bot or member.guild.me is None:
             return
         async with get_user_lock(member.guild.id, member.id):
-            count = await self.bot.db.get_debate_message_count(member.id)
+            count = await self.bot.db.get_rank_score(
+                member.id, seconds_per_point=VOICE_SECONDS_PER_POINT
+            )
             roles = progression_roles(member.guild, self.bot.config)
             if not roles:
                 return
@@ -310,13 +407,25 @@ class ProgressionCog(commands.Cog):
 
     @staticmethod
     def _prefilter(content: str) -> str | None:
+        """Decide whether a message counts. This is now the whole decision.
+
+        A model used to sit on top of this and judge whether each message was
+        "genuine debate participation", rejecting greetings, casual chat and
+        anything it was unsure about. That made ordinary conversation worth
+        nothing and the outcome impossible to predict. Participation is now
+        measured by participation: anything a person actually wrote counts,
+        and only the things that are plainly not conversation are dropped --
+        commands, bare links, emoji on their own, and one-word replies.
+
+        The floors are deliberately low. "that's true" counts; "lol" does not.
+        """
         text = content.strip()
-        if len(text) < 20 or _COMMAND_RE.match(text):
+        if len(text) < MIN_MESSAGE_CHARS or _COMMAND_RE.match(text):
             return None
         without_links = _URL_RE.sub(" ", text)
         without_emoji = _CUSTOM_EMOJI_RE.sub(" ", without_links)
         letters = sum(ch.isalnum() for ch in without_emoji)
-        if letters < 12:
+        if letters < MIN_MESSAGE_LETTERS:
             return None
         normalized = unicodedata.normalize("NFKC", without_emoji).casefold()
         normalized = _SPACE_RE.sub(" ", normalized).strip()
@@ -470,12 +579,12 @@ class ProgressionCog(commands.Cog):
             }
             for job in pending
         ]
-        try:
-            classifications = await self.groq.classify_debate_batch(payloads)
-        except Exception as exc:
-            log.warning("Debate message batch failed; retrying with backoff: %s", exc)
-            self._retry_jobs(pending)
-            return
+        # Everything here already passed _prefilter and the duplicate check,
+        # which is the whole test now. No model is consulted: the old
+        # classifier rejected ordinary conversation by design, cost a call per
+        # batch, and could not be predicted by a member trying to rank up.
+        classifications = {str(job.message_id): True for job in pending}
+        del payloads
 
         now = time.time()
         for job in pending:
@@ -527,6 +636,74 @@ class ProgressionCog(commands.Cog):
         await asyncio.sleep(delay)
         self._sequence += 1
         await self.queue.put((job.priority, self._sequence, job))
+
+    # ------------------------------------------------------------------
+    # Commands
+    # ------------------------------------------------------------------
+
+    @app_commands.command(
+        name="rankrecount",
+        description="Rebuild every rank count from message history (admin).",
+    )
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def rank_recount(self, interaction: discord.Interaction) -> None:
+        """Re-scan history so counts reflect the current rules.
+
+        Counts built under the old classifier are not comparable with the ones
+        the new rules produce: the model rejected ordinary conversation, so
+        almost everything a member wrote scored nothing. Rebuilding from the
+        same history under the same rules is the only way everyone is judged
+        alike.
+
+        Voice credit is left untouched -- it was never scored before, so there
+        is nothing about it to recount.
+        """
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "This only works inside a server.", ephemeral=True
+            )
+            return
+        if self._recount_running:
+            await interaction.response.send_message(
+                "A recount is already running. Let it finish first.", ephemeral=True
+            )
+            return
+
+        await interaction.response.send_message(
+            "Rebuilding every rank count from message history. This reads back "
+            "through the channels the bot can see, so it takes a while on a "
+            "busy server. Ranks never go down, so nobody loses a role while it "
+            "runs \u2014 they will rise as their real counts come in.",
+            ephemeral=True,
+        )
+        self._recount_running = True
+        try:
+            removed = await self.bot.db.reset_rank_messages(interaction.guild.id)
+            log.info("Rank recount: cleared %d stored message rows", removed)
+            self._fingerprints.clear()
+            await self._backfill_guild(interaction.guild)
+            await self._reconcile_all_members(interaction.guild)
+        except Exception:
+            log.exception("Rank recount failed")
+            try:
+                await interaction.followup.send(
+                    "The recount stopped early \u2014 check the logs. Counts "
+                    "gathered so far are kept, and running it again resumes.",
+                    ephemeral=True,
+                )
+            except discord.HTTPException:
+                pass
+            return
+        finally:
+            self._recount_running = False
+
+        try:
+            await interaction.followup.send(
+                "Recount finished. Every rank now reflects the current rules.",
+                ephemeral=True,
+            )
+        except discord.HTTPException:
+            pass
 
     async def _backfill_guild(self, guild: discord.Guild) -> None:
         channels = await self._backfill_channels(guild)

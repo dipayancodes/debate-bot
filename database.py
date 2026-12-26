@@ -570,6 +570,20 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_posted_news_time
                     ON posted_news (guild_id, posted_at);
+                -- Voice participation credited toward ranks, one row per
+                -- member per UTC day. Stored per day rather than as a running
+                -- total so a daily cap costs no extra bookkeeping, and so a
+                -- bad day's credit can be inspected or removed on its own.
+                CREATE TABLE IF NOT EXISTS voice_activity (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    day TEXT NOT NULL,
+                    seconds INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (guild_id, user_id, day)
+                );
+                CREATE INDEX IF NOT EXISTS idx_voice_activity_user
+                    ON voice_activity (user_id);
                 CREATE INDEX IF NOT EXISTS idx_debates_guild_status
                     ON debates (guild_id, status);
                 CREATE INDEX IF NOT EXISTS idx_polls_closed_ends
@@ -2841,6 +2855,87 @@ class Database:
             )
             await self.conn.commit()
             return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Voice participation
+    # ------------------------------------------------------------------
+
+    async def add_voice_seconds(
+        self, guild_id: int, user_id: int, seconds: int, *, day: str,
+        daily_cap_seconds: int = 0,
+    ) -> int:
+        """Credit voice time for one member, returning the seconds actually added.
+
+        The cap is applied here rather than by the caller so that it holds even
+        if crediting is triggered from more than one place.
+        """
+        if seconds <= 0:
+            return 0
+        async with self._lock:
+            cur = await self._conn.execute(
+                "SELECT seconds FROM voice_activity "
+                "WHERE guild_id = ? AND user_id = ? AND day = ?",
+                (guild_id, user_id, day),
+            )
+            row = await cur.fetchone()
+            already = int(row["seconds"]) if row else 0
+            if daily_cap_seconds and already >= daily_cap_seconds:
+                return 0
+            if daily_cap_seconds:
+                seconds = min(seconds, daily_cap_seconds - already)
+            await self._conn.execute(
+                """INSERT INTO voice_activity (guild_id, user_id, day, seconds, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(guild_id, user_id, day) DO UPDATE SET
+                       seconds = seconds + excluded.seconds,
+                       updated_at = excluded.updated_at""",
+                (guild_id, user_id, day, seconds, time.time()),
+            )
+            await self._conn.commit()
+        return seconds
+
+    async def get_voice_seconds(self, user_id: int) -> int:
+        """Total voice seconds ever credited to a member."""
+        cur = await self._conn.execute(
+            "SELECT COALESCE(SUM(seconds), 0) AS total FROM voice_activity WHERE user_id = ?",
+            (user_id,),
+        )
+        return int((await cur.fetchone())["total"])
+
+    async def get_voice_seconds_on(self, guild_id: int, user_id: int, day: str) -> int:
+        cur = await self._conn.execute(
+            "SELECT seconds FROM voice_activity WHERE guild_id = ? AND user_id = ? AND day = ?",
+            (guild_id, user_id, day),
+        )
+        row = await cur.fetchone()
+        return int(row["seconds"]) if row else 0
+
+    async def get_rank_score(self, user_id: int, *, seconds_per_point: int = 300) -> int:
+        """The number ranks are judged on: messages plus voice participation.
+
+        Both feed one score so a member who mostly talks and a member who
+        mostly types progress on the same ladder.
+        """
+        messages = await self.get_debate_message_count(user_id)
+        if seconds_per_point <= 0:
+            return messages
+        return messages + await self.get_voice_seconds(user_id) // seconds_per_point
+
+    async def reset_rank_messages(self, guild_id: int) -> int:
+        """Clear counted messages and the backfill cursors for a fresh recount.
+
+        Voice credit is deliberately left alone: it was never scored by the old
+        rules, so there is nothing about it to recount.
+        """
+        async with self._lock:
+            cur = await self._conn.execute("SELECT COUNT(*) AS n FROM rank_messages")
+            removed = int((await cur.fetchone())["n"])
+            await self._conn.execute("DELETE FROM rank_messages")
+            await self._conn.execute(
+                "DELETE FROM rank_backfill_cursors WHERE guild_id = ?", (guild_id,)
+            )
+            await self._conn.commit()
+        return removed
 
     async def get_debate_message_count(self, user_id: int) -> int:
         cur = await self.conn.execute(

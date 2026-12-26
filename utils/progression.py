@@ -7,15 +7,23 @@ from typing import Any
 import discord
 
 
+# Thresholds are a score, not a message count: text messages and credited
+# voice participation both feed it.
+#
+# The previous ladder started at 10,000 and ran to 70,000, which was
+# calibrated for a server with thousands of active debaters. With a cap of
+# twelve counted messages a minute, the first rank alone was fourteen hours
+# of uninterrupted qualifying argument, and nobody in a community of this
+# size would ever have left Newcomer.
 PROGRESSION_RANKS: tuple[tuple[str, int, str], ...] = (
     ("Newcomer", 0, "newcomer_role_id"),
-    ("Debater", 10_000, "debater_role_id"),
-    ("Advocate", 20_000, "advocate_role_id"),
-    ("Orator", 30_000, "orator_role_id"),
-    ("Rhetorician", 40_000, "rhetorician_role_id"),
-    ("Strategist", 50_000, "strategist_role_id"),
-    ("Veteran", 60_000, "veteran_role_id"),
-    ("Grandmaster", 70_000, "grandmaster_role_id"),
+    ("Debater", 250, "debater_role_id"),
+    ("Advocate", 750, "advocate_role_id"),
+    ("Orator", 1_750, "orator_role_id"),
+    ("Rhetorician", 3_500, "rhetorician_role_id"),
+    ("Strategist", 6_000, "strategist_role_id"),
+    ("Veteran", 10_000, "veteran_role_id"),
+    ("Grandmaster", 16_000, "grandmaster_role_id"),
 )
 
 
