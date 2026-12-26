@@ -2937,6 +2937,16 @@ class Database:
             await self._conn.commit()
         return removed
 
+    async def count_all_rank_messages(self) -> tuple[int, int]:
+        """(rows stored, rows counted) -- progress readout for a recount."""
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) AS total, "
+            "COALESCE(SUM(CASE WHEN counted = 1 THEN 1 ELSE 0 END), 0) AS counted "
+            "FROM rank_messages"
+        )
+        row = await cur.fetchone()
+        return int(row["total"]), int(row["counted"])
+
     async def get_debate_message_count(self, user_id: int) -> int:
         cur = await self.conn.execute(
             "SELECT COUNT(*) AS total FROM rank_messages WHERE user_id = ? AND counted = 1",

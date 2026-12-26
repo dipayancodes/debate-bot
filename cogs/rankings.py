@@ -20,7 +20,12 @@ from utils.image_cards import (
     render_profile_card_sync,
     render_simple_summary_card_sync,
 )
-from utils.progression import PROGRESSION_RANKS, progression_role, rank_index_for_count
+from utils.progression import (
+    PROGRESSION_RANKS,
+    VOICE_SECONDS_PER_POINT,
+    progression_role,
+    rank_index_for_count,
+)
 
 if TYPE_CHECKING:
     from bot import DebateBot
@@ -34,7 +39,13 @@ async def build_profile_attachment(
     """Generate a profile PNG File, or fallback Embed if rendering fails."""
     stats = await bot.db.get_user_stats(guild_id, member.id)
     achievements = await bot.db.get_user_achievements(guild_id, member.id)
-    message_count = await bot.db.get_debate_message_count(member.id)
+    # The score, not the raw message count. The rank role is granted from
+    # get_rank_score (messages plus credited voice), so showing the message
+    # count here made the card disagree with the role the member actually
+    # holds, and made voice time look like it counted for nothing.
+    message_count = await bot.db.get_rank_score(
+        member.id, seconds_per_point=VOICE_SECONDS_PER_POINT
+    )
     saved_roles = await bot.db.get_muted_member_roles(guild_id, member.id)
     assigned_ids = set(saved_roles) if saved_roles is not None else {role.id for role in member.roles}
     rank_index = rank_index_for_count(message_count)
@@ -77,7 +88,7 @@ async def build_profile_attachment(
             title=f"⚖️ {member.display_name} — {rank_name}",
             description=(
                 f"**Progression rank:** `{rank_name}`\n"
-                f"**Counted debate messages:** `{message_count:,}`\n"
+                f"**Rank points (messages + voice):** `{message_count:,}`\n"
                 + progress_line
                 + f"**Record:** `{stats['wins']}W - {stats['losses']}L - {stats['draws']}D`\n"
                 + f"**Streak:** `{stats.get('current_streak', 0)}` (Best: `{stats.get('best_streak', 0)}`)"

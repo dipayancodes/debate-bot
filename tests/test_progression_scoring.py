@@ -25,14 +25,22 @@ import discord
 import pytest
 import pytest_asyncio
 
+import asyncio
+
 from cogs.progression import (
+    BAR_WIDTH,
     MAX_COUNTED_PER_MINUTE,
+    MAX_JOB_ATTEMPTS,
     MIN_MESSAGE_CHARS,
     MIN_MESSAGE_LETTERS,
     VOICE_DAILY_CAP_SECONDS,
     VOICE_SECONDS_PER_POINT,
     VOICE_TICK_SECONDS,
     ProgressionCog,
+    RankJob,
+    RecountProgress,
+    _bar,
+    _duration,
 )
 from database import Database
 from utils.progression import PROGRESSION_RANKS, rank_index_for_count
@@ -380,3 +388,168 @@ async def test_a_recount_clears_messages_but_keeps_voice(db: Database) -> None:
     assert removed == 5
     assert await db.get_debate_message_count(7) == 0
     assert await db.get_voice_seconds(7) == 1800
+
+
+# ---------------------------------------------------------------------------
+# The recount deadlock
+#
+# The AI classifier was removed from the decision, but the guard that bailed
+# out when the model was unconfigured was left behind:
+#
+#     if self.groq is None or not self.groq.is_configured:
+#         self._retry_jobs(pending); return
+#
+# A re-queued job never resolved its future, and the backfill gathers those
+# futures, so a recount hung forever on its first batch -- no counts, no
+# error, no completion message, for as long as anyone cared to wait.
+# ---------------------------------------------------------------------------
+
+def _job(message_id: int = 1, attempts: int = 0) -> RankJob:
+    return RankJob(
+        guild_id=1, message_id=message_id, user_id=7, channel_id=2,
+        created_at=0.0, author_name="someone", content="a real message",
+        previous_messages=[], channel_name="general", category_name="",
+        channel_type="text", reply=None, priority=1, backfill=True,
+        future=None, attempts=attempts,
+    )
+
+
+def test_the_cog_no_longer_consults_a_classifier() -> None:
+    """A model guard here is what caused the deadlock; keep it gone."""
+    source = (Path(__file__).resolve().parents[1] / "cogs" / "progression.py").read_text(
+        encoding="utf-8"
+    )
+    assert "self.groq" not in source
+    assert "is_configured" not in source
+
+
+@pytest.mark.asyncio
+async def test_a_retried_job_never_strands_what_waits_on_it() -> None:
+    """The backfill gathers these futures. One left unresolved hangs it."""
+    cog = ProgressionCog.__new__(ProgressionCog)
+    cog.queue = asyncio.PriorityQueue()
+    cog._sequence = 0
+
+    done = asyncio.get_running_loop().create_future()
+    job = _job()
+    job.future = done
+
+    cog._retry_jobs([job])
+    await asyncio.wait_for(done, timeout=1.0)
+    assert done.done()
+
+
+@pytest.mark.asyncio
+async def test_a_job_is_dropped_rather_than_retried_forever() -> None:
+    """An endless retry loop is indistinguishable from a stalled bot."""
+    cog = ProgressionCog.__new__(ProgressionCog)
+    cog.queue = asyncio.PriorityQueue()
+    cog._sequence = 0
+
+    done = asyncio.get_running_loop().create_future()
+    job = _job(attempts=MAX_JOB_ATTEMPTS)
+    job.future = done
+
+    cog._retry_jobs([job])
+    await asyncio.wait_for(done, timeout=1.0)
+    assert cog.queue.empty(), "an exhausted job must not go back on the queue"
+
+
+# ---------------------------------------------------------------------------
+# The progress readout
+# ---------------------------------------------------------------------------
+
+def test_the_bar_fills_with_progress() -> None:
+    assert _bar(0.0).count("\u2588") == 0
+    assert _bar(1.0).count("\u2591") == 0
+    assert 0 < _bar(0.5).count("\u2588") < BAR_WIDTH
+    assert len(_bar(0.5)) == BAR_WIDTH
+
+
+@pytest.mark.parametrize("seconds,expected", [
+    (0, "0s"), (7, "7s"), (59, "59s"), (60, "1m 00s"),
+    (193, "3m 13s"), (3600, "1h 00m"), (7421, "2h 03m"),
+])
+def test_elapsed_time_reads_naturally(seconds: int, expected: str) -> None:
+    assert _duration(seconds) == expected
+
+
+def test_a_running_recount_shows_what_it_is_doing() -> None:
+    progress = RecountProgress(phase="Reading channel history")
+    progress.channels_total, progress.channels_done = 48, 17
+    progress.current_channel = "general-debate"
+    progress.messages_seen, progress.messages_counted = 4213, 3980
+
+    text = progress.render()
+    assert "17/48 channels" in text
+    assert "general-debate" in text
+    assert "4,213" in text and "3,980" in text
+    assert "\u2588" in text, "the bar should be partly filled"
+    assert "Elapsed" in text
+
+
+def test_a_finished_recount_says_so_and_reports_promotions() -> None:
+    progress = RecountProgress()
+    progress.channels_total = progress.channels_done = 12
+    progress.members_total = progress.members_done = 32
+    progress.promotions = 3
+    progress.finished = True
+
+    text = progress.render()
+    assert "finished" in text.lower()
+    assert "3** rank" in text
+    assert "32/32 members" in text
+
+
+def test_a_failed_recount_names_the_reason() -> None:
+    progress = RecountProgress()
+    progress.failed = "Forbidden: missing Read Message History"
+    assert "stopped early" in progress.render()
+    assert "Forbidden" in progress.render()
+
+
+def test_skipped_channels_are_named_but_not_endlessly() -> None:
+    progress = RecountProgress()
+    progress.skipped = [f"channel-{n}" for n in range(9)]
+    text = progress.render()
+    assert "#channel-0" in text
+    assert "and 4 more" in text
+
+
+# ---------------------------------------------------------------------------
+# The profile card
+#
+# The rank role is granted from get_rank_score (messages plus credited
+# voice), but the card read get_debate_message_count (messages only). So the
+# card disagreed with the role the member actually held, and voice time
+# looked like it counted for nothing.
+# ---------------------------------------------------------------------------
+
+def test_the_profile_card_reads_the_same_score_that_grants_the_role() -> None:
+    import inspect
+
+    from cogs.rankings import build_profile_attachment
+
+    body = inspect.getsource(build_profile_attachment)
+    assert "get_rank_score" in body, "the card must read the score, not raw messages"
+    assert "get_debate_message_count" not in body
+
+
+@pytest.mark.asyncio
+async def test_voice_time_shows_up_in_the_score_the_card_displays(db: Database) -> None:
+    """Two hours of voice must be visible, not silently dropped."""
+    await db.add_voice_seconds(1, 7, 2 * 3600, day="2026-12-26",
+                               daily_cap_seconds=VOICE_DAILY_CAP_SECONDS)
+    assert await db.get_debate_message_count(7) == 0
+    assert await db.get_rank_score(
+        7, seconds_per_point=VOICE_SECONDS_PER_POINT
+    ) == 50
+
+
+@pytest.mark.asyncio
+async def test_the_recount_progress_counter_reports_both_totals(db: Database) -> None:
+    for message_id in range(5):
+        await db.save_rank_message(message_id=message_id, user_id=7, channel_id=1,
+                                   created_at=0.0, counted=message_id < 3)
+    stored, counted = await db.count_all_rank_messages()
+    assert (stored, counted) == (5, 3)

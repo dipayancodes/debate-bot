@@ -20,6 +20,13 @@ import discord
 #
 # The ladder is a flat 10,000 points a rank, set deliberately by the server
 # owner: these are long-haul ranks, not participation badges.
+# Seconds of credited voice per point. Defined here rather than in the
+# progression cog so anything that displays a score converts voice the same
+# way the cog that grants the roles does -- the profile card once showed the
+# raw message count while the role came from the full score, so voice time
+# looked like it counted for nothing.
+VOICE_SECONDS_PER_POINT = 144          # twenty-five points an hour
+
 PROGRESSION_RANKS: tuple[tuple[str, int, str], ...] = (
     ("Newcomer", 0, "newcomer_role_id"),
     ("Debater", 10_000, "debater_role_id"),

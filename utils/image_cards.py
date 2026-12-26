@@ -285,7 +285,7 @@ def render_profile_card_sync(
     draw.text((180, 44), username[:26], fill=LIGHT_TEXT, font=f_title)
     draw.rounded_rectangle((180, 80, 370, 111), radius=14, fill=(237, 243, 250), outline=(255, 255, 255), width=1)
     draw.text((275, 96), progression_rank.upper(), fill=NAVY, font=f_sub, anchor="mm")
-    draw.text((388, 88), f"{debate_messages:,} counted debate messages", fill=LIGHT_TEXT, font=f_body)
+    draw.text((388, 88), f"{debate_messages:,} rank points", fill=LIGHT_TEXT, font=f_body)
     bx0, by0, bx1, by1 = 180, 122, 620, 144
     draw.rounded_rectangle((bx0, by0, bx1, by1), radius=8, fill=(213, 224, 237))
     fraction = max(0.0, min(1.0, rank_progress))
@@ -331,7 +331,7 @@ def render_profile_card_sync(
     draw.rounded_rectangle((508, 356, 912, 514), radius=12, fill=CARD_INNER, outline=BORDER_NAVY)
     draw.text((524, 366), "DEBATE ACTIVITY", fill=GOLD, font=f_sm)
     draw.text((524, 394), f"{debate_messages:,}", fill=NAVY, font=_load_font(34, bold=True, font_path=font_path, bold_path=bold_path))
-    draw.text((524, 438), "counted debate messages", fill=TEXT_MUTED, font=f_body)
+    draw.text((524, 438), "rank points (messages + voice)", fill=TEXT_MUTED, font=f_body)
     if next_rank_count is not None:
         draw.text((524, 474), f"{max(0, next_rank_count - debate_messages):,} to {next_rank_name}", fill=TEXT_WHITE, font=f_sub)
     else:
