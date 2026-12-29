@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
+import json
+import logging
 import re
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
@@ -13,9 +16,12 @@ from discord.ext import commands
 from utils.embeds import Colors, discord_ts, make_embed
 from utils.progression import PROGRESSION_RANKS, progression_role
 from utils.role_mutes import get_muted_role
+from utils.server_dump import collect_server_dump, dump_filename, render_json
 
 if TYPE_CHECKING:
     from bot import DebateBot
+
+log = logging.getLogger("debate_bot.utility")
 
 
 HELP_SECTIONS: dict[str, tuple[str, str, str, list[tuple[str, str]]]] = {
@@ -89,6 +95,7 @@ HELP_SECTIONS: dict[str, tuple[str, str, str, list[tuple[str, str]]]] = {
         ("/announce", "Publish an announcement with an Acknowledge counter."),
         ("/settings · /setup", "Personal DM reminders, and feature toggles."),
         ("/diagnostics", "Admin health check: config, channels, roles, permissions."),
+        ("/fetch", "Export every role, channel and permission as a JSON file (admin)."),
         ("/sync", "Re-sync slash commands (admin)."),
     ]),
 }
@@ -378,6 +385,30 @@ class SyncView(discord.ui.View):
         )
 
 
+def _fetch_summary(dump: dict[str, Any], hidden: list[discord.abc.GuildChannel]) -> str:
+    """The message above a /fetch file: what is in it, and anything it is missing."""
+    counts = dump["counts"]
+    threads = f"{counts['threads']} open thread{'' if counts['threads'] == 1 else 's'}"
+    lines = [
+        f"**{discord.utils.escape_markdown(dump['server']['name'])}**: "
+        f"{counts['roles']} roles, {counts['categories']} categories, {counts['channels']} channels "
+        f"and {threads}{', with all their permissions' if dump['complete'] else ''}."
+    ]
+    if hidden:
+        # The bot cannot name these, but Discord shows the name to an admin who can see them.
+        shown = " ".join(f"<#{channel.id}>" for channel in hidden[:20])
+        more = f" and {len(hidden) - 20} more" if len(hidden) > 20 else ""
+        lines.append(
+            f"⚠️ **{len(hidden)} hidden from me:** {shown}{more}\n"
+            "Discord won't tell me their names or permissions, so the file only has their IDs. "
+            "Give my role **View Channel** there, or **Administrator**, then run `/fetch` again."
+        )
+    unread = dump["missing"][1:] if hidden else dump["missing"]
+    if unread:
+        lines.append(f"⚠️ Discord would not give me the {' or the '.join(unread)}.")
+    return "\n".join(lines)
+
+
 class UtilityCog(commands.Cog):
     """General slash commands with interactive buttons."""
 
@@ -635,6 +666,43 @@ class UtilityCog(commands.Cog):
             embed.add_field(name=title, value=text[:limit], inline=False)
 
         await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @app_commands.command(
+        name="fetch",
+        description="Admin: post a JSON file of every role, channel and permission in this chat",
+    )
+    @app_commands.default_permissions(administrator=True)  # Hides it from everyone else.
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def fetch_cmd(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        assert guild is not None
+        await interaction.response.defer()
+        try:
+            dump, hidden = await collect_server_dump(self.bot, guild, interaction.user)
+        except discord.HTTPException as exc:
+            log.warning("/fetch could not read guild %s: %s", guild.id, exc)
+            await interaction.followup.send(
+                f"Discord did not return the server data (error {exc.status}). "
+                "Run `/fetch` again in a minute."
+            )
+            return
+
+        data = render_json(dump).encode("utf-8")
+        if len(data) > interaction.filesize_limit:
+            data = json.dumps(dump, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        try:
+            await interaction.followup.send(
+                _fetch_summary(dump, hidden),
+                file=discord.File(io.BytesIO(data), filename=dump_filename(dump)),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException as exc:
+            log.warning("/fetch could not upload to channel %s: %s", interaction.channel_id, exc)
+            await interaction.followup.send(
+                f"Discord refused the file here: {exc.text or exc.status}. "
+                "Check that I have **Attach Files** in this channel, then run `/fetch` again."
+            )
 
     @app_commands.command(name="sync", description="Admin command to sync slash commands")
     @app_commands.checks.has_permissions(administrator=True)
