@@ -58,10 +58,12 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - Actions route to the existing moderation, warning, mute, ban, and bot log channels.
 - **English-only enforcement is rules first.** Unicode script detection covers Hindi, Bengali, Punjabi, Tamil, Telugu, Arabic, Hebrew, Russian, Greek, Chinese, Japanese, Korean, Thai and more; curated word markers cover romanised text such as *"kya kar rahe ho bhai"*. Only text those rules cannot place is sent to the model. Designated language spaces (`ADDITIONAL_LANGUAGE_FORUM_ID`, `ADDITIONAL_LANGUAGE_CHANNEL_IDS`) are exempt. Server promotion enforcement covers messages, forum titles, threads, event descriptions, and names.
 - Warnings, role-based 24-hour mutes, and bans are recorded permanently. Mutes save and restore assignable member roles. Members receive concise private notices.
+- **A muted member sees one channel: their own.** It is made in the `MUTED_CATEGORY_ID` category with their server name, they can read it but not write, and it shows how long the mute is, the reason, and a timer that counts down. It is removed when the mute ends. This works for every way to be muted, including giving the `Muted` role by hand.
+- The bot hides every channel from the `Muted` role by itself, also channels made later. To let muted members see a channel anyway, allow **View Channel** for the `Muted` role there.
 - `/mute add`, `/mute config`, `/unmute`, `/ban`, `/unban`, `/automod status|config|scan_history|test`, and `/mod purge|warn|warnings|history|slowmode`.
 
 ### 🎫 Tickets & Community Panels (`/reportpanel`, `/supportpanel`, `/rulespanel`, `/guidepanel`)
-- `/reportpanel` & `/supportpanel` — Administrator panels with persistent **Report a Member** and **General Support** buttons opening private tickets inside `REPORT_CATEGORY_ID`, plus the **Report DM Advertising** user context-menu command.
+- `/reportpanel` & `/supportpanel` — Administrator panels with persistent **Report a Member** and **General Support** buttons opening private tickets next to the ticket button, or in `REPORT_CATEGORY_ID` if a category is kept for tickets alone, plus the **Report DM Advertising** user context-menu command.
 - `/rulespanel` — Posts the English-only rules in consecutive messages under 2000 characters and attaches a `✅` reaction.
 - `/guidepanel` — Administrator command to publish or refresh the server guide as plain text, without embeds. The guide is maintained in `content/server_guide.md` and also synchronized to its configured channel when the bot starts. When a guide describes channels that `/automate` still has to create, it waits until that job has run.
 

@@ -16,6 +16,7 @@ from discord.ext import commands
 from utils.embeds import Colors, make_embed
 from utils.mod_actions import post_bot_log
 from utils.resolvers import resolve_role, slugify_ticket_username
+from utils.role_mutes import find_muted_category
 
 if TYPE_CHECKING:
     from bot import DebateBot
@@ -396,13 +397,27 @@ async def _save_ticket_copy(
         )
 
 
+def _ticket_category(guild: discord.Guild, bot: DebateBot) -> discord.CategoryChannel | None:
+    """The category a new ticket opens in: the one kept for tickets, or that of the ticket button.
+
+    The server's old Reports category became the one for muted members, and a
+    settings file from before that still names it. A ticket has no place there.
+    """
+    cfg = bot.config
+    category = guild.get_channel(cfg.report_category_id) if cfg.report_category_id else None
+    if isinstance(category, discord.CategoryChannel) and category != find_muted_category(guild, cfg):
+        return category
+    button = guild.get_channel(cfg.channel_ids.get("create-ticket") or 0)
+    return button.category if button is not None else None
+
+
 async def open_ticket_for_member(
     interaction: discord.Interaction,
     *,
     ticket_type: str,
     reported_user: discord.Member | discord.User | None = None,
 ) -> None:
-    """Create a private report or support ticket inside REPORT_CATEGORY_ID."""
+    """Create a private report or support ticket."""
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message(
             "Tickets can only be opened inside a server.", ephemeral=True
@@ -428,11 +443,7 @@ async def open_ticket_for_member(
         # Channel was manually deleted externally; close stale record cleanly
         await bot.db.close_ticket(existing["channel_id"])
 
-    cat_id = bot.config.report_category_id
-    category = guild.get_channel(cat_id) if cat_id else None
-    if category is not None and not isinstance(category, discord.CategoryChannel):
-        category = None
-
+    category = _ticket_category(guild, bot)
     staff = _staff_roles(guild, bot)
     overwrites: dict[discord.Role | discord.Member, discord.PermissionOverwrite] = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),

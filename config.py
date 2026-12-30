@@ -147,6 +147,7 @@ class Config:
 
     # Tickets, Guest Rooms & Personal Voice Rooms
     report_category_id: int | None = None
+    muted_category_id: int | None = None
     guest_rooms_category_id: int | None = None
     create_room_hub_channel_id: int | None = _DEFAULT_CREATE_ROOM_HUB_CHANNEL_ID
     create_room_category_id: int | None = _DEFAULT_CREATE_ROOM_CATEGORY_ID
@@ -565,6 +566,7 @@ def load_config(env_file: str | Path | None = None,
         ai_api_key=os.getenv("AI_API_KEY", "").strip(),
         ai_model=os.getenv("AI_MODEL", "").strip(),
         report_category_id=_parse_opt_int(os.getenv("REPORT_CATEGORY_ID"), "REPORT_CATEGORY_ID"),
+        muted_category_id=_parse_opt_int(os.getenv("MUTED_CATEGORY_ID"), "MUTED_CATEGORY_ID"),
         guest_rooms_category_id=_parse_opt_int(
             os.getenv("GUEST_ROOMS_CATEGORY_ID"), "GUEST_ROOMS_CATEGORY_ID"
         ),

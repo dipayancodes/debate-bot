@@ -13,6 +13,7 @@ from discord.ext import commands, tasks
 from utils.embeds import Colors, make_embed
 from utils.mod_actions import (
     get_user_lock,
+    own_channel_link,
     post_bot_log,
     post_mod_log_embed,
     resolve_log_channel,
@@ -47,7 +48,7 @@ class MuteCog(commands.Cog):
         name="mute", description="Apply the server Muted role or configure its visibility"
     )
 
-    @tasks.loop(seconds=30)
+    @tasks.loop(seconds=10)
     async def expire_role_mutes(self) -> None:
         try:
             await self.bot.db.expire_mute_strikes()
@@ -114,60 +115,13 @@ class MuteCog(commands.Cog):
             if guild.id in self._audited_guilds:
                 continue
             self._audited_guilds.add(guild.id)
-            await self._audit_muted_permissions(guild)
-
-    async def _audit_muted_permissions(self, guild: discord.Guild) -> None:
-        role = get_muted_role(guild, self.bot.config)
-        if role is None:
-            await post_bot_log(
-                self.bot,
-                guild,
-                title="⚠️ Muted Role Missing",
-                description="The configured Muted role could not be found. Role mutes are unavailable.",
-            )
-            return
-        # Only genuinely exposed channels are worth reporting, and only to the
-        # log file -- this used to post a wall of text to #bot-logs on every
-        # restart, nearly all of it spurious:
-        #
-        #   * It ignored View Channel. /mute config denies View Channel on every
-        #     channel, and a member who cannot see a channel cannot post in it,
-        #     so a missing send_messages deny there is not a gap.
-        #   * It checked voice permissions on text channels and vice versa. An
-        #     unset permission reads as "not denied", so every text channel was
-        #     flagged for `stream` and `speak`, which mean nothing there.
-        text_perms = (
-            "send_messages",
-            "send_messages_in_threads",
-            "create_public_threads",
-            "create_private_threads",
-            "add_reactions",
-        )
-        voice_perms = ("speak", "stream")
-
-        exposed: list[str] = []
-        for channel in guild.channels:
-            overwrite = channel.overwrites_for(role)
-            if overwrite.view_channel is False:
-                continue  # invisible to the Muted role; nothing to escape through
-            if isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
-                relevant = voice_perms
-            elif isinstance(channel, (discord.TextChannel, discord.ForumChannel)):
-                relevant = text_perms
-            else:
-                continue  # categories inherit to their children; nothing to say here
-            if any(getattr(overwrite, name, None) is not False for name in relevant):
-                exposed.append(f"{channel.name} ({channel.id})")
-
-        if exposed:
-            log.warning(
-                "Muted role is not silenced in %d visible channel(s) in guild %s: %s%s. "
-                "Run /mute config to hide channels from the Muted role.",
-                len(exposed),
-                guild.id,
-                ", ".join(exposed[:10]),
-                f" (+{len(exposed) - 10} more)" if len(exposed) > 10 else "",
-            )
+            if get_muted_role(guild, self.bot.config) is None:
+                await post_bot_log(
+                    self.bot,
+                    guild,
+                    title="⚠️ Muted Role Missing",
+                    description="The configured Muted role could not be found. Role mutes are unavailable.",
+                )
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
@@ -229,13 +183,14 @@ class MuteCog(commands.Cog):
                     for row in recent
                 ):
                     return
-            moderator, audit_reason = await self._manual_role_removal_actor(after.guild, after.id)
+            moderator, audit_reason = await self._who_changed_roles(after.guild, after.id)
+            reason = audit_reason or "Muted role removed manually"
             try:
                 restored, skipped = await restore_role_mute(
                     self.bot.db,
                     after.guild,
                     after,
-                    reason=audit_reason,
+                    reason=reason,
                     config=self.bot.config,
                 )
             except RoleMuteError as exc:
@@ -246,7 +201,6 @@ class MuteCog(commands.Cog):
                     description=f"Could not restore roles for {after.mention}: {exc}",
                 )
                 return
-            reason = audit_reason or "Muted role removed manually"
             await self.bot.db.record_moderation_action(
                 guild_id=after.guild.id,
                 user_id=after.id,
@@ -265,7 +219,7 @@ class MuteCog(commands.Cog):
         guild = after.guild
         if after.bot or after.id == guild.owner_id:
             async with get_user_lock(guild.id, after.id):
-                actor, audit_reason = await self._manual_role_removal_actor(guild, after.id)
+                actor, audit_reason = await self._who_changed_roles(guild, after.id)
                 await self.bot.db.record_moderation_action(
                     guild_id=guild.id, user_id=after.id, action="mute_rejected",
                     reason=audit_reason or "Bots and the server owner cannot be muted",
@@ -284,7 +238,7 @@ class MuteCog(commands.Cog):
         async with get_user_lock(guild.id, after.id):
             if await self.bot.db.get_muted_member_roles(guild.id, after.id) is not None:
                 return
-            actor, audit_reason = await self._manual_role_removal_actor(guild, after.id)
+            actor, audit_reason = await self._who_changed_roles(guild, after.id)
             reason = audit_reason or "Muted role assigned through the Discord interface"
             bot_member = guild.me
             if bot_member is None:
@@ -300,7 +254,7 @@ class MuteCog(commands.Cog):
             expires_at = time.time() + 24 * 60 * 60
             inserted = await self.bot.db.save_muted_member_roles(
                 guild.id, after.id, role_ids, expires_at=expires_at, reason=reason,
-                issuer_id=actor.id if actor else None,
+                shown_reason=audit_reason or "", issuer_id=actor.id if actor else None,
             )
             if not inserted:
                 return
@@ -316,6 +270,7 @@ class MuteCog(commands.Cog):
                 except discord.HTTPException:
                     strip_failed = True
                     log.exception("Could not strip roles after an external mute of %s", after.id)
+            self.bot.dispatch("mute_changed", {"guild_id": guild.id, "user_id": after.id})
             await self.bot.db.record_direct_mute(
                 guild_id=guild.id, user_id=after.id, username=str(after),
                 moderator_id=actor.id if actor else (self.bot.user.id if self.bot.user else 0),
@@ -325,7 +280,7 @@ class MuteCog(commands.Cog):
                 guild_id=guild.id, user_id=after.id, action="mute", reason=reason,
                 moderator_id=actor.id if actor else None, source="discord_interface",
             )
-            delivered = await send_role_mute_dm(after, bot=self.bot, reason=reason)
+            delivered = await send_role_mute_dm(after, bot=self.bot, reason=audit_reason or "")
             if not delivered:
                 await post_bot_log(
                     self.bot, guild, title="📭 Mute DM Delivery Failed",
@@ -369,9 +324,10 @@ class MuteCog(commands.Cog):
         except discord.HTTPException:
             log.exception("Could not post unmute log for %s", member.id)
 
-    async def _manual_role_removal_actor(
+    async def _who_changed_roles(
         self, guild: discord.Guild, target_id: int
-    ) -> tuple[discord.User | None, str]:
+    ) -> tuple[discord.User | None, str | None]:
+        """Who last changed this member's roles by hand, and the reason if they gave one."""
         try:
             async for entry in guild.audit_logs(
                 limit=8, action=discord.AuditLogAction.member_role_update
@@ -379,10 +335,10 @@ class MuteCog(commands.Cog):
                 if getattr(entry.target, "id", None) != target_id:
                     continue
                 if (datetime.now(timezone.utc) - entry.created_at).total_seconds() <= 45:
-                    return entry.user, entry.reason or "Muted role removed manually"
+                    return entry.user, entry.reason
         except discord.HTTPException:
-            log.exception("Could not read role-removal audit log in guild %s", guild.id)
-        return None, "Muted role removed manually"
+            log.exception("Could not read the role changes in the audit log of guild %s", guild.id)
+        return None, None
 
     def _target_error(
         self, guild: discord.Guild, actor: discord.Member, target: discord.Member
@@ -452,6 +408,7 @@ class MuteCog(commands.Cog):
                     guild,
                     member,
                     reason=f"Manual role mute by {actor}: {reason}",
+                    shown_reason=reason,
                     config=self.bot.config,
                     issuer_id=actor.id,
                 )
@@ -529,10 +486,11 @@ class MuteCog(commands.Cog):
                 mute_applied=True,
                 log_type="mute",
             )
-        await interaction.followup.send(
-            f"Muted {member.mention} for 24 hours. Their previous roles were saved.",
-            ephemeral=True,
-        )
+        text = f"Muted {member.mention} for 24 hours. Their previous roles were saved."
+        channel = await own_channel_link(self.bot, member)
+        if channel:
+            text += f" All they can see now is their own channel: {channel}"
+        await interaction.followup.send(text, ephemeral=True)
 
     @mute_group.command(
         name="config",

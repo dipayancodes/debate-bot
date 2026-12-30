@@ -17,7 +17,7 @@ from utils.cards import CardView
 from utils.embeds import Colors, make_embed
 from utils.member_cards import profile_card, server_info_card, user_info_card
 from utils.progression import PROGRESSION_RANKS, progression_role
-from utils.role_mutes import get_muted_role
+from utils.role_mutes import find_muted_category, get_muted_role
 from utils.server_dump import collect_server_dump, dump_filename, render_json
 
 if TYPE_CHECKING:
@@ -76,7 +76,7 @@ HELP_SECTIONS: dict[str, tuple[str, str, str, list[tuple[str, str]]]] = {
     "moderation": ("🛡️", "Moderation", "Moderation Tools", [
         ("/mod warn · warnings · history", "Issue and review warnings and the full record."),
         ("/mod purge · slowmode", "Bulk delete and rate-limit a channel."),
-        ("/mute add · config · /unmute", "24-hour role mutes; saved roles restored on unmute."),
+        ("/mute add · config · /unmute", "24-hour mutes. The person only sees their own channel, with a timer."),
         ("/ban · /unban", "Ban with a private notice and appeal link."),
         ("/automod status · config · test · scan_history", "Automated moderation controls and dry-runs."),
         ("Escalation", "3 active warnings → 24h mute · 3 active mute strikes → ban."),
@@ -555,6 +555,14 @@ class UtilityCog(commands.Cog):
             )
         else:
             ok.append(f"**Muted role:** {muted.mention} (below my top role)")
+            if find_muted_category(guild, cfg) is None:
+                warn.append("**No Muted category.** I will make one when somebody is muted.")
+            visible = [
+                channel.mention for channel in guild.channels
+                if not isinstance(channel, discord.CategoryChannel) and channel.permissions_for(muted).view_channel
+            ]
+            if visible:
+                warn.append(f"**Muted members can see {len(visible)} channel(s):** {', '.join(visible[:10])}")
 
         rank_present, rank_above = 0, []
         for index in range(len(PROGRESSION_RANKS)):

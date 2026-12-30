@@ -41,6 +41,7 @@ EXTENSIONS = (
     "cogs.channels",
     "cogs.moderation",
     "cogs.mute",
+    "cogs.muted_rooms",
     "cogs.ai_moderation",
     "cogs.progression",
     "cogs.guide",

@@ -247,6 +247,9 @@ async def test_escalation_enforcement_dm_fallback_and_review_buttons(db: Databas
     assert outcome["triggered_mute"] is True
     assert outcome["mute_applied"] is True
     target.edit.assert_awaited_once()
+    muted = await db.get_active_mute(1, 222)
+    assert muted is not None and muted["shown_reason"] == "3 warnings in a short time. The last one: Repeated personal attacks."
+    assert "777" in muted["reason"] and "777" not in muted["shown_reason"]  # staff see who, the member does not
     assert log_channel.send.await_count == 3
     assert bot_log_channel.send.await_count == 3
 

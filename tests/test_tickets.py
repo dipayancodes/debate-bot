@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -10,11 +11,13 @@ import discord
 import pytest
 import pytest_asyncio
 
+from cogs.ai_moderation import AIModerationCog
 from cogs.tickets import (
     CloseTicketConfirmView,
     TicketControlButton,
     TicketOpenButton,
     _staff_roles,
+    _ticket_category,
     open_ticket_for_member,
 )
 from config import Config
@@ -135,6 +138,54 @@ async def test_ticket_open_prevents_duplicates_and_supports_prefill(db: Database
     await open_ticket_for_member(interaction, ticket_type="support")
     assert guild.create_text_channel.await_count == 2
     assert guild.create_text_channel.call_args.kwargs["name"] == "alice-support"
+
+
+def _category(category_id: int, name: str) -> MagicMock:
+    category = MagicMock(spec=discord.CategoryChannel)
+    category.id, category.name = category_id, name
+    return category
+
+
+@pytest.mark.parametrize(("settings", "expected"), [
+    ({"report_category_id": 20}, 20),
+    ({"report_category_id": 30}, 10),                            # that one is for muted members, found by its name
+    ({"report_category_id": 40, "muted_category_id": 40}, 10),   # or by its ID
+    ({"report_category_id": 999}, 10),                           # it no longer exists
+    ({}, 10),
+])
+def test_a_ticket_never_opens_among_the_channels_of_muted_members(settings: dict[str, int], expected: int) -> None:
+    categories = {i: _category(i, name) for i, name in ((10, "Support"), (20, "Reports"), (30, "🔇┊Muted"), (40, "Silenced"))}
+    button = MagicMock(spec=discord.TextChannel)
+    button.category = categories[10]
+    guild = MagicMock(spec=discord.Guild)
+    guild.categories = list(categories.values())
+    guild.get_channel.side_effect = {**categories, 5: button}.get
+    bot = MagicMock()
+    bot.config = Config(token="dummy", channel_ids={"create-ticket": 5}, **settings)  # type: ignore[arg-type]
+    category = _ticket_category(guild, bot)
+    assert category is not None and category.id == expected
+
+
+@pytest.mark.asyncio
+async def test_automatic_moderation_never_acts_in_a_ticket(db: Database) -> None:
+    """People paste there what somebody else wrote. It must not count against them."""
+    bot = MagicMock()
+    bot.db, bot.config = db, Config(token="dummy", moderation_enabled=True, ai_moderation_enabled=True)
+    await db.create_ticket(guild_id=1, channel_id=9001, opener_id=42, ticket_type="report")
+    cog = AIModerationCog.__new__(AIModerationCog)
+    cog.bot, cog.queue, cog.context_store = bot, MagicMock(), MagicMock(ensure_seeded=AsyncMock())
+    seeded = cog.context_store.ensure_seeded
+    for channel_id, looked_at in ((9001, False), (9002, True)):
+        message = MagicMock(spec=discord.Message)
+        message.guild.id, message.content = 1, "He wrote: I will find you and hurt you"
+        message.author = MagicMock(spec=discord.Member, bot=False, roles=[], guild_permissions=discord.Permissions.none())
+        message.channel = MagicMock(spec=discord.TextChannel, id=channel_id, category=None)
+        message.channel.name, message.channel.guild.id = "sam-report", 1
+        seeded.reset_mock()
+        seeded.side_effect = RuntimeError("far enough")
+        with contextlib.suppress(RuntimeError):
+            await cog._enqueue_message(message)
+        assert seeded.called is looked_at
 
 
 def test_ticket_dynamic_item_templates() -> None:

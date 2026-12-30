@@ -484,6 +484,11 @@ class AIModerationCog(
                 return True
         return False
 
+    async def _is_ticket(self, channel: discord.abc.GuildChannel | discord.Thread) -> bool:
+        """Whether this is a ticket. People paste there what somebody else wrote."""
+        tickets = await self.bot.db.get_ticket_channel_ids(channel.guild.id)
+        return channel.id in tickets or getattr(channel, "parent_id", None) in tickets
+
     def _is_language_allowed_channel(
         self, channel: discord.abc.GuildChannel | discord.Thread
     ) -> bool:
@@ -568,7 +573,7 @@ class AIModerationCog(
             return
         if not isinstance(message.channel, (discord.TextChannel, discord.Thread)):
             return
-        if self._is_exempt_channel(message.channel):
+        if self._is_exempt_channel(message.channel) or await self._is_ticket(message.channel):
             return
         if not self.bot.config.moderation_enabled or not self.bot.config.ai_moderation_enabled:
             return

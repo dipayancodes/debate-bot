@@ -52,6 +52,7 @@ If nobody in this server is being attacked, the bot does not act. If it is unsur
 ## What happens if you break a rule
 - **Warnings** expire on a rolling window, and each one expires on its own. Collecting **3 active warnings** gives you the <@&1576227359814721547> role for **24 hours**.
 - Your existing roles are **saved** when you are muted and **restored automatically** when the mute ends, so you do not lose anything.
+- While you are muted, the only channel you can see is **your own**. It shows the reason and a timer that counts down to the end.
 - **3 active mute strikes** results in a ban. You will always receive a direct message explaining what happened and how to appeal.
 - Every automated action is logged for the team to review, and moderators can clear warnings.
 - Edited and deleted messages are kept in a log that only staff can read.

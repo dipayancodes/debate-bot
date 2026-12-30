@@ -38,8 +38,8 @@ class Database:
         self.db_path = Path(db_path)
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
-        # Called with (name, payload) when a debate or tournament changes state.
-        # Every route to a change -- a button, a command, a timer running out --
+        # Called with (name, payload) when a debate or tournament changes state,
+        # or when a mute ends. Every route to a change -- a button, a command, a timer running out --
         # goes through this class, so one hook here cannot miss one.
         self.on_event: Callable[[str, dict[str, Any]], None] | None = None
 
@@ -615,6 +615,26 @@ class Database:
                     PRIMARY KEY (guild_id, key)
                 );
 
+                -- The private channel each muted member has, and the message in
+                -- it that shows the reason and the time left.
+                CREATE TABLE IF NOT EXISTS muted_rooms (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    message_id INTEGER,
+                    PRIMARY KEY (guild_id, user_id)
+                );
+                -- Channels that had to be hidden from one muted member by name,
+                -- because the Muted role alone did not hide them. Kept so that
+                -- exactly these are given back when the mute ends.
+                CREATE TABLE IF NOT EXISTS muted_hidden_channels (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    was_allowed INTEGER NOT NULL,
+                    PRIMARY KEY (guild_id, user_id, channel_id)
+                );
+
                 -- One row per /automate run, and one row per change it made.
                 -- A step is written down BEFORE Discord is asked to make the
                 -- change, so a run that is cut short can still be undone.
@@ -839,6 +859,9 @@ class Database:
                 "reason": "TEXT NOT NULL DEFAULT ''",
                 "issuer_id": "INTEGER",
                 "active": "INTEGER NOT NULL DEFAULT 1",
+                # What the member is told. "reason" is for the server's audit
+                # log and names the moderator. NULL: saved before this existed.
+                "shown_reason": "TEXT",
             },
         }
         for table, columns in migrations.items():
@@ -852,6 +875,14 @@ class Database:
         await self.conn.execute(
             "UPDATE muted_member_roles SET expires_at = saved_at + 86400, unmute_at = saved_at + 86400 "
             "WHERE expires_at IS NULL"
+        )
+        # Somebody who was already muted when shown_reason arrived. The text
+        # left out is what an older version noted for a role given by hand.
+        await self.conn.execute(
+            "UPDATE muted_member_roles SET shown_reason = COALESCE((SELECT NULLIF(m.reason, "
+            "'Muted role removed manually') FROM mutes m WHERE m.guild_id = muted_member_roles.guild_id "
+            "AND m.user_id = muted_member_roles.user_id AND m.active = 1 ORDER BY m.id DESC LIMIT 1), '') "
+            "WHERE active = 1 AND shown_reason IS NULL"
         )
         await self.conn.execute(
             "UPDATE warnings SET expires_at = created_at + 3600 WHERE expires_at IS NULL"
@@ -2110,9 +2141,13 @@ class Database:
         *,
         expires_at: float,
         reason: str = "",
+        shown_reason: str = "",
         issuer_id: int | None = None,
     ) -> bool:
-        """Save the pre-mute assignable roles once with this mute's expiry and reason."""
+        """Save the pre-mute assignable roles once with this mute's expiry and reason.
+
+        ``shown_reason`` is what the member is told; ``reason`` is for staff.
+        """
         now = time.time()
         async with self._lock:
             cur = await self.conn.execute(
@@ -2126,18 +2161,20 @@ class Database:
             if existing:
                 await self.conn.execute(
                     """UPDATE muted_member_roles SET role_ids_json = ?, saved_at = ?, expires_at = ?,
-                    muted_at = ?, unmute_at = ?, reason = ?, issuer_id = ?, active = 1
+                    muted_at = ?, unmute_at = ?, reason = ?, shown_reason = ?, issuer_id = ?, active = 1
                     WHERE guild_id = ? AND user_id = ?""",
-                    (json.dumps(role_ids), now, expires_at, now, expires_at, reason[:500], issuer_id, guild_id, user_id),
+                    (json.dumps(role_ids), now, expires_at, now, expires_at, reason[:500], shown_reason[:500],
+                     issuer_id, guild_id, user_id),
                 )
                 inserted = True
             else:
                 cur = await self.conn.execute(
                     """INSERT INTO muted_member_roles (
                     guild_id, user_id, role_ids_json, saved_at, expires_at,
-                    muted_at, unmute_at, reason, issuer_id, active
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
-                    (guild_id, user_id, json.dumps(role_ids), now, expires_at, now, expires_at, reason[:500], issuer_id),
+                    muted_at, unmute_at, reason, shown_reason, issuer_id, active
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+                    (guild_id, user_id, json.dumps(role_ids), now, expires_at, now, expires_at, reason[:500],
+                     shown_reason[:500], issuer_id),
                 )
                 inserted = cur.rowcount > 0
             await self.conn.commit()
@@ -2195,6 +2232,77 @@ class Database:
             await self.conn.execute(
                 "UPDATE muted_member_roles SET active = 0 WHERE guild_id = ? AND user_id = ?",
                 (guild_id, user_id),
+            )
+            await self.conn.commit()
+        self._announce("mute_changed", guild_id=guild_id, user_id=user_id)
+
+    async def get_active_mute(self, guild_id: int, user_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM muted_member_roles WHERE guild_id = ? AND user_id = ? AND active = 1",
+            (guild_id, user_id),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    # -- the channel each muted member has to themselves --
+
+    async def list_muted_people(self, guild_id: int) -> list[int]:
+        """Everybody who is muted, or was and still has something to be put back."""
+        cur = await self.conn.execute(
+            "SELECT user_id FROM muted_member_roles WHERE guild_id = ? AND active = 1 "
+            "UNION SELECT user_id FROM muted_rooms WHERE guild_id = ? "
+            "UNION SELECT user_id FROM muted_hidden_channels WHERE guild_id = ?",
+            (guild_id, guild_id, guild_id),
+        )
+        return [int(row["user_id"]) for row in await cur.fetchall()]
+
+    async def get_muted_room(self, guild_id: int, user_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM muted_rooms WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def save_muted_room(
+        self, guild_id: int, user_id: int, channel_id: int, message_id: int | None = None
+    ) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "INSERT OR REPLACE INTO muted_rooms (guild_id, user_id, channel_id, message_id) VALUES (?, ?, ?, ?)",
+                (guild_id, user_id, channel_id, message_id),
+            )
+            await self.conn.commit()
+
+    async def delete_muted_room(self, guild_id: int, user_id: int) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "DELETE FROM muted_rooms WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+            )
+            await self.conn.commit()
+
+    async def add_muted_hidden_channel(
+        self, guild_id: int, user_id: int, channel_id: int, *, was_allowed: bool
+    ) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "INSERT OR REPLACE INTO muted_hidden_channels (guild_id, user_id, channel_id, was_allowed) "
+                "VALUES (?, ?, ?, ?)",
+                (guild_id, user_id, channel_id, int(was_allowed)),
+            )
+            await self.conn.commit()
+
+    async def list_muted_hidden_channels(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT channel_id, was_allowed FROM muted_hidden_channels WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        return [dict(row) for row in await cur.fetchall()]
+
+    async def delete_muted_hidden_channel(self, guild_id: int, user_id: int, channel_id: int) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "DELETE FROM muted_hidden_channels WHERE guild_id = ? AND user_id = ? AND channel_id = ?",
+                (guild_id, user_id, channel_id),
             )
             await self.conn.commit()
 

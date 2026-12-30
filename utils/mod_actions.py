@@ -9,6 +9,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 import discord
+from discord.ext import commands
 
 from utils.embeds import Colors, make_embed
 from utils.role_mutes import RoleMuteError, apply_role_mute, get_muted_role
@@ -125,6 +126,18 @@ async def send_warning_dm(
     return await _send_dm(member, "\n".join(lines))
 
 
+async def own_channel_link(bot: DebateBot | None, member: discord.abc.User) -> str | None:
+    """A link to the one channel a muted member can still see.
+
+    On a server with onboarding, people see the channels they picked. A new one
+    may only turn up once they follow a link to it or are mentioned there.
+    """
+    rooms = bot.get_cog("MutedRoomsCog") if bot is not None else None
+    if not isinstance(rooms, commands.Cog) or not isinstance(member, discord.Member):
+        return None
+    return await rooms.link_for(member)  # type: ignore[attr-defined]
+
+
 async def send_role_mute_dm(
     member: discord.abc.User,
     *,
@@ -134,7 +147,7 @@ async def send_role_mute_dm(
     highlighted_message: str | None = None,
 ) -> bool:
     """Send the fixed 24-hour mute format with no internal escalation details."""
-    explanation = await _member_explanation(bot, "mute", reason)
+    explanation = await _member_explanation(bot, "mute", reason) if reason.strip() else "No reason was given."
     highlighted_message = _safe_highlight(highlighted_message)
     lines = [
         "Hello,",
@@ -143,6 +156,9 @@ async def send_role_mute_dm(
         explanation,
         "This mute lasts for 24 hours.",
     ]
+    channel = await own_channel_link(bot, member)
+    if channel:
+        lines.append(f"Your own channel shows how much time is left: {channel}")
     if message_source:
         lines.extend(["", f"Message Source: {message_source}"])
     if highlighted_message:
@@ -397,11 +413,14 @@ async def apply_escalation_punishments(
         mute_requested = bool(outcome.get("triggered_mute") or force_role_mute)
         mute_record_id = outcome.get("mute_id")
         if mute_requested:
+            shown_reason = explanation or reason
+            if outcome.get("triggered_mute") and cfg.warnings_before_mute > 1:
+                shown_reason = f"{cfg.warnings_before_mute} warnings in a short time. The last one: {shown_reason}"
             try:
                 mute_applied = await apply_role_mute(
                     bot.db, guild, target,
                     reason=f"{reason[:300]} (moderation by {moderator_id})",
-                    config=cfg, issuer_id=moderator_id,
+                    shown_reason=shown_reason, config=cfg, issuer_id=moderator_id,
                 )
             except RoleMuteError as exc:
                 mute_error = str(exc)

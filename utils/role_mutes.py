@@ -7,6 +7,8 @@ from typing import Any
 
 import discord
 
+from utils.resolvers import strip_channel_prefix
+
 
 MUTE_DURATION_SECONDS = 24 * 60 * 60
 
@@ -25,16 +27,30 @@ def get_muted_role(guild: discord.Guild, config: Any | None = None) -> discord.R
     return role or discord.utils.get(guild.roles, name="Muted")
 
 
+def find_muted_category(guild: discord.Guild, config: Any | None = None) -> discord.CategoryChannel | None:
+    """The category that holds the muted members' own channels."""
+    category_id = getattr(config, "muted_category_id", None) if config is not None else None
+    category = guild.get_channel(category_id) if category_id else None
+    if isinstance(category, discord.CategoryChannel):
+        return category
+    return next((c for c in guild.categories if strip_channel_prefix(c.name) == "muted"), None)
+
+
 async def apply_role_mute(
     db,
     guild: discord.Guild,
     member: discord.Member,
     *,
     reason: str,
+    shown_reason: str = "",
     config: Any | None = None,
     issuer_id: int | None = None,
 ) -> bool:
-    """Persist assignable roles, then replace the member's roles in one API edit."""
+    """Persist assignable roles, then replace the member's roles in one API edit.
+
+    ``reason`` goes to the server's audit log. ``shown_reason`` is what the
+    member reads in their own channel, so it must not name the moderator.
+    """
     muted_role = get_muted_role(guild, config)
     if member.bot or member.id == guild.owner_id:
         raise RoleMuteError("Bots and the server owner cannot be muted.")
@@ -66,6 +82,7 @@ async def apply_role_mute(
         saved_roles,
         expires_at=time.time() + MUTE_DURATION_SECONDS,
         reason=reason,
+        shown_reason=shown_reason,
         issuer_id=issuer_id,
     )
     if not inserted:
