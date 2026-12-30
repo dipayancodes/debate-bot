@@ -22,6 +22,9 @@ MODE_CAPACITY: dict[str, int | None] = {
 }
 
 
+SEASON_SECONDS = 90 * 86400
+
+
 def compute_elo_delta(team_elo: float, opp_elo: float, score: float, k: int = 32) -> int:
     """Return the signed ELO delta for a team given expected vs actual score (1, 0.5, 0)."""
     expected = 1.0 / (1.0 + 10.0 ** ((opp_elo - team_elo) / 400.0))
@@ -455,6 +458,8 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_rank_messages_user_created
                     ON rank_messages (user_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_rank_messages_points
+                    ON rank_messages (user_id, created_at) WHERE counted = 1;
 
                 CREATE TABLE IF NOT EXISTS rank_backfill_cursors (
                     guild_id INTEGER NOT NULL,
@@ -462,6 +467,7 @@ class Database:
                     after_message_id INTEGER NOT NULL DEFAULT 0,
                     complete INTEGER NOT NULL DEFAULT 0,
                     updated_at REAL NOT NULL,
+                    started_at REAL NOT NULL DEFAULT 0,
                     PRIMARY KEY (guild_id, channel_id)
                 );
 
@@ -822,6 +828,9 @@ class Database:
                 "favorite_topic": "TEXT NOT NULL DEFAULT 'Open Topics'",
                 "favorite_format": "TEXT NOT NULL DEFAULT '1v1'",
                 "provisional_matches": "INTEGER NOT NULL DEFAULT 0",
+            },
+            "rank_backfill_cursors": {
+                "started_at": "REAL NOT NULL DEFAULT 0",
             },
             "muted_member_roles": {
                 "expires_at": "REAL",
@@ -1531,21 +1540,33 @@ class Database:
         }
 
     async def get_or_create_active_season(self, guild_id: int) -> dict[str, Any]:
+        """The season running now. One that has reached its end hands over to the next."""
         async with self._lock:
+            now = time.time()
             cur = await self.conn.execute(
                 "SELECT * FROM seasons WHERE guild_id = ? AND active = 1 ORDER BY id DESC LIMIT 1",
                 (guild_id,),
             )
             row = await cur.fetchone()
-            if row:
+            if row is not None and (row["ends_at"] is None or row["ends_at"] > now):
                 return dict(row)
-            now = time.time()
+
+            number, started_at = 1, now
+            if row is not None:
+                # Back to back, however long nobody asked: a season that ended
+                # while the bot was off still ends on its own date.
+                number, started_at = int(row["season_number"]) + 1, float(row["ends_at"])
+                while started_at + SEASON_SECONDS <= now:
+                    number, started_at = number + 1, started_at + SEASON_SECONDS
+                await self.conn.execute(
+                    "UPDATE seasons SET active = 0 WHERE guild_id = ?", (guild_id,)
+                )
             cur = await self.conn.execute(
                 """
                 INSERT INTO seasons (guild_id, season_number, name, started_at, ends_at, active)
-                VALUES (?, 1, 'Season 1', ?, ?, 1)
+                VALUES (?, ?, ?, ?, ?, 1)
                 """,
-                (guild_id, now, now + 90 * 86400),
+                (guild_id, number, f"Season {number}", started_at, started_at + SEASON_SECONDS),
             )
             sid = cur.lastrowid
             await self.conn.commit()
@@ -1563,27 +1584,37 @@ class Database:
         row = await cur.fetchone()
         return dict(row)
 
-    async def get_leaderboard(
-        self, guild_id: int, sort_by: str = "wins", limit: int = 100
-    ) -> list[dict[str, Any]]:
-        order_col = {
-            "wins": "wins DESC, debates_joined DESC",
-            "active": "debates_joined DESC, wins DESC",
-        }.get(sort_by, "wins DESC, debates_joined DESC")
+    async def list_debate_records(self, guild_id: int) -> list[dict[str, Any]]:
+        """Everybody who has taken part in a debate, with their record."""
         cur = await self.conn.execute(
-            f"""
-            SELECT * FROM user_stats
-            WHERE guild_id = ? AND (debates_joined > 0 OR votes_cast > 0)
-            ORDER BY {order_col}
-            LIMIT ?
-            """,
-            (guild_id, limit),
+            """SELECT user_id, wins, losses, draws, debates_joined FROM user_stats
+            WHERE guild_id = ? AND debates_joined + wins + losses + draws > 0""",
+            (guild_id,),
         )
         return [dict(r) for r in await cur.fetchall()]
 
-    # ------------------------------------------------------------------
-    # Polls
-    # ------------------------------------------------------------------
+    async def list_member_debates(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
+        """Every finished debate a member argued in, newest first, with the outcome for them."""
+        cur = await self.conn.execute(
+            """SELECT d.id, d.topic, d.mode, d.created_at, d.winner_side, p.side,
+                      (SELECT group_concat(o.user_id) FROM debate_participants o
+                        WHERE o.debate_id = d.id AND o.side != p.side) AS opponents
+            FROM debates d JOIN debate_participants p ON p.debate_id = d.id
+            WHERE d.guild_id = ? AND p.user_id = ? AND d.status = 'finished'
+            ORDER BY d.created_at DESC, d.id DESC""",
+            (guild_id, user_id),
+        )
+        debates = []
+        for row in await cur.fetchall():
+            debate = dict(row)
+            debate["opponents"] = [int(uid) for uid in (row["opponents"] or "").split(",") if uid]
+            debate["result"] = (
+                "win" if row["winner_side"] == row["side"]
+                else "loss" if row["winner_side"] in ("for", "against")
+                else "draw"
+            )
+            debates.append(debate)
+        return debates
 
     async def create_poll(
         self,
@@ -2715,14 +2746,36 @@ class Database:
     async def list_tournament_participants(
         self, tournament_id: int, *, active_only: bool = False
     ) -> list[dict[str, Any]]:
-        clause = " AND eliminated = 0" if active_only else ""
+        """Everybody in a tournament, best first.
+
+        Who is out follows from the record: one loss ends a single
+        elimination run, two end a double elimination one. Nothing ever set
+        the ``eliminated`` column, so a beaten player was paired again.
+        """
         cur = await self.conn.execute(
-            f"""SELECT * FROM tournament_participants
-            WHERE tournament_id = ?{clause}
-            ORDER BY points DESC, wins DESC, seed ASC, user_id ASC""",
+            """SELECT p.*, CASE t.format_type WHEN 'single_elim' THEN 1 WHEN 'double_elim' THEN 2 END AS allowed
+            FROM tournament_participants p JOIN tournaments t ON t.id = p.tournament_id
+            WHERE p.tournament_id = ?
+            ORDER BY p.points DESC, p.wins DESC, p.losses ASC, p.seed = 0, p.seed ASC, p.user_id ASC""",
             (tournament_id,),
         )
-        return [dict(r) for r in await cur.fetchall()]
+        rows = []
+        for row in await cur.fetchall():
+            person = dict(row)
+            allowed = person.pop("allowed")
+            if allowed is not None and person["losses"] >= allowed:
+                person["eliminated"] = 1
+            if not (active_only and person["eliminated"]):
+                rows.append(person)
+        return rows
+
+    async def list_tournament_matches(self, tournament_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            """SELECT * FROM tournament_matches WHERE tournament_id = ?
+            ORDER BY round_number ASC, match_index ASC, id ASC""",
+            (tournament_id,),
+        )
+        return [dict(row) for row in await cur.fetchall()]
 
     async def set_tournament_seeds(
         self, tournament_id: int, seeded_user_ids: list[int]
@@ -3068,21 +3121,136 @@ class Database:
             return messages
         return messages + await self.get_voice_seconds(user_id) // seconds_per_point
 
-    async def reset_rank_messages(self, guild_id: int) -> int:
-        """Clear counted messages and the backfill cursors for a fresh recount.
+    async def begin_rank_rebuild(self, guild_id: int) -> None:
+        """Have every channel read again from its first message.
 
-        Voice credit is deliberately left alone: it was never scored by the old
-        rules, so there is nothing about it to recount.
+        Nothing is deleted here. Each message replaces its own old verdict as
+        it is read again, so nobody's points drop to zero while a rebuild is
+        running. Voice credit is not touched: there is nothing to read again.
         """
         async with self._lock:
-            cur = await self._conn.execute("SELECT COUNT(*) AS n FROM rank_messages")
-            removed = int((await cur.fetchone())["n"])
-            await self._conn.execute("DELETE FROM rank_messages")
-            await self._conn.execute(
-                "DELETE FROM rank_backfill_cursors WHERE guild_id = ?", (guild_id,)
+            await self.conn.execute(
+                """UPDATE rank_backfill_cursors
+                SET after_message_id = 0, complete = 0, started_at = ? WHERE guild_id = ?""",
+                (time.time(), guild_id),
             )
-            await self._conn.commit()
-        return removed
+            await self.conn.commit()
+
+    async def save_rank_page(
+        self,
+        guild_id: int,
+        channel_id: int,
+        rows: list[tuple[int, int, float, bool]],
+        *,
+        read_up_to: int,
+        started_at: float,
+        per_minute: int,
+    ) -> None:
+        """Save one page of history, ``(message, author, time, counts)``, oldest first.
+
+        The rows and the bookmark are saved together, so stopping at any point
+        neither skips a message nor counts one twice. ``started_at`` is set
+        when the channel is being read from the beginning: messages that were
+        judged before are then judged again. When it is 0 the bot is only
+        catching up, and what is already stored stays as it is.
+        """
+        on_repeat = (
+            "DO UPDATE SET counted = excluded.counted, classified_at = excluded.classified_at"
+            if started_at else "DO NOTHING"
+        )
+        now = time.time()
+        async with self._lock:
+            try:
+                marks = ",".join("?" for _ in rows)
+                cur = await self.conn.execute(
+                    f"SELECT message_id FROM deleted_rank_messages WHERE message_id IN ({marks})",
+                    [row[0] for row in rows],
+                )
+                deleted = {int(row["message_id"]) for row in await cur.fetchall()}
+                for message_id, user_id, created_at, counts in rows:
+                    if message_id in deleted:
+                        continue  # gone again between being read and being saved
+                    if counts:
+                        cur = await self.conn.execute(
+                            """SELECT COUNT(*) AS n FROM rank_messages
+                            WHERE user_id = ? AND counted = 1 AND created_at >= ?
+                              AND created_at <= ? AND message_id < ?""",
+                            (user_id, created_at - 60, created_at, message_id),
+                        )
+                        counts = int((await cur.fetchone())["n"]) < per_minute
+                    await self.conn.execute(
+                        f"""INSERT INTO rank_messages
+                        (message_id, user_id, channel_id, created_at, counted, classified_at)
+                        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) {on_repeat}""",
+                        (message_id, user_id, channel_id, created_at, int(counts), now),
+                    )
+                await self._save_rank_cursor(guild_id, channel_id, read_up_to, started_at, complete=False)
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                raise
+
+    async def finish_rank_channel(
+        self, guild_id: int, channel_id: int, *, read_up_to: int, started_at: float
+    ) -> None:
+        """Mark a channel as fully read.
+
+        After a read from the beginning, a stored message that did not turn
+        up again no longer exists on Discord, so it stops counting.
+        """
+        async with self._lock:
+            if started_at:
+                await self.conn.execute(
+                    """DELETE FROM rank_messages WHERE channel_id = ? AND message_id <= ?
+                    AND COALESCE(classified_at, 0) < ?""",
+                    (channel_id, read_up_to, started_at),
+                )
+            await self._save_rank_cursor(guild_id, channel_id, read_up_to, 0.0, complete=True)
+            await self.conn.commit()
+
+    async def drop_rank_channels(self, channel_ids: list[int]) -> int:
+        """Forget what was counted in channels that do not count any more."""
+        async with self._lock:
+            removed = 0
+            for channel_id in channel_ids:
+                cur = await self.conn.execute(
+                    "DELETE FROM rank_messages WHERE channel_id = ?", (channel_id,)
+                )
+                removed += cur.rowcount
+                await self.conn.execute(
+                    "DELETE FROM rank_backfill_cursors WHERE channel_id = ?", (channel_id,)
+                )
+            await self.conn.commit()
+            return removed
+
+    async def latest_rank_message_ids(self) -> dict[int, int]:
+        """The newest message the bot has judged in each channel."""
+        cur = await self.conn.execute(
+            "SELECT channel_id, MAX(message_id) AS newest FROM rank_messages GROUP BY channel_id"
+        )
+        return {int(row["channel_id"]): int(row["newest"]) for row in await cur.fetchall()}
+
+    async def is_rank_rebuild_unfinished(self, guild_id: int) -> bool:
+        """Whether a read from the beginning was cut short, by a restart for example."""
+        cur = await self.conn.execute(
+            """SELECT 1 FROM rank_backfill_cursors
+            WHERE guild_id = ? AND complete = 0 AND started_at > 0 LIMIT 1""",
+            (guild_id,),
+        )
+        return await cur.fetchone() is not None
+
+    async def moderated_message_ids(self, message_ids: list[int]) -> set[int]:
+        """Which of these messages the moderation acted on."""
+        if not message_ids:
+            return set()
+        marks = ",".join("?" for _ in message_ids)
+        cur = await self.conn.execute(
+            f"""SELECT message_id FROM warnings WHERE message_id IN ({marks}) UNION
+            SELECT message_id FROM moderation_logs WHERE message_id IN ({marks})
+              AND action NOT IN ('allow', 'ai_api_fail_open')""",
+            [*message_ids, *message_ids],
+        )
+        return {int(row["message_id"]) for row in await cur.fetchall()}
 
     async def count_all_rank_messages(self) -> tuple[int, int]:
         """(rows stored, rows counted) -- progress readout for a recount."""
@@ -3140,13 +3308,45 @@ class Database:
         )
         return {int(row["channel_id"]) for row in await cur.fetchall()}
 
-    async def get_debate_message_leaderboard(self, limit: int = 100) -> list[dict[str, Any]]:
+    async def list_rank_activity(self, *, since: float | None = None) -> list[dict[str, Any]]:
+        """Counted messages and credited voice for everyone who has either.
+
+        This is get_rank_score for the whole server in one query, so a
+        leaderboard can never disagree with the score that grants the roles.
+        With ``since`` only what happened from that moment on is included.
+        """
+        start = since or 0.0
+        first_day = datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%d")
         cur = await self.conn.execute(
-            """SELECT user_id, COUNT(*) AS message_count FROM rank_messages
-            WHERE counted = 1 GROUP BY user_id ORDER BY message_count DESC, user_id ASC LIMIT ?""",
-            (limit,),
+            """SELECT user_id, SUM(messages) AS messages, SUM(seconds) AS voice_seconds FROM (
+                SELECT user_id, COUNT(*) AS messages, 0 AS seconds FROM rank_messages
+                 WHERE counted = 1 AND created_at >= ? GROUP BY user_id
+                UNION ALL
+                SELECT user_id, 0, SUM(seconds) FROM voice_activity
+                 WHERE day >= ? GROUP BY user_id
+            ) GROUP BY user_id""",
+            (start, first_day),
         )
         return [dict(row) for row in await cur.fetchall()]
+
+    async def get_daily_activity(self, user_id: int, *, since: float) -> dict[str, dict[str, int]]:
+        """One member's counted messages and voice seconds per UTC day."""
+        days: dict[str, dict[str, int]] = {}
+        cur = await self.conn.execute(
+            """SELECT date(created_at, 'unixepoch') AS day, COUNT(*) AS n FROM rank_messages
+            WHERE user_id = ? AND counted = 1 AND created_at >= ? GROUP BY day""",
+            (user_id, since),
+        )
+        for row in await cur.fetchall():
+            days.setdefault(row["day"], {"messages": 0, "voice_seconds": 0})["messages"] = int(row["n"])
+        cur = await self.conn.execute(
+            """SELECT day, SUM(seconds) AS n FROM voice_activity
+            WHERE user_id = ? AND day >= ? GROUP BY day""",
+            (user_id, datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%d")),
+        )
+        for row in await cur.fetchall():
+            days.setdefault(row["day"], {"messages": 0, "voice_seconds": 0})["voice_seconds"] = int(row["n"])
+        return days
 
     async def remove_rank_message(self, message_id: int) -> bool:
         async with self._lock:
@@ -3157,15 +3357,21 @@ class Database:
             await self.conn.commit()
             return cur.rowcount > 0
 
-    async def record_deleted_rank_message(self, message_id: int) -> bool:
+    async def record_deleted_rank_messages(self, message_ids: list[int]) -> int:
+        """Stop counting messages that were deleted. Returns how many had been stored."""
         async with self._lock:
-            await self.conn.execute(
-                "INSERT OR IGNORE INTO deleted_rank_messages (message_id, deleted_at) VALUES (?, ?)",
-                (message_id, time.time()),
-            )
-            cur = await self.conn.execute("DELETE FROM rank_messages WHERE message_id = ?", (message_id,))
+            now, removed = time.time(), 0
+            for message_id in message_ids:
+                await self.conn.execute(
+                    "INSERT OR IGNORE INTO deleted_rank_messages (message_id, deleted_at) VALUES (?, ?)",
+                    (message_id, now),
+                )
+                cur = await self.conn.execute(
+                    "DELETE FROM rank_messages WHERE message_id = ?", (message_id,)
+                )
+                removed += cur.rowcount
             await self.conn.commit()
-            return cur.rowcount > 0
+            return removed
 
     async def is_rank_message_deleted(self, message_id: int) -> bool:
         cur = await self.conn.execute(
@@ -3181,19 +3387,28 @@ class Database:
         row = await cur.fetchone()
         return dict(row) if row else None
 
-    async def set_rank_cursor(
-        self, guild_id: int, channel_id: int, after_message_id: int, *, complete: bool = False
+    async def _save_rank_cursor(
+        self, guild_id: int, channel_id: int, after_message_id: int, started_at: float, *, complete: bool
     ) -> None:
+        await self.conn.execute(
+            """INSERT INTO rank_backfill_cursors
+            (guild_id, channel_id, after_message_id, complete, updated_at, started_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, channel_id) DO UPDATE SET
+                after_message_id = excluded.after_message_id,
+                complete = excluded.complete,
+                updated_at = excluded.updated_at,
+                started_at = excluded.started_at""",
+            (guild_id, channel_id, after_message_id, int(complete), time.time(), started_at),
+        )
+
+    async def open_rank_channel(
+        self, guild_id: int, channel_id: int, *, after_message_id: int, started_at: float
+    ) -> None:
+        """Bookmark where reading a channel starts, so that it can be resumed."""
         async with self._lock:
-            await self.conn.execute(
-                """INSERT INTO rank_backfill_cursors
-                (guild_id, channel_id, after_message_id, complete, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(guild_id, channel_id) DO UPDATE SET
-                    after_message_id=excluded.after_message_id,
-                    complete=excluded.complete,
-                    updated_at=excluded.updated_at""",
-                (guild_id, channel_id, after_message_id, int(complete), time.time()),
+            await self._save_rank_cursor(
+                guild_id, channel_id, after_message_id, started_at, complete=False
             )
             await self.conn.commit()
 

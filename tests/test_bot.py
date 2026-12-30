@@ -133,10 +133,10 @@ async def test_debate_full_lifecycle_and_elo(db: Database) -> None:
     assert deltas[10] == 16
     assert deltas[20] == -16
 
-    lb = await db.get_leaderboard(guild_id, sort_by="elo")
-    assert lb[0]["user_id"] == 10
-    assert lb[0]["elo"] == 1016
-    assert lb[0]["wins"] == 1
+    records = {row["user_id"]: row for row in await db.list_debate_records(guild_id)}
+    assert (records[10]["wins"], records[10]["losses"]) == (1, 0)
+    assert (records[20]["wins"], records[20]["losses"]) == (0, 1)
+    assert (await db.get_user_stats(guild_id, 10))["elo"] == 1016
 
 
 @pytest.mark.asyncio

@@ -287,7 +287,6 @@ def build_faq_sections(guild: discord.Guild, bot: DebateBot) -> list[str]:
     live = ch("live-debates", "live-debates")
     topic_day = ch("topic-of-the-day", "topic-of-the-day")
     topic_week = ch("topic-of-the-week", "topic-of-the-week")
-    leaderboard = ch("leaderboard", "leaderboard")
     suggestions = ch("suggestions", "suggestions")
     language_forum = (
         guild.get_channel(cfg.additional_language_forum_id).mention
@@ -378,9 +377,9 @@ def build_faq_sections(guild: discord.Guild, bot: DebateBot) -> list[str]:
         "something you just said, or past the limit of 12 a minute. Language channels, tickets and "
         "the chat inside voice rooms don't count, and neither do messages moderation removed.\n\n"
         "**Where do I see my progress?**\n"
-        f"> `/profile` or `/rank` for your card, `/leaderboard` for the rankings — also posted in "
-        f"{leaderboard} — `/achievements` for badges, and `/stats head-to-head` to compare yourself "
-        f"with another member. Run these in {bot_cmds} to keep other channels clear."
+        "> `/rank` shows how far the next rank is, `/profile` who you are as a debater, "
+        "`/leaderboard` who is ahead, `/achievements` your badges, and `/stats head-to-head` compares "
+        f"you with another member. Run these in {bot_cmds} to keep other channels clear."
     )
 
     sections.append(

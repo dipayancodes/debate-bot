@@ -13,13 +13,15 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Coroutine
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from utils.mod_actions import get_user_lock, post_bot_log
+from utils.embeds import make_embed
+from utils.mod_actions import get_user_lock, post_bot_log, resolve_log_channel
 from utils.progression import (
     PROGRESSION_RANKS,
     VOICE_SECONDS_PER_POINT,
@@ -43,7 +45,7 @@ _COMMAND_RE = re.compile(r"^(?:/|!|\.|\?)")
 _CUSTOM_EMOJI_RE = re.compile(r"<a?:[a-zA-Z0-9_]{2,32}:\d{15,22}>")
 _SPACE_RE = re.compile(r"\s+")
 MAX_COUNTED_PER_MINUTE = 12
-BATCH_SIZE = 5
+COUNTED_MESSAGE_TYPES = (discord.MessageType.default, discord.MessageType.reply)
 
 # A message must have this much to it to count. Low on purpose: the point is
 # to drop "lol" and emoji-only, not to judge how good the message was.
@@ -73,18 +75,39 @@ VOICE_DAILY_CAP_SECONDS = 2 * 3600     # two hours a day, so idling past that
 # endless retry loop looks exactly like a stalled bot from the outside.
 MAX_JOB_ATTEMPTS = 5
 
-# How often the recount readout is allowed to update. Discord rate-limits
+# The same thing written again within a day does not count twice.
+REPEAT_WINDOW_SECONDS = 86400
+REPEAT_MEMORY = 30
+REPEAT_LIKENESS = 0.93
+
+# How many messages are judged and saved together while history is read. It is
+# also what Discord hands over per request.
+HISTORY_PAGE = 100
+
+# Set once a server's counts have been rebuilt from its whole history. Until
+# this existed the scan asked Discord for "limit=100", which is not a page size
+# but a total: it read the first hundred messages of every channel, marked the
+# channel as finished, and never looked at the rest.
+FULL_HISTORY_FLAG = "rank_full_history"
+
+# What a call to Discord raises when the line drops. aiohttp reports a session
+# that was closed because the bot is shutting down as a RuntimeError.
+CONNECTION_LOST = (aiohttp.ClientError, OSError, RuntimeError)
+
+# A channel Discord refuses to hand over is tried again after the others.
+MAX_CHANNEL_ATTEMPTS = 3
+
+# How often the progress readout is allowed to update. Discord rate-limits
 # message edits, so the bar moves on a timer rather than on every message.
-RECOUNT_EDIT_INTERVAL = 4.0
-RECOUNT_LOG_INTERVAL = 60.0
+PROGRESS_EDIT_INTERVAL = 4.0
+PROGRESS_LOG_INTERVAL = 15.0
 
 # Deadlines. Every one of these exists because something that should finish
 # in seconds can instead wait forever, and a scan that waits forever looks
 # exactly like a scan that is working.
 CHUNK_TIMEOUT = 60.0          # guild.chunk() waiting on gateway member chunks
 STARTUP_PREP_TIMEOUT = 300.0  # the one-time role backup and reconcile
-BATCH_WAIT_TIMEOUT = 180.0    # a backfill batch waiting on the worker
-STALL_WARNING_SECONDS = 45.0  # counted total frozen while jobs queue up
+QUIET_WARNING_SECONDS = 45.0  # no new message read for this long
 
 
 BAR_WIDTH = 18
@@ -109,11 +132,10 @@ def _duration(seconds: float) -> str:
 
 @dataclass
 class RecountProgress:
-    """Live state of a recount, so the admin can see it is moving.
+    """Live state of a history scan, so whoever is watching can see it move.
 
-    The command used to send one message and then go quiet for however long
-    the scan took, which is indistinguishable from a bot that has hung --
-    and when it genuinely did hang, nobody could tell.
+    The recount once sent one message and then went quiet for however long it
+    took, which is indistinguishable from a bot that has hung.
     """
 
     phase: str = "Starting"
@@ -121,17 +143,24 @@ class RecountProgress:
     channels_done: int = 0
     current_channel: str = ""
     messages_seen: int = 0
-    messages_stored: int = 0
     messages_counted: int = 0
     members_total: int = 0
     members_done: int = 0
     promotions: int = 0
     skipped: list[str] = field(default_factory=list)
-    queue_depth: int = 0
-    stalled: bool = False
+    quiet: bool = False
     started_at: float = field(default_factory=time.monotonic)
     finished: bool = False
     failed: str = ""
+    ended: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+
+    @property
+    def over(self) -> bool:
+        return self.finished or bool(self.failed)
+
+    def end(self, failed: str = "") -> None:
+        self.failed, self.finished = failed, not failed
+        self.ended.set()  # whoever shows this wants to show the last word at once
 
     def render(self) -> str:
         elapsed = _duration(time.monotonic() - self.started_at)
@@ -140,7 +169,7 @@ class RecountProgress:
         if self.failed:
             lines.append(f"**Recount stopped early** \u2014 {self.failed}")
         elif self.finished:
-            lines.append("**Recount finished.**")
+            lines.append("**Recount finished.** Every rank and leaderboard now uses the full history.")
         else:
             lines.append(f"**Recount running** \u2014 {self.phase}")
 
@@ -150,20 +179,15 @@ class RecountProgress:
                 f"`{_bar(fraction)}` {self.channels_done}/{self.channels_total} channels"
                 f"  ({fraction * 100:.0f}%)"
             )
-        if self.current_channel and not self.finished and not self.failed:
+        if self.current_channel and not self.over:
             lines.append(f"Reading `#{self.current_channel}`")
 
         lines.append(
             f"**{self.messages_seen:,}** messages read \u2014 "
-            f"**{self.messages_counted:,}** counted"
+            f"**{self.messages_counted:,}** counted in total"
         )
-        if self.queue_depth and not self.finished and not self.failed:
-            lines.append(f"{self.queue_depth} queued for counting")
-        if self.stalled:
-            lines.append(
-                "\u26a0\ufe0f **Nothing has been counted for a while.** The worker "
-                "may have stopped; this will time out rather than hang."
-            )
+        if self.quiet and not self.over:
+            lines.append("Discord is making the bot wait. It carries on by itself.")
 
         if self.members_total:
             fraction = self.members_done / self.members_total
@@ -175,12 +199,27 @@ class RecountProgress:
         if self.skipped:
             shown = ", ".join(f"#{name}" for name in self.skipped[:5])
             extra = f" and {len(self.skipped) - 5} more" if len(self.skipped) > 5 else ""
-            lines.append(f"Skipped (no history permission): {shown}{extra}")
+            lines.append(f"Could not be read: {shown}{extra}")
 
         lines.append(f"_Elapsed {elapsed}._")
-        if not self.finished and not self.failed:
-            lines.append("_Ranks never go down, so nobody loses a role while this runs._")
+        if not self.over:
+            lines.append(
+                "_Points stay as they are until a channel has been read again, and ranks never go "
+                "down, so nobody loses anything while this runs._"
+            )
         return "\n".join(lines)
+
+
+def _same_text(text: str, earlier: str) -> bool:
+    """Whether two messages say the same thing, give or take a character or two."""
+    if text == earlier:
+        return True
+    # Two cheap upper bounds come first. Only a pair that could still be close
+    # enough pays for the full comparison, which is slow on long messages.
+    if 2 * min(len(text), len(earlier)) < REPEAT_LIKENESS * (len(text) + len(earlier)):
+        return False
+    matcher = difflib.SequenceMatcher(None, text, earlier)
+    return matcher.quick_ratio() >= REPEAT_LIKENESS and matcher.ratio() >= REPEAT_LIKENESS
 
 
 @dataclass(slots=True)
@@ -190,58 +229,71 @@ class RankJob:
     user_id: int
     channel_id: int
     created_at: float
-    author_name: str
-    content: str
-    previous_messages: list[dict[str, str]]
-    channel_name: str
-    category_name: str
-    channel_type: str
-    reply: dict[str, str] | None = None
-    priority: int = 0
-    backfill: bool = False
     attempts: int = 0
-    future: asyncio.Future[None] | None = field(default=None, repr=False)
 
 
 class ProgressionCog(commands.Cog):
-    """Count only genuine debate contributions and assign one configured rank role."""
+    """Count what members contribute and give each of them the rank it has earned."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self.queue: asyncio.PriorityQueue[tuple[int, int, RankJob]] = asyncio.PriorityQueue()
-        self._sequence = 0
+        self.queue: asyncio.Queue[RankJob] = asyncio.Queue()
         self._worker: asyncio.Task[None] | None = None
-        self._startup_task: asyncio.Task[None] | None = None
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._readouts: set[asyncio.Task[Any]] = set()
         self._startup_ready = asyncio.Event()
-        self._backfill_started: set[int] = set()
+        self._prepared: set[int] = set()
         self._fingerprints: dict[int, deque[tuple[float, str]]] = defaultdict(deque)
-        self._member_caps: dict[tuple[int, int], int] = {}
-        self._recount_running = False
+        # The newest message judged in every channel at the moment the bot
+        # last lost touch with Discord. What came after it was never seen.
+        self._resume_from: dict[int, int] | None = {}
+        self._scan_lock = asyncio.Lock()
+        self._scan: RecountProgress | None = None
 
     async def cog_load(self) -> None:
+        # Before the bot connects, so that a message arriving in the first
+        # second cannot hide everything written while the bot was off.
+        self._resume_from = await self.bot.db.latest_rank_message_ids()
         self._worker = asyncio.create_task(self._worker_loop(), name="debate_rank_worker")
         self.voice_loop.start()
 
-
     async def cog_unload(self) -> None:
-        for task in (self._worker, self._startup_task):
-            if task:
-                task.cancel()
-        await asyncio.gather(
-            *(task for task in (self._worker, self._startup_task) if task),
-            return_exceptions=True,
-        )
         self.voice_loop.cancel()
+        running = [task for task in (self._worker, *self._tasks) if task is not None]
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+        if self._readouts:
+            # A moment to say that the scan was cut short, and will carry on.
+            _, late = await asyncio.wait(self._readouts, timeout=3)
+            for task in late:
+                task.cancel()
 
+    @staticmethod
+    def _background(
+        work: Coroutine[Any, Any, Any], name: str, group: set[asyncio.Task[Any]]
+    ) -> asyncio.Task[Any]:
+        task = asyncio.create_task(work, name=name)
+        group.add(task)
+        task.add_done_callback(group.discard)
+        return task
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
+        resume_from, self._resume_from = self._resume_from or {}, None
         for guild in self.bot.guilds:
-            if guild.id not in self._backfill_started:
-                self._backfill_started.add(guild.id)
-                self._startup_task = asyncio.create_task(
-                    self._prepare_and_backfill(guild), name=f"rank_backfill_{guild.id}"
-                )
+            self._background(self._start_counting(guild, resume_from), f"rank_start_{guild.id}", self._tasks)
+
+    @commands.Cog.listener()
+    async def on_disconnect(self) -> None:
+        # Only the first drop in a row counts: Discord may cut the line several
+        # times before it lets the bot back in.
+        if self._resume_from is None:
+            self._resume_from = await self.bot.db.latest_rank_message_ids()
+
+    @commands.Cog.listener()
+    async def on_resumed(self) -> None:
+        self._resume_from = None  # Discord replays what was missed by itself
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
@@ -256,34 +308,50 @@ class ProgressionCog(commands.Cog):
             return
         if await self.bot.db.has_rank_message(message.id):
             return
-        # No surrounding context is fetched any more: it existed only to feed
-        # the classifier, and cost a channel history call on every message.
-        await self._enqueue_message(message, [], priority=0, backfill=False)
+        await self._enqueue_message(message)
+
+    # The raw events, because the ordinary ones are only sent for messages the
+    # bot still remembers. A purge of last week's spam would otherwise leave
+    # every deleted message counted.
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        await self.bot.db.record_deleted_rank_messages([payload.message_id])
 
     @commands.Cog.listener()
-    async def on_message_delete(self, message: discord.Message) -> None:
-        if await self.bot.db.record_deleted_rank_message(message.id):
-            log.info("Removed deleted debate message %s from progression counts", message.id)
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
+        await self.bot.db.record_deleted_rank_messages(list(payload.message_ids))
 
-    async def _prepare_and_backfill(self, guild: discord.Guild) -> None:
-        try:
-            # Bounded, because everything that grants a role waits on the
-            # event set below. Preparation that overruns is logged and left
-            # behind rather than allowed to hold the rest of the cog back.
-            await asyncio.wait_for(
-                self._prepare_roles(guild), timeout=STARTUP_PREP_TIMEOUT
-            )
-        except asyncio.TimeoutError:
-            log.error(
-                "Rank role preparation for guild %s did not finish within %.0fs; "
-                "continuing without it. Counting is unaffected.",
-                guild.id, STARTUP_PREP_TIMEOUT,
-            )
-        except Exception:
-            log.exception("Could not prepare rank roles in guild %s", guild.id)
-        finally:
-            self._startup_ready.set()
-        await self._backfill_guild(guild)
+    async def _start_counting(self, guild: discord.Guild, resume_from: dict[int, int]) -> None:
+        if guild.id not in self._prepared:
+            self._prepared.add(guild.id)
+            try:
+                # Bounded, because everything that grants a role waits on the
+                # event set below. Preparation that overruns is logged and left
+                # behind rather than allowed to hold the rest of the cog back.
+                await asyncio.wait_for(self._prepare_roles(guild), timeout=STARTUP_PREP_TIMEOUT)
+            except asyncio.TimeoutError:
+                log.error(
+                    "Rank role preparation for guild %s did not finish within %.0fs; "
+                    "continuing without it. Counting is unaffected.",
+                    guild.id, STARTUP_PREP_TIMEOUT,
+                )
+            except Exception:
+                log.exception("Could not prepare rank roles in guild %s", guild.id)
+            finally:
+                self._startup_ready.set()
+
+        progress = RecountProgress()
+        flag = f"{FULL_HISTORY_FLAG}_{guild.id}"
+        if await self.bot.db.migration_flag_exists(flag):
+            # Every start: collect what was written while the bot was away.
+            whole = await self.bot.db.is_rank_rebuild_unfinished(guild.id)
+            scan = self._run_scan(guild, progress, resume_from=resume_from)
+        else:
+            whole = True
+            scan = self._run_scan(guild, progress, rebuild=True)
+        if whole:
+            self._background(self._follow(progress, guild), f"rank_readout_{guild.id}", self._readouts)
+        await scan
 
     async def _prepare_roles(self, guild: discord.Guild) -> None:
         await self._backup_and_reset_progression_roles(guild)
@@ -399,20 +467,13 @@ class ProgressionCog(commands.Cog):
         return False
 
     async def _reconcile_all_members(
-        self,
-        guild: discord.Guild,
-        progress: RecountProgress | None = None,
-        notify: Callable[[], Awaitable[None]] | None = None,
+        self, guild: discord.Guild, progress: RecountProgress | None = None
     ) -> None:
         await self._chunk_guild(guild)
         members = [member for member in guild.members if not member.bot]
         if progress is not None:
             progress.phase = "Applying ranks"
-            progress.current_channel = ""
-            progress.members_total = len(members)
-            progress.members_done = 0
-            if notify:
-                await notify()
+            progress.members_total, progress.members_done = len(members), 0
         for member in members:
             before = self._rank_index_of(member)
             await self._reconcile_member(member, announce=False)
@@ -420,8 +481,6 @@ class ProgressionCog(commands.Cog):
                 progress.members_done += 1
                 if self._rank_index_of(member) > before:
                     progress.promotions += 1
-                if notify:
-                    await notify()
 
     def _rank_index_of(self, member: discord.Member) -> int:
         """Highest progression rank the member currently holds, by index."""
@@ -689,217 +748,94 @@ class ProgressionCog(commands.Cog):
         normalized = _SPACE_RE.sub(" ", normalized).strip()
         return normalized or None
 
-    def _is_duplicate_or_near_duplicate(self, user_id: int, normalized: str, created_at: float) -> bool:
-        recent = self._fingerprints[user_id]
-        while recent and created_at - recent[0][0] > 86400:
+    @staticmethod
+    def _repeats(recent: deque[tuple[float, str]], text: str, created_at: float) -> bool:
+        """Whether a member already wrote this, or nearly this, within a day."""
+        while recent and abs(created_at - recent[0][0]) > REPEAT_WINDOW_SECONDS:
             recent.popleft()
-        duplicate = any(
-            normalized == existing or difflib.SequenceMatcher(None, normalized, existing).ratio() >= 0.93
-            for _, existing in recent
-        )
-        recent.append((created_at, normalized))
-        while len(recent) > 30:
+        repeated = any(_same_text(text, earlier) for _, earlier in recent)
+        recent.append((created_at, text))
+        while len(recent) > REPEAT_MEMORY:
             recent.popleft()
-        return duplicate
+        return repeated
 
-    async def _enqueue_message(
-        self,
-        message: discord.Message,
-        previous: list[dict[str, str]],
-        *,
-        priority: int,
-        backfill: bool,
-        future: asyncio.Future[None] | None = None,
-    ) -> None:
-        text = (message.content or "").strip()
-        normalized = self._prefilter(text)
+    def _readable(self, message: discord.Message) -> str | None:
+        """The text that is judged, or None when the message cannot count."""
+        if message.type not in COUNTED_MESSAGE_TYPES:
+            return None  # "Asha pinned a message": Discord wrote that, not Asha
+        return self._prefilter(message.content or "")
+
+    async def _enqueue_message(self, message: discord.Message) -> None:
         created_at = message.created_at.timestamp()
-        if normalized is None or self._is_duplicate_or_near_duplicate(message.author.id, normalized, created_at):
+        text = self._readable(message)
+        if text is None or self._repeats(self._fingerprints[message.author.id], text, created_at):
             await self.bot.db.save_rank_message(
                 message_id=message.id, user_id=message.author.id, channel_id=message.channel.id,
                 created_at=created_at, counted=False,
             )
-            if backfill:
-                await self.bot.db.set_rank_cursor(message.guild.id, message.channel.id, message.id)
-            if future and not future.done():
-                future.set_result(None)
             return
-        if await self.bot.db.has_rank_message(message.id):
-            if future and not future.done():
-                future.set_result(None)
-            return
-
-        category = getattr(getattr(message.channel, "category", None), "name", "")
-        channel_type = "thread" if isinstance(message.channel, discord.Thread) else (
-            "forum" if isinstance(message.channel, discord.ForumChannel) else "text"
-        )
-        reply: dict[str, str] | None = None
-        if message.reference and message.reference.message_id:
-            referenced = message.reference.resolved
-            if not isinstance(referenced, discord.Message):
-                try:
-                    referenced = await message.channel.fetch_message(message.reference.message_id)
-                except discord.HTTPException:
-                    referenced = None
-            if isinstance(referenced, discord.Message):
-                reply = {
-                    "id": str(referenced.id),
-                    "author": referenced.author.display_name,
-                    "content": (referenced.content or "")[:700],
-                }
-        job = RankJob(
-            guild_id=message.guild.id,
-            message_id=message.id,
-            user_id=message.author.id,
-            channel_id=message.channel.id,
-            created_at=created_at,
-            author_name=message.author.display_name,
-            content=text[:1800],
-            previous_messages=previous[-8:],
-            channel_name=message.channel.name,
-            category_name=category,
-            channel_type=channel_type,
-            reply=reply,
-            priority=priority,
-            backfill=backfill,
-            future=future,
-        )
-        self._sequence += 1
-        await self.queue.put((priority, self._sequence, job))
+        await self.queue.put(RankJob(
+            guild_id=message.guild.id, message_id=message.id, user_id=message.author.id,
+            channel_id=message.channel.id, created_at=created_at,
+        ))
 
     async def _worker_loop(self) -> None:
-        # This used to wait on _startup_ready before touching the queue. That
-        # made one hung step in startup preparation -- guild.chunk() waiting
-        # on member chunks that never arrive, say -- disable counting for the
-        # entire run of the bot: the worker never drained a single job, so
-        # every future a backfill waited on was stranded, and a recount sat at
-        # "0 counted" indefinitely with nothing logged.
-        #
-        # Writing a counted message to the database is safe before the
-        # one-time role backup finishes. Only granting roles has to wait, and
-        # that is gated at the point of use further down.
+        # Never waits for startup preparation. It once did, and one hung step
+        # there then stopped all counting for as long as the bot ran. Writing
+        # a counted message down is always safe; only granting a role has to
+        # wait, and that is decided where the role is granted.
         while True:
-            _priority, _sequence, first = await self.queue.get()
-            jobs = [first]
-            while len(jobs) < BATCH_SIZE:
-                try:
-                    jobs.append(self.queue.get_nowait()[2])
-                except asyncio.QueueEmpty:
-                    break
+            job = await self.queue.get()
             try:
-                await self._process_batch(jobs)
+                await self._count_message(job)
             except asyncio.CancelledError:
                 raise
             except Exception:
-                log.exception("Unexpected debate message classification error")
-                self._retry_jobs(jobs)
+                log.exception("Could not count message %s", job.message_id)
+                self._retry_job(job)
             finally:
-                for _ in jobs:
-                    self.queue.task_done()
+                self.queue.task_done()
 
-    async def _process_batch(self, jobs: list[RankJob]) -> None:
-        pending: list[RankJob] = []
-        for job in jobs:
-            async with get_user_lock(job.guild_id, job.user_id):
-                if await self.bot.db.has_rank_message(job.message_id):
-                    self._finish_job(job)
-                    continue
-                if await self.bot.db.is_rank_message_deleted(job.message_id):
-                    self._finish_job(job)
-                    continue
-                if await self.bot.db.is_message_moderated(job.message_id):
-                    await self.bot.db.save_rank_message(
-                        message_id=job.message_id, user_id=job.user_id, channel_id=job.channel_id,
-                        created_at=job.created_at, counted=False,
-                    )
-                    self._finish_job(job)
-                    continue
-            pending.append(job)
-        if not pending:
+    async def _count_message(self, job: RankJob) -> None:
+        """Write one message down. It has already passed every test of its text."""
+        db = self.bot.db
+        async with get_user_lock(job.guild_id, job.user_id):
+            if await db.has_rank_message(job.message_id) or await db.is_rank_message_deleted(job.message_id):
+                return
+            counted = not await db.is_message_moderated(job.message_id)
+            if counted:
+                per_minute = await db.count_rank_messages_in_window(
+                    job.user_id, job.created_at - 60, job.created_at + 1
+                )
+                counted = per_minute < MAX_COUNTED_PER_MINUTE
+            inserted = await db.save_rank_message(
+                message_id=job.message_id, user_id=job.user_id, channel_id=job.channel_id,
+                created_at=job.created_at, counted=counted,
+            )
+        if not (inserted and counted):
             return
-        # Everything that reaches here already passed _prefilter and the
-        # duplicate check, which is the whole test now. No model is consulted:
-        # the old classifier rejected ordinary conversation by design, cost a
-        # call per batch, and could not be predicted by a member trying to
-        # rank up.
-        #
-        # There used to be a guard here that bailed out and re-queued the whole
-        # batch when the moderation model was unconfigured. It outlived the
-        # classifier it was written for, and because a re-queued job never
-        # resolves its future, a recount waiting on those futures hung forever
-        # on its first batch: no counts, no error, no completion message. The
-        # decision needs no model, so there is nothing to guard.
-        now = time.time()
-        for job in pending:
-            inserted = False
-            counted = False
-            async with get_user_lock(job.guild_id, job.user_id):
-                if await self.bot.db.is_rank_message_deleted(job.message_id):
-                    counted = False
-                    await self.bot.db.remove_rank_message(job.message_id)
-                elif await self.bot.db.is_message_moderated(job.message_id):
-                    counted = False
-                else:
-                    counted = True
-                if counted:
-                    per_minute = await self.bot.db.count_rank_messages_in_window(
-                        job.user_id, job.created_at - 60, job.created_at + 1
-                    )
-                    if per_minute >= MAX_COUNTED_PER_MINUTE:
-                        counted = False
-                inserted = await self.bot.db.save_rank_message(
-                    message_id=job.message_id,
-                    user_id=job.user_id,
-                    channel_id=job.channel_id,
-                    created_at=job.created_at,
-                    counted=counted,
-                    classified_at=now,
-                )
-                if job.backfill:
-                    await self.bot.db.set_rank_cursor(job.guild_id, job.channel_id, job.message_id)
-                self._finish_job(job)
-            if inserted and counted:
-                guild = self.bot.get_guild(job.guild_id)
-                member = guild.get_member(job.user_id) if guild else None
-                # Skipped rather than awaited while startup preparation is
-                # still running: a backfill reconciles every member at the
-                # end regardless, so nothing is lost, and the worker keeps
-                # draining instead of blocking behind the role backup.
-                if member and self._startup_ready.is_set():
-                    await self._reconcile_member(member, announce=not job.backfill)
-        await asyncio.sleep(0.35)
+        guild = self.bot.get_guild(job.guild_id)
+        member = guild.get_member(job.user_id) if guild else None
+        # Skipped rather than awaited while startup preparation is running:
+        # every member is checked at the end of it anyway.
+        if member and self._startup_ready.is_set():
+            await self._reconcile_member(member, announce=True)
 
-    def _finish_job(self, job: RankJob) -> None:
-        if job.future and not job.future.done():
-            job.future.set_result(None)
+    def _retry_job(self, job: RankJob) -> None:
+        """Try a job again later, but not forever.
 
-    def _retry_jobs(self, jobs: list[RankJob]) -> None:
-        """Re-queue jobs after a genuine failure, giving up eventually.
-
-        Two things matter here. A job is never retried forever: past
-        MAX_JOB_ATTEMPTS it is dropped, because an endlessly re-queued job
-        is indistinguishable from a stalled bot. And a retry always releases
-        whatever is waiting on the job, since a backfill gathers these
-        futures and would otherwise wait on a result that only arrives on
-        some later pass -- or never.
+        An endless retry loop is indistinguishable from a stalled bot, so past
+        MAX_JOB_ATTEMPTS the message is left out and the log says so.
         """
-        for job in jobs:
-            job.attempts += 1
-            if job.attempts > MAX_JOB_ATTEMPTS:
-                log.warning(
-                    "Giving up on rank message %s after %d attempts",
-                    job.message_id, job.attempts - 1,
-                )
-                self._finish_job(job)
-                continue
-            self._finish_job(job)
-            asyncio.create_task(self._retry_one(job), name=f"rank_retry_{job.message_id}")
+        job.attempts += 1
+        if job.attempts > MAX_JOB_ATTEMPTS:
+            log.warning("Giving up on message %s after %d attempts", job.message_id, job.attempts - 1)
+            return
+        self._background(self._requeue_later(job), f"rank_retry_{job.message_id}", self._tasks)
 
-    async def _retry_one(self, job: RankJob) -> None:
-        delay = min(300, 2 ** min(job.attempts, 8))
-        await asyncio.sleep(delay)
-        self._sequence += 1
-        await self.queue.put((job.priority, self._sequence, job))
+    async def _requeue_later(self, job: RankJob) -> None:
+        await asyncio.sleep(min(300, 2 ** min(job.attempts, 8)))
+        await self.queue.put(job)
 
     # ------------------------------------------------------------------
     # Commands
@@ -911,241 +847,222 @@ class ProgressionCog(commands.Cog):
     )
     @app_commands.checks.has_permissions(manage_guild=True)
     async def rank_recount(self, interaction: discord.Interaction) -> None:
-        """Re-scan history so counts reflect the current rules.
+        """Read all history again so that every count follows the current rules.
 
-        Counts built under the old classifier are not comparable with the ones
-        the new rules produce: the model rejected ordinary conversation, so
-        almost everything a member wrote scored nothing. Rebuilding from the
-        same history under the same rules is the only way everyone is judged
-        alike.
-
-        Voice credit is left untouched: the seconds are already stored, and
-        get_rank_score converts them at the current rate on every read, so a
-        recount has nothing to rebuild there.
-
-        Progress is reported live. This command used to send one message and
-        then go silent for the whole scan, which looks exactly like a hung
-        bot -- and when it really did hang, nothing said so.
+        Voice credit is left alone: the seconds are stored as they are and
+        turned into points on every read, so there is nothing to rebuild.
         """
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                "This only works inside a server.", ephemeral=True
-            )
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message("This only works inside a server.", ephemeral=True)
             return
-        if self._recount_running:
-            await interaction.response.send_message(
-                "A recount is already running. Let it finish first.", ephemeral=True
-            )
-            return
-
-        progress = RecountProgress(phase="Clearing old counts")
+        progress = self._scan
+        if progress is None or progress.over:
+            # Noted at once: a second use of the command a moment later has to
+            # find this scan and not start another one behind it.
+            progress = self._scan = RecountProgress()
+            self._background(self._run_scan(guild, progress, rebuild=True), "rank_recount", self._tasks)
         await interaction.response.send_message(progress.render(), ephemeral=True)
+        await self._background(self._follow(progress, guild, interaction), "rank_readout", self._readouts)
 
-        # The interaction token expires after fifteen minutes, so once editing
-        # the ephemeral reply starts failing the updates move to the bot log
-        # channel rather than disappearing.
-        state = {"last_edit": 0.0, "last_text": "", "expired": False, "logged_at": 0.0}
+    # ------------------------------------------------------------------
+    # Reading history
+    # ------------------------------------------------------------------
 
-        async def notify(force: bool = False) -> None:
-            now = time.monotonic()
-            text = progress.render()
-            if not force and now - state["last_edit"] < RECOUNT_EDIT_INTERVAL:
-                return
-            if text == state["last_text"] and not force:
-                return
-            state["last_edit"] = now
-            state["last_text"] = text
-            if not state["expired"]:
-                try:
-                    await interaction.edit_original_response(content=text)
-                    return
-                except discord.HTTPException:
-                    state["expired"] = True
-            if interaction.guild is None:
-                return
-            if force or now - state["logged_at"] >= RECOUNT_LOG_INTERVAL:
-                state["logged_at"] = now
-                try:
-                    await post_bot_log(
-                        self.bot, interaction.guild,
-                        title="Rank Recount Progress", description=text,
-                        color=discord.Color.blue(),
-                    )
-                except Exception:
-                    log.debug("Could not post recount progress to the bot log", exc_info=True)
-
-        stall = {"last_counted": -1, "since": time.monotonic()}
-
-        async def refresh_counts() -> None:
-            try:
-                stored, counted = await self.bot.db.count_all_rank_messages()
-            except Exception:
-                return
-            progress.messages_stored = stored
-            progress.messages_counted = counted
-            progress.queue_depth = self.queue.qsize()
-            now = time.monotonic()
-            if counted != stall["last_counted"]:
-                stall["last_counted"] = counted
-                stall["since"] = now
-            # Only a stall: a scan with nothing waiting to be counted is
-            # simply between channels, which is not the same thing.
-            progress.stalled = (
-                progress.queue_depth > 0 and now - stall["since"] > STALL_WARNING_SECONDS
-            )
-
-        async def ticker() -> None:
-            """Keep the readout moving even inside one very long channel."""
-            while True:
-                await asyncio.sleep(RECOUNT_EDIT_INTERVAL)
-                await refresh_counts()
-                await notify()
-
-        self._recount_running = True
-        heartbeat = asyncio.create_task(ticker(), name="rank_recount_ticker")
-        try:
-            removed = await self.bot.db.reset_rank_messages(interaction.guild.id)
-            log.info("Rank recount: cleared %d stored message rows", removed)
-            self._fingerprints.clear()
-            await notify(force=True)
-            await self._backfill_guild(interaction.guild, progress=progress, notify=notify)
-            await refresh_counts()
-        except Exception as exc:
-            log.exception("Rank recount failed")
-            progress.failed = f"{type(exc).__name__}: {exc}"[:300]
-            await refresh_counts()
-            try:
-                await notify(force=True)
-            except Exception:
-                pass
-            return
-        finally:
-            heartbeat.cancel()
-            self._recount_running = False
-
-        progress.finished = True
-        progress.phase = "Done"
-        progress.current_channel = ""
-        await notify(force=True)
-
-    async def _backfill_guild(
+    async def _run_scan(
         self,
         guild: discord.Guild,
-        progress: RecountProgress | None = None,
-        notify: Callable[[], Awaitable[None]] | None = None,
+        progress: RecountProgress,
+        *,
+        rebuild: bool = False,
+        resume_from: dict[int, int] | None = None,
     ) -> None:
-        channels = await self._backfill_channels(guild)
-        if progress is not None:
-            progress.phase = "Reading channel history"
-            progress.channels_total = len(channels)
-            progress.channels_done = 0
-            if notify:
-                await notify()
-        total = 0
-        for channel in channels:
-            if progress is not None:
-                progress.current_channel = getattr(channel, "name", str(channel.id))
-                if notify:
-                    await notify()
-            cursor = await self.bot.db.get_rank_cursor(guild.id, channel.id)
-            if cursor and cursor.get("complete"):
-                continue
-            after_id = int(cursor.get("after_message_id", 0)) if cursor else 0
-            previous: deque[dict[str, str]] = deque(maxlen=8)
-            pending: list[asyncio.Future[None]] = []
-            last_seen = after_id
+        """Count everything that is not counted yet, then hand out the ranks."""
+        async with self._scan_lock:
+            if rebuild:
+                self._scan = progress
+                await self.bot.db.begin_rank_rebuild(guild.id)
+                # Noted now and not at the end: after a restart the scan has to
+                # carry on from its bookmarks instead of starting over.
+                await self.bot.db.set_migration_flag(f"{FULL_HISTORY_FLAG}_{guild.id}")
+            elif await self.bot.db.is_rank_rebuild_unfinished(guild.id):
+                self._scan = progress
+            counter = asyncio.create_task(self._keep_count(progress), name="rank_scan_counter")
             try:
-                kwargs: dict[str, Any] = {"limit": 100, "oldest_first": True}
-                if after_id:
-                    kwargs["after"] = discord.Object(id=after_id)
-                async for message in channel.history(**kwargs):
-                    if message.id <= after_id:
-                        continue
-                    if not message.author.bot:
-                        done = asyncio.get_running_loop().create_future()
-                        await self._enqueue_message(
-                            message,
-                            list(previous),
-                            priority=1,
-                            backfill=True,
-                            future=done,
-                        )
-                        pending.append(done)
-                        if len(pending) >= BATCH_SIZE:
-                            await self._await_batch(pending, channel)
-                            pending.clear()
-                    last_seen = message.id
-                    if progress is not None:
-                        progress.messages_seen += 1
-                        if progress.messages_seen % 50 == 0 and notify:
-                            await notify()
-                    previous.append(
-                        {"id": str(message.id), "author": message.author.display_name, "content": (message.content or "")[:700]}
-                    )
-                if pending:
-                    await self._await_batch(pending, channel)
-                await self.bot.db.set_rank_cursor(guild.id, channel.id, last_seen, complete=True)
-                total += 1
-                if progress is not None:
-                    progress.channels_done += 1
-                    if notify:
-                        await notify()
+                await self._read_history(guild, progress, resume_from or {}, whole=self._scan is progress)
+                if progress.messages_seen:
+                    await self._reconcile_all_members(guild, progress)
+                _, progress.messages_counted = await self.bot.db.count_all_rank_messages()
+                progress.end()
+                log.info(
+                    "Message history for guild %s: %d channels, %d messages read, %d counted in total",
+                    guild.id, progress.channels_total, progress.messages_seen, progress.messages_counted,
+                )
             except asyncio.CancelledError:
+                progress.end("the bot was switched off. It carries on from here at the next start.")
                 raise
-            except discord.Forbidden:
-                log.warning("Cannot backfill channel %s: history permission is missing", channel.id)
-                await post_bot_log(
-                    self.bot, guild, title="⚠️ Debate History Backfill Skipped",
-                    description=f"Could not read history in {channel.mention}; grant View Channel and Read Message History to include it.",
-                )
-                await self.bot.db.set_rank_cursor(guild.id, channel.id, last_seen, complete=True)
-                if progress is not None:
-                    progress.channels_done += 1
-                    progress.skipped.append(getattr(channel, "name", str(channel.id)))
-                    if notify:
-                        await notify()
-            except discord.HTTPException as exc:
-                log.warning("Backfill stopped in channel %s and will resume next start: %s", channel.id, exc)
-                break
-            if total and total % 10 == 0:
-                await post_bot_log(
-                    self.bot, guild, title="Debate Message Backfill Progress",
-                    description=f"Finished {total} channels. Continuing through member-visible text, forum, and thread history.",
-                    color=discord.Color.blue(),
-                )
-        await self._reconcile_all_members(guild, progress=progress, notify=notify)
-        await post_bot_log(
-            self.bot, guild, title="Debate Message Backfill Finished",
-            description=f"Completed history scan for {total} channels that were available to the bot.",
-            color=discord.Color.green(),
-        )
+            except Exception as exc:
+                log.exception("Reading the message history of guild %s failed", guild.id)
+                progress.end(f"{type(exc).__name__}: {exc}"[:300])
+            finally:
+                counter.cancel()
+                if self._scan is progress:
+                    self._scan = None
 
-    async def _await_batch(
+    async def _keep_count(self, progress: RecountProgress) -> None:
+        """Refresh the parts of the readout that the scan itself does not set."""
+        seen, since = -1, time.monotonic()
+        while True:
+            _, progress.messages_counted = await self.bot.db.count_all_rank_messages()
+            now = time.monotonic()
+            if progress.messages_seen != seen:
+                seen, since = progress.messages_seen, now
+            progress.quiet = bool(progress.current_channel) and now - since > QUIET_WARNING_SECONDS
+            await asyncio.sleep(PROGRESS_EDIT_INTERVAL)
+
+    async def _follow(
         self,
-        pending: list[asyncio.Future[None]],
-        channel: Any,
-        timeout: float | None = None,
+        progress: RecountProgress,
+        guild: discord.Guild,
+        interaction: discord.Interaction | None = None,
     ) -> None:
-        """Wait for a batch of queued messages to be processed, with a limit.
+        """Keep one message up to date until the scan is over.
 
-        A backfill hands jobs to the worker and waits on their futures. If
-        the worker is not draining the queue, an unbounded wait here means
-        the scan stops dead with no error and no end -- the exact failure
-        this is here to prevent. A worker that has not touched the queue in
-        three minutes is not slow, it is broken, and saying so is worth more
-        than waiting politely forever.
+        Discord lets a reply to a command be edited for fifteen minutes. After
+        that, and for a scan that nobody asked for, the readout moves to the
+        bot log -- as a single message that is edited, not a new one each time.
         """
-        limit = BATCH_WAIT_TIMEOUT if timeout is None else timeout
+        in_log: discord.Message | None = None
+        while True:
+            over, text = progress.over, progress.render()
+            if interaction is not None:
+                try:
+                    await interaction.edit_original_response(content=text)
+                except (discord.HTTPException, *CONNECTION_LOST):
+                    interaction = None
+            if interaction is None:
+                in_log = await self._show_in_log(guild, in_log, progress, text)
+            if over:
+                return
+            pause = PROGRESS_EDIT_INTERVAL if interaction is not None else PROGRESS_LOG_INTERVAL
+            try:
+                await asyncio.wait_for(progress.ended.wait(), timeout=pause)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _show_in_log(
+        self, guild: discord.Guild, message: discord.Message | None, progress: RecountProgress, text: str
+    ) -> discord.Message | None:
+        color = discord.Color.red() if progress.failed else (
+            discord.Color.green() if progress.finished else discord.Color.blue()
+        )
+        embed = make_embed(title="Counting the message history", description=text, color=color)
         try:
-            await asyncio.wait_for(asyncio.gather(*pending), timeout=limit)
-        except asyncio.TimeoutError:
-            name = getattr(channel, "name", getattr(channel, "id", "?"))
-            alive = self._worker is not None and not self._worker.done()
-            raise RuntimeError(
-                f"The message worker stopped responding while reading #{name}. "
-                f"Worker alive: {alive}. Queue depth: {self.queue.qsize()}. "
-                f"Nothing was lost -- run /rankrecount again after a restart."
-            ) from None
+            if message is not None:
+                return await message.edit(embed=embed)
+            channel = await resolve_log_channel(self.bot, guild, "bot_log")
+            return await channel.send(embed=embed) if channel is not None else None
+        except (discord.HTTPException, *CONNECTION_LOST):
+            log.debug("Could not show the scan progress in the bot log", exc_info=True)
+            return message
+
+    async def _read_history(
+        self, guild: discord.Guild, progress: RecountProgress, resume_from: dict[int, int], *, whole: bool
+    ) -> None:
+        progress.phase = "Looking for channels and threads"
+        channels = await self._backfill_channels(guild)
+        progress.phase = "Reading channel history"
+        progress.channels_total = len(channels)
+        waiting = deque((channel, 1) for channel in channels)
+        while waiting:
+            channel, attempt = waiting.popleft()
+            name = getattr(channel, "name", str(channel.id))
+            progress.current_channel = name
+            try:
+                await self._read_channel(guild, channel, resume_from.get(channel.id, 0), progress)
+            except discord.NotFound:
+                log.info("Channel %s was deleted before its history could be read", channel.id)
+            except discord.Forbidden:
+                log.warning("The bot may not read the history of #%s (%s)", name, channel.id)
+                progress.skipped.append(name)
+            except (discord.HTTPException, asyncio.TimeoutError, *CONNECTION_LOST) as exc:
+                # One channel in trouble must not cost the others their turn.
+                # Its bookmark stands, so a later try carries on from there.
+                log.warning("Reading #%s stopped (try %d): %s", name, attempt, exc)
+                if attempt < MAX_CHANNEL_ATTEMPTS:
+                    waiting.append((channel, attempt + 1))
+                    await asyncio.sleep(attempt * 2)
+                    continue
+                progress.skipped.append(name)
+            progress.channels_done += 1
+        progress.current_channel = ""
+        if whole:
+            read = {channel.id for channel in channels}
+            await self.bot.db.drop_rank_channels([
+                channel.id for channel in (*guild.text_channels, *guild.threads) if channel.id not in read
+            ])
+
+    async def _read_channel(
+        self, guild: discord.Guild, channel: Any, newest_known: int, progress: RecountProgress
+    ) -> None:
+        """Read one channel from its bookmark to its newest message."""
+        db = self.bot.db
+        bookmark = await db.get_rank_cursor(guild.id, channel.id)
+        if bookmark is None:
+            after, started_at = 0, time.time()
+        elif bookmark["complete"]:
+            # Counted up to here already. What can be missing is only what was
+            # written after the last message the bot saw before it went away.
+            after, started_at = max(int(bookmark["after_message_id"]), newest_known), 0.0
+            last = getattr(channel, "last_message_id", None)
+            if last is not None and last <= after:
+                return
+        else:
+            after, started_at = int(bookmark["after_message_id"]), float(bookmark["started_at"])
+        await db.open_rank_channel(guild.id, channel.id, after_message_id=after, started_at=started_at)
+
+        recent: dict[int, deque[tuple[float, str]]] = defaultdict(deque)
+        page: list[discord.Message] = []
+        # limit is a total, not a page size: None is what reads everything.
+        async for message in channel.history(
+            limit=None, after=discord.Object(id=after) if after else None, oldest_first=True
+        ):
+            page.append(message)
+            after = message.id
+            if len(page) >= HISTORY_PAGE:
+                await self._save_page(guild, channel, page, recent, started_at)
+                progress.messages_seen += len(page)
+                page = []
+        if page:
+            await self._save_page(guild, channel, page, recent, started_at)
+            progress.messages_seen += len(page)
+        await db.finish_rank_channel(guild.id, channel.id, read_up_to=after, started_at=started_at)
+
+    async def _save_page(
+        self,
+        guild: discord.Guild,
+        channel: Any,
+        page: list[discord.Message],
+        recent: dict[int, deque[tuple[float, str]]],
+        started_at: float,
+    ) -> None:
+        """Judge a page of history by the same rules as a new message, and save it."""
+        written = [m for m in page if not m.author.bot and m.webhook_id is None]
+        acted_on = await self.bot.db.moderated_message_ids([m.id for m in written])
+        rows: list[tuple[int, int, float, bool]] = []
+        for message in written:
+            created_at = message.created_at.timestamp()
+            text = self._readable(message)
+            counts = (
+                text is not None
+                and not self._repeats(recent[message.author.id], text, created_at)
+                and message.id not in acted_on
+            )
+            rows.append((message.id, message.author.id, created_at, counts))
+        await self.bot.db.save_rank_page(
+            guild.id, channel.id, rows, read_up_to=page[-1].id,
+            started_at=started_at, per_minute=MAX_COUNTED_PER_MINUTE,
+        )
 
     async def _backfill_channels(self, guild: discord.Guild) -> list[Any]:
         result: dict[int, Any] = {}

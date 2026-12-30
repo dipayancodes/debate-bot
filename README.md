@@ -11,7 +11,7 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - **Community Voting & Match Ratings:** Audience voting buttons (`Vote FOR`, `Vote AGAINST`, `Live Tally`, `Close & Crown Winner`) with automatic match-rating updates and debater self-vote protection.
 - `/debate topics` — Interactive topic generator by category with a **Launch This Debate 🚀** button.
 - `/debate list` — Active/open/voting debate browser with filter buttons.
-- `/debate profile` & `/debate leaderboard` — Progression rank, counted debate messages, progress, W/L/D records, sortable & paginated rankings.
+- `/debate profile` & `/debate leaderboard` — The same cards as `/profile` and `/leaderboard`.
 - `/debate setup` — Configure default debate channel, mod-log channel, and round/voting timers.
 
 ### 📊 Interactive Polls (`/poll`)
@@ -67,7 +67,10 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 
 ### 🎨 Debate Progression & Image Cards (`/profile`, `/rank`, `/leaderboard`, `/achievements`, `/history`, `/stats`, `/season`)
 - Counts every real message (one point each) plus a capped bonus for time in voice, assigns the matching progression rank (`Newcomer` through `Grandmaster`), and shows progress in the profile and rankings cards.
-- Generates white-and-navy Pillow cards for profiles, rankings, debate statistics, and tournament results.
+- Points come from one place, `utils/standings.py`, so the leaderboard, the season, the profile and the rank roles always agree. Only people who are in the server take a place, and equal scores share one. `/leaderboard` ranks by points, messages, voice time, debates won or debates taken part in.
+- Reads the full message history once, and after that collects whatever was written while the bot was off each time it starts. `/rankrecount` (Manage Server) reads everything again. Nobody's points drop while it runs.
+- Twelve image cards, each with its own layout, drawn from the server's crest: profile, rank, user info, statistics, match history, achievements, leaderboard, head-to-head, season, tournament standings, tournament bracket and server info. Every card has its own file in `utils/cards/`; colours, borders and emblems are in `utils/cards/canvas.py`.
+- The crest's parts are in `assets/crest` and the fonts in `assets/fonts` (Piazzolla, Atkinson Hyperlegible Next, Noto and DejaVu, all under open licences), so the cards look the same on every computer. Names in any script, with emoji or in styled letters, are drawn or made readable. Each picture carries a text description for screen readers, and that text is sent instead if a card cannot be drawn.
 
 ### 🌍 Topics, Web Research & Scheduling (`/topic`)
 - `/topic random`, `/topic current`, `/topic research` (**keyless** live web search via Google News RSS + DuckDuckGo, with Trafilatura article extraction, 6h caching, and per-member cooldowns/daily caps), `/topic suggest` (staff approval queue), `/topic vote`, and `/topic history`.

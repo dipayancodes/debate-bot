@@ -19,6 +19,7 @@ worthless, and several tests below exist to keep it that way.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import discord
@@ -376,46 +377,30 @@ def test_channel_eligibility_is_permissive_without_configuration() -> None:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_a_recount_clears_messages_but_keeps_voice(db: Database) -> None:
-    """Voice was never scored by the old rules, so it has nothing to recount."""
+async def test_a_recount_leaves_everything_in_place_when_it_begins(db: Database) -> None:
+    """It once cleared the counts first, and every leaderboard was empty until it was done."""
     for message_id in range(5):
         await db.save_rank_message(message_id=message_id, user_id=7,
                                    channel_id=1, created_at=0.0, counted=True)
     await db.add_voice_seconds(1, 7, 1800, day="2026-12-26")
 
-    removed = await db.reset_rank_messages(1)
+    await db.begin_rank_rebuild(1)
 
-    assert removed == 5
-    assert await db.get_debate_message_count(7) == 0
+    assert await db.get_debate_message_count(7) == 5
     assert await db.get_voice_seconds(7) == 1800
 
 
 # ---------------------------------------------------------------------------
-# The recount deadlock
-#
-# The AI classifier was removed from the decision, but the guard that bailed
-# out when the model was unconfigured was left behind:
-#
-#     if self.groq is None or not self.groq.is_configured:
-#         self._retry_jobs(pending); return
-#
-# A re-queued job never resolved its future, and the backfill gathers those
-# futures, so a recount hung forever on its first batch -- no counts, no
-# error, no completion message, for as long as anyone cared to wait.
+# The worker that writes new messages down
 # ---------------------------------------------------------------------------
 
 def _job(message_id: int = 1, attempts: int = 0) -> RankJob:
     return RankJob(
-        guild_id=1, message_id=message_id, user_id=7, channel_id=2,
-        created_at=0.0, author_name="someone", content="a real message",
-        previous_messages=[], channel_name="general", category_name="",
-        channel_type="text", reply=None, priority=1, backfill=True,
-        future=None, attempts=attempts,
+        guild_id=1, message_id=message_id, user_id=7, channel_id=2, created_at=0.0, attempts=attempts,
     )
 
 
 def test_the_cog_no_longer_consults_a_classifier() -> None:
-    """A model guard here is what caused the deadlock; keep it gone."""
     source = (Path(__file__).resolve().parents[1] / "cogs" / "progression.py").read_text(
         encoding="utf-8"
     )
@@ -424,35 +409,23 @@ def test_the_cog_no_longer_consults_a_classifier() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_retried_job_never_strands_what_waits_on_it() -> None:
-    """The backfill gathers these futures. One left unresolved hangs it."""
-    cog = ProgressionCog.__new__(ProgressionCog)
-    cog.queue = asyncio.PriorityQueue()
-    cog._sequence = 0
+async def test_a_failed_job_is_tried_again_later(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def no_wait(_seconds: float) -> None:
+        return None
 
-    done = asyncio.get_running_loop().create_future()
-    job = _job()
-    job.future = done
-
-    cog._retry_jobs([job])
-    await asyncio.wait_for(done, timeout=1.0)
-    assert done.done()
+    cog = ProgressionCog(SimpleNamespace())
+    monkeypatch.setattr("cogs.progression.asyncio.sleep", no_wait)
+    cog._retry_job(_job())
+    await asyncio.gather(*cog._tasks)
+    assert cog.queue.get_nowait().attempts == 1
 
 
 @pytest.mark.asyncio
 async def test_a_job_is_dropped_rather_than_retried_forever() -> None:
     """An endless retry loop is indistinguishable from a stalled bot."""
-    cog = ProgressionCog.__new__(ProgressionCog)
-    cog.queue = asyncio.PriorityQueue()
-    cog._sequence = 0
-
-    done = asyncio.get_running_loop().create_future()
-    job = _job(attempts=MAX_JOB_ATTEMPTS)
-    job.future = done
-
-    cog._retry_jobs([job])
-    await asyncio.wait_for(done, timeout=1.0)
-    assert cog.queue.empty(), "an exhausted job must not go back on the queue"
+    cog = ProgressionCog(SimpleNamespace())
+    cog._retry_job(_job(attempts=MAX_JOB_ATTEMPTS))
+    assert not cog._tasks and cog.queue.empty(), "an exhausted job must not go back on the queue"
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +489,14 @@ def test_skipped_channels_are_named_but_not_endlessly() -> None:
     assert "and 4 more" in text
 
 
+def test_waiting_for_discord_is_explained_while_the_scan_runs() -> None:
+    progress = RecountProgress(phase="Reading channel history")
+    progress.quiet = True
+    assert "making the bot wait" in progress.render()
+    progress.end()
+    assert "making the bot wait" not in progress.render()
+
+
 # ---------------------------------------------------------------------------
 # The profile card
 #
@@ -524,16 +505,6 @@ def test_skipped_channels_are_named_but_not_endlessly() -> None:
 # card disagreed with the role the member actually held, and voice time
 # looked like it counted for nothing.
 # ---------------------------------------------------------------------------
-
-def test_the_profile_card_reads_the_same_score_that_grants_the_role() -> None:
-    import inspect
-
-    from cogs.rankings import build_profile_attachment
-
-    body = inspect.getsource(build_profile_attachment)
-    assert "get_rank_score" in body, "the card must read the score, not raw messages"
-    assert "get_debate_message_count" not in body
-
 
 @pytest.mark.asyncio
 async def test_voice_time_shows_up_in_the_score_the_card_displays(db: Database) -> None:
@@ -574,19 +545,10 @@ def _source(name: str) -> str:
 def test_the_worker_does_not_wait_for_startup_preparation() -> None:
     source = _source("cogs/progression.py")
     worker = source[source.index("async def _worker_loop"):]
-    worker = worker[: worker.index("async def _process_batch")]
-    assert "_startup_ready.wait()" not in worker, (
-        "gating the worker on startup preparation strands every backfill future"
-    )
-
-
-def test_counting_a_message_does_not_wait_for_startup_preparation() -> None:
-    source = _source("cogs/progression.py")
-    batch = source[source.index("async def _process_batch"):]
-    batch = batch[: batch.index("def _finish_job")]
-    assert "_startup_ready.wait()" not in batch
+    worker = worker[: worker.index("def _retry_job")]
+    assert "_startup_ready.wait()" not in worker, "one hung step in the preparation would stop all counting"
     # granting a role is still gated, just never by blocking
-    assert "_startup_ready.is_set()" in batch
+    assert "_startup_ready.is_set()" in worker
 
 
 def test_every_guild_chunk_is_bounded() -> None:
@@ -603,47 +565,3 @@ def test_every_guild_chunk_is_bounded() -> None:
     helper = helper[: helper.index("async def _reconcile_all_members")]
     assert "asyncio.wait_for" in helper
     assert "CHUNK_TIMEOUT" in helper
-
-
-def test_a_backfill_never_waits_on_the_worker_forever() -> None:
-    source = _source("cogs/progression.py")
-    backfill = source[source.index("async def _backfill_guild"):]
-    backfill = backfill[: backfill.index("async def _await_batch")]
-    assert "asyncio.gather" not in backfill, (
-        "an unbounded gather here is what makes a stall look like progress"
-    )
-    assert backfill.count("_await_batch") == 2
-
-
-@pytest.mark.asyncio
-async def test_a_dead_worker_is_reported_rather_than_waited_on() -> None:
-    cog = ProgressionCog.__new__(ProgressionCog)
-    cog.queue = asyncio.PriorityQueue()
-    cog._worker = None
-
-    never = asyncio.get_running_loop().create_future()
-    channel = MagicMock()
-    channel.name = "personal"
-
-    with pytest.raises(RuntimeError) as caught:
-        await cog._await_batch([never], channel, timeout=0.05)
-
-    message = str(caught.value)
-    assert "personal" in message
-    assert "Worker alive: False" in message
-    assert "Nothing was lost" in message
-    never.cancel()
-
-
-def test_a_stall_is_only_reported_when_work_is_actually_waiting() -> None:
-    """Between channels the counted total is flat too; that is not a stall."""
-    idle = RecountProgress()
-    idle.queue_depth = 0
-    assert "stopped" not in idle.render()
-
-    stalled = RecountProgress()
-    stalled.queue_depth = 12
-    stalled.stalled = True
-    text = stalled.render()
-    assert "12 queued" in text
-    assert "worker" in text.lower()

@@ -13,8 +13,9 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from utils import cards
+from utils.cards.tournament import STANDINGS_SHOWN
 from utils.embeds import Colors, discord_ts, make_embed
-from utils.image_cards import render_in_thread, render_simple_summary_card_sync
 from utils.resolvers import resolve_channel, resolve_role
 from utils.search_and_ai import DEBATE_FORMATS, run_ai_debate_tool
 
@@ -766,40 +767,83 @@ class ArenaCog(commands.Cog):
         )
         await interaction.response.send_message(f"✅ Match `#{match_id}` winner recorded: {winner.mention}.")
 
-    async def _send_tournament_png(self, interaction: discord.Interaction, *, title_prefix: str) -> None:
+    async def _tournament_for_card(self, interaction: discord.Interaction) -> tuple[dict[str, Any], str] | None:
+        """The running tournament, and the line that goes under its name."""
         assert interaction.guild is not None
         await interaction.response.defer()
         t = await self.bot.db.get_active_tournament(interaction.guild.id)
         if not t:
             await interaction.followup.send("No active tournament.", ephemeral=True)
-            return
-        parts = await self.bot.db.list_tournament_participants(t["id"])
-        rows = []
-        for idx, p in enumerate(parts[:10], start=1):
-            m = interaction.guild.get_member(p["user_id"])
-            name = m.display_name if m else f"User {p['user_id']}"
-            rows.append((f"#{idx} {name}", f"{p['wins']}W-{p['losses']}L • {p['points']:.1f} pts"))
-        if not rows:
-            rows = [("No participants yet", "Use /tournament signup")]
-        png = await render_in_thread(
-            render_simple_summary_card_sync,
-            title=f"{title_prefix}: {t['name'].upper()}",
-            subtitle=f"Format: {t['format_type']} • Round {t['current_round']}",
-            rows=rows,
-            font_path=self.bot.config.font_path,
-            bold_path=self.bot.config.font_bold_path,
-        )
-        await interaction.followup.send(file=discord.File(io.BytesIO(png), filename="tournament.png"))
+            return None
+        bracket = {"single_elim": "Single elimination", "double_elim": "Double elimination",
+                   "round_robin": "Round robin", "swiss": "Swiss"}.get(t["format_type"], t["format_type"])
+        stage = "open for sign-ups" if not t["current_round"] else f"round {t['current_round']}"
+        return t, f"{bracket}, {t['debate_format']} format, {stage}"
 
-    @tournament_group.command(name="standings", description="View tournament standings as a PNG card")
+    @tournament_group.command(name="standings", description="Who is ahead in the tournament, and who is out")
     @app_commands.guild_only()
     async def tourney_standings(self, interaction: discord.Interaction) -> None:
-        await self._send_tournament_png(interaction, title_prefix="STANDINGS")
+        found = await self._tournament_for_card(interaction)
+        if found is None or interaction.guild is None:
+            return
+        t, subtitle = found
+        rows = await self.bot.db.list_tournament_participants(t["id"])
+        members = [interaction.guild.get_member(row["user_id"]) for row in rows]
+        shown = min(len(rows), STANDINGS_SHOWN)
+        pictures = await cards.avatars_of(members[:shown])
+        contestants, place = [], 0
+        for index, (row, member) in enumerate(zip(rows, members)):
+            # The same record is the same place
+            if not index or any(row[key] != rows[index - 1][key] for key in ("points", "wins", "losses")):
+                place = index + 1
+            contestants.append(cards.Contestant(
+                place, member.display_name if member else "Former member", member.name if member else "",
+                pictures[index] if index < shown else None, row["wins"], row["losses"], row["points"],
+                out=bool(row["eliminated"]),
+            ))
+        card = cards.Card(
+            cards.render_standings_card, dict(title=t["name"], subtitle=subtitle, contestants=contestants),
+            "standings.png", f"Standings: {t['name']}",
+            [subtitle] + [
+                f"{person.place}. {person.name}, {person.wins} won, {person.losses} lost" + (", out" if person.out else "")
+                for person in contestants
+            ],
+        )
+        await interaction.followup.send(**await card.payload())
 
-    @tournament_group.command(name="bracket", description="View tournament bracket summary as a PNG card")
+    @tournament_group.command(name="bracket", description="Who met whom in each round, and who won")
     @app_commands.guild_only()
     async def tourney_bracket(self, interaction: discord.Interaction) -> None:
-        await self._send_tournament_png(interaction, title_prefix="BRACKET")
+        found = await self._tournament_for_card(interaction)
+        if found is None or interaction.guild is None:
+            return
+        t, subtitle = found
+        guild = interaction.guild
+
+        def name_of(user_id: int | None) -> str:
+            member = guild.get_member(user_id) if user_id else None
+            return member.display_name if member else "Former member"
+
+        matches = [
+            cards.Match(
+                row["id"], row["round_number"], name_of(row["player1_id"]), name_of(row["player2_id"]),
+                row["player1_id"], row["player2_id"], row["winner_id"],
+            )
+            for row in await self.bot.db.list_tournament_matches(t["id"])
+        ]
+        signed_up = len(await self.bot.db.list_tournament_participants(t["id"]))
+        card = cards.Card(
+            cards.render_bracket_card,
+            dict(title=t["name"], subtitle=subtitle, matches=matches, signed_up=signed_up,
+                 knockout=t["format_type"] == "single_elim"),
+            "bracket.png", f"Bracket: {t['name']}",
+            [subtitle] + [
+                f"Round {match.round}, match {match.number}: {match.first} against {match.second}"
+                + (f", won by {name_of(match.winner_id)}" if match.winner_id else "")
+                for match in matches
+            ],
+        )
+        await interaction.followup.send(**await card.payload())
 
     @tournament_group.command(name="schedule", description="Post tournament schedule notice")
     @app_commands.guild_only()

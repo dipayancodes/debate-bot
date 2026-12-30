@@ -13,7 +13,9 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils.embeds import Colors, discord_ts, make_embed
+from utils.cards import CardView
+from utils.embeds import Colors, make_embed
+from utils.member_cards import profile_card, server_info_card, user_info_card
 from utils.progression import PROGRESSION_RANKS, progression_role
 from utils.role_mutes import get_muted_role
 from utils.server_dump import collect_server_dump, dump_filename, render_json
@@ -39,12 +41,13 @@ HELP_SECTIONS: dict[str, tuple[str, str, str, list[tuple[str, str]]]] = {
         ("/archive save · search · export", "Save and look up finished debates."),
     ]),
     "ranks": ("📈", "Ranks & Stats", "Progression, Cards & Leaderboards", [
-        ("/profile · /rank", "Your progression card: rank, counted messages, W/L/D."),
-        ("/leaderboard", "Server rankings by messages, wins, or activity."),
-        ("/history", "Your debate progression and match record."),
-        ("/achievements", "Unlocked badges as an image card."),
-        ("/stats overview · head-to-head", "Your stats, or two debaters side by side."),
-        ("/season info", "The current competitive season."),
+        ("/profile", "Your profile: messages, voice time, debate record, and your place."),
+        ("/rank", "Your rank, and how far it is to the next one."),
+        ("/leaderboard", "Who leads by points, messages, voice time, wins, or debates."),
+        ("/history", "Every debate you have finished, newest first."),
+        ("/achievements", "The badges you have earned, and those still open."),
+        ("/stats overview · head-to-head", "Your debate record and activity, or two debaters side by side."),
+        ("/season info", "How long the season still runs, and who leads it."),
         ("Ranks", "Newcomer → Debater → Advocate → Orator → Rhetorician → Strategist → Veteran → Grandmaster."),
     ]),
     "topics": ("💡", "Topics", "Topics, Research & Polls", [
@@ -211,11 +214,11 @@ class PingView(discord.ui.View):
         await interaction.edit_original_response(embed=embed, view=self)
 
 
-class ServerInfoView(discord.ui.View):
+class ServerInfoView(CardView):
     """Interactive inspection buttons for /serverinfo."""
 
     def __init__(self, guild: discord.Guild) -> None:
-        super().__init__(timeout=180)
+        super().__init__()
         self.guild = guild
 
     @discord.ui.button(label="Show Icon", emoji="🖼️", style=discord.ButtonStyle.secondary)
@@ -244,11 +247,11 @@ class ServerInfoView(discord.ui.View):
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-class UserInfoView(discord.ui.View):
+class UserInfoView(CardView):
     """Shortcut button to inspect a member's debate stats from /userinfo."""
 
     def __init__(self, bot: DebateBot, target: discord.Member) -> None:
-        super().__init__(timeout=180)
+        super().__init__()
         self.bot = bot
         self.target = target
 
@@ -258,11 +261,11 @@ class UserInfoView(discord.ui.View):
     ) -> None:
         if not interaction.guild_id or interaction.guild is None:
             return
-        from cogs.rankings import ProfileCardView, build_profile_attachment
+        from cogs.rankings import MemberCardView
 
-        file, embed = await build_profile_attachment(self.bot, interaction.guild_id, self.target)
-        view = ProfileCardView(self.bot, interaction.guild, self.target)
-        await interaction.response.send_message(file=file, embed=embed, view=view, ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        card = await profile_card(self.bot, self.target)
+        await MemberCardView(self.bot, self.target, profile_card).send(interaction, card, ephemeral=True)
 
 
 class AckButton(
@@ -438,23 +441,13 @@ class UtilityCog(commands.Cog):
     async def serverinfo_cmd(self, interaction: discord.Interaction) -> None:
         guild = interaction.guild
         assert guild is not None
-        embed = make_embed(
-            title=f"🏰 {guild.name}",
-            description=(
-                f"**Owner:** {guild.owner.mention if guild.owner else f'<@{guild.owner_id}>'}\n"
-                f"**Members:** `{guild.member_count}`\n"
-                f"**Channels:** `{len(guild.text_channels)}` text • `{len(guild.voice_channels)}` voice\n"
-                f"**Boost Level:** Tier `{guild.premium_tier}` (`{guild.premium_subscription_count}` boosts)\n"
-                f"**Created:** {discord_ts(guild.created_at.timestamp(), 'D')}"
-            ),
-            color=Colors.INFO,
-            footer=f"Server ID: {guild.id}",
+        await interaction.response.defer()
+        # The ID is in the message, because nobody can copy it out of a picture
+        await ServerInfoView(guild).send(
+            interaction, await server_info_card(guild), content=f"Server ID: `{guild.id}`"
         )
-        if guild.icon:
-            embed.set_thumbnail(url=guild.icon.url)
-        await interaction.response.send_message(embed=embed, view=ServerInfoView(guild))
 
-    @app_commands.command(name="userinfo", description="Inspect a member and view their debate profile")
+    @app_commands.command(name="userinfo", description="The facts about an account: when it joined, its roles, its ID")
     @app_commands.describe(member="Member to inspect (defaults to you)")
     @app_commands.guild_only()
     async def userinfo_cmd(
@@ -464,22 +457,11 @@ class UtilityCog(commands.Cog):
         if not isinstance(target, discord.Member):
             await interaction.response.send_message("Member not found.", ephemeral=True)
             return
-        roles = [r.mention for r in reversed(target.roles) if not r.is_default()][:8]
-        joined = discord_ts(target.joined_at.timestamp(), "R") if target.joined_at else "—"
-        created = discord_ts(target.created_at.timestamp(), "D")
-        embed = make_embed(
-            title=f"👤 {target.display_name}",
-            description=(
-                f"**Username:** `{target}` (`{target.id}`)\n"
-                f"**Joined Server:** {joined}\n"
-                f"**Account Created:** {created}\n"
-                f"**Top Roles:** {' '.join(roles) if roles else 'None'}"
-            ),
-            color=target.color if target.color.value else Colors.PRIMARY,
-        )
-        embed.set_thumbnail(url=target.display_avatar.url)
-        await interaction.response.send_message(
-            embed=embed, view=UserInfoView(self.bot, target)
+        await interaction.response.defer()
+        # Nothing in a picture can be clicked or copied, so the member and the ID are in the message too
+        await UserInfoView(self.bot, target).send(
+            interaction, await user_info_card(target), content=f"{target.mention} `{target.id}`",
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @app_commands.command(name="announce", description="Open a modal to publish an announcement with an Ack button")
