@@ -52,7 +52,7 @@ def test_welcome_covers_the_whole_onboarding_path() -> None:
         assert value in text, f"{value} missing from the welcome"
     # The two policies a new member most needs to know up front.
     assert "English-only" in text
-    assert "Ranks are earned by debating" in text
+    assert "Every real message counts" in text
 
 
 def test_welcome_has_no_unfilled_placeholders() -> None:

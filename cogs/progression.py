@@ -27,6 +27,7 @@ from utils.progression import (
     progression_roles,
     rank_index_for_count,
 )
+from utils.registry import HOST_APPLICATIONS, registered_id
 
 log = logging.getLogger("debate_bot.progression")
 
@@ -636,6 +637,9 @@ class ProgressionCog(commands.Cog):
             return False
         if parent.id in cfg.moderation_exempt_channel_ids:
             return False
+        guild_id = getattr(getattr(channel, "guild", None), "id", None)
+        if parent.id == registered_id(self.bot, guild_id, HOST_APPLICATIONS):
+            return False  # talking to the team about an application, not taking part
         if getattr(parent, "category_id", None) in cfg.moderation_exempt_category_ids:
             return False
         if parent.id in cfg.allowed_language_channel_ids or parent.id in cfg.additional_language_channel_ids:

@@ -24,10 +24,29 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - `/roles catalog` — Interactive category browser showing role order and hex colors.
 - `/roles assign <member>` — Staff button board to grant/revoke Specialist, Progression, Achievement, Judging, and Tournament roles.
 
-### 🏗️ Server Channels & Permissions (`/channels`)
-- `/channels setup_server` — One-time creation of all **15 categories / 179 channels** (`[T]` Text, `[A]` Announcement, `[F]` Forum, `[V]` Voice with room limits 1–6, `[S]` Stage, `[M]` Media), applying role overwrites for Leadership, Moderation, Judging, `Topic Moderator`, `Event Staff`, `Coach`/`Mentor`, `Restricted Access`, `Debate Cooldown`, and `Muted`, plus auto-linking `#debate-registration` and `#mod-log`.
-- `/channels blueprint` — Interactive category browser showing channel types, limits, and permission policies.
+### 🪄 Server Changes (`/automate`)
+- `/automate` — **Server owner only.** Shows a prepared list of server changes, one page per section with a full file attached, and does nothing until the owner presses **Confirm**. A finished job has nothing left to do, so running it again is safe; an interrupted one continues where it stopped.
+- **Every run can be undone**, with a button on its report in `#automate-logs`. Undo restores names, categories, descriptions, texts and permissions exactly, and leaves alone anything a person changed afterwards.
+- Changes are written as jobs in `automations/`. The engine in `utils/automation.py` plans each step against the live server, records it before making it, and checks the result at the end. Channels the bot creates are remembered in its database, so no ID has to be copied into a settings file.
+
+### 🏗️ Channels (`/channels`)
 - `/channels lock` & `/channels unlock` — Lock/unlock channels with persistent toggle buttons.
+- `/channels blueprint` — Browse the channel plan the server was first built from.
+
+### 📋 Server Logs
+- Twenty read-only channels in one category, created by `/automate`: messages edited or deleted, members, voice, invites, tickets, debates, roles, channels, server settings, commands, bot errors and more. Only the bot can write there, and moderators cannot delete entries.
+- **Private channels stay private.** A message is copied to `#message-logs` only when everyone who can read that log can already open the channel it came from.
+- `#security-alerts` pings the owner when somebody is given Administrator, a bot is added, or many channels, roles or members are removed within a minute.
+- `#ticket-logs` keeps a transcript of every closed ticket, with its screenshots.
+- `#bot-errors` repeats the bot's own errors, with credentials removed.
+
+### 📨 Invites (`/invites`)
+- `/invites who`, `/invites by`, `/invites top` — Who invited a member, everyone a member invited, and the top inviters. Staff only.
+- Discord does not say which invite was used, so the bot compares use counts from before and after each join. When two people join with different invites at the same moment, it says so instead of guessing.
+
+### 🏠 Home Turf
+- Voice rooms with their own **Room Hosts**, who can mute, remove people, delete messages and set the status in their own room only. A host's mute ends when the member leaves the room.
+- `#host-applications` has a button for every room. Five short questions open a private thread for the reviewers, who can let the applicant in to talk, accept, or reject.
 
 ### 🛡️ Moderation (`/mod`, `/automod`, `/mute`, `/unmute`, `/ban`, `/unban`)
 - **Intent-first, deterministic-first.** Most messages are decided by pure Python rules with no model call at all:
@@ -37,17 +56,17 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - **Auto-action is limited to direct attacks.** The bot only deletes-and-warns for a credible threat, sustained harassment, doxxing, self-harm encouragement, or minor-safety content aimed at a specific person, above a confidence *and* severity floor. Everything uncertain becomes a staff escalation with review buttons and applies no punishment. A bare `warn` from the model is never honoured, because a warning starts the mute ladder.
 - Context-aware: replies, forum posts, and rolling conversation context. Messages with images are handled using their text only.
 - Actions route to the existing moderation, warning, mute, ban, and bot log channels.
-- **English-only enforcement needs no AI.** Unicode script detection covers Hindi, Bengali, Punjabi, Tamil, Telugu, Arabic, Hebrew, Russian, Greek, Chinese, Japanese, Korean, Thai and more; curated word markers cover romanised text such as *"kya kar rahe ho bhai"*. Results are identical every run. Designated language spaces (`ADDITIONAL_LANGUAGE_FORUM_ID`, `ADDITIONAL_LANGUAGE_CHANNEL_IDS`) are exempt. Server promotion enforcement covers messages, forum titles, threads, event descriptions, and names.
+- **English-only enforcement is rules first.** Unicode script detection covers Hindi, Bengali, Punjabi, Tamil, Telugu, Arabic, Hebrew, Russian, Greek, Chinese, Japanese, Korean, Thai and more; curated word markers cover romanised text such as *"kya kar rahe ho bhai"*. Only text those rules cannot place is sent to the model. Designated language spaces (`ADDITIONAL_LANGUAGE_FORUM_ID`, `ADDITIONAL_LANGUAGE_CHANNEL_IDS`) are exempt. Server promotion enforcement covers messages, forum titles, threads, event descriptions, and names.
 - Warnings, role-based 24-hour mutes, and bans are recorded permanently. Mutes save and restore assignable member roles. Members receive concise private notices.
 - `/mute add`, `/mute config`, `/unmute`, `/ban`, `/unban`, `/automod status|config|scan_history|test`, and `/mod purge|warn|warnings|history|slowmode`.
 
 ### 🎫 Tickets & Community Panels (`/reportpanel`, `/supportpanel`, `/rulespanel`, `/guidepanel`)
 - `/reportpanel` & `/supportpanel` — Administrator panels with persistent **Report a Member** and **General Support** buttons opening private tickets inside `REPORT_CATEGORY_ID`, plus the **Report DM Advertising** user context-menu command.
 - `/rulespanel` — Posts the English-only rules in consecutive messages under 2000 characters and attaches a `✅` reaction.
-- `/guidepanel` — Administrator command to publish or refresh the server guide as plain text, without embeds. The guide is maintained in `content/server_guide.md` and also synchronized to its configured channel when the bot starts.
+- `/guidepanel` — Administrator command to publish or refresh the server guide as plain text, without embeds. The guide is maintained in `content/server_guide.md` and also synchronized to its configured channel when the bot starts. When a guide describes channels that `/automate` still has to create, it waits until that job has run.
 
 ### 🎨 Debate Progression & Image Cards (`/profile`, `/rank`, `/leaderboard`, `/achievements`, `/history`, `/stats`, `/season`)
-- Counts genuine debate contributions, assigns the matching progression rank (`Newcomer` through `Grandmaster`), and shows debate-message progress in the profile and rankings cards.
+- Counts every real message (one point each) plus a capped bonus for time in voice, assigns the matching progression rank (`Newcomer` through `Grandmaster`), and shows progress in the profile and rankings cards.
 - Generates white-and-navy Pillow cards for profiles, rankings, debate statistics, and tournament results.
 
 ### 🌍 Topics, Web Research & Scheduling (`/topic`)
@@ -82,7 +101,7 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
    ```
 3. **Discord Developer Portal Requirements:**
    - Enable **Server Members Intent** AND **Message Content Intent** under *Bot → Privileged Gateway Intents*.
-   - Invite the bot with `bot` + `applications.commands` scopes and permissions: `Manage Roles`, `Manage Channels`, `Manage Messages`, `Manage Threads`, `Moderate Members`, `Ban Members`, `Read Message History`, `Send Messages`, `Embed Links`.
+   - Invite the bot with `bot` + `applications.commands` scopes and permissions: `Manage Roles`, `Manage Channels`, `Manage Messages`, `Manage Threads`, `Moderate Members`, `Ban Members`, `Read Message History`, `Send Messages`, `Embed Links`. The logs and invite tracking also need `View Audit Log` and `Manage Server`, and `/automate` works best with `Administrator`.
 4. Start the bot:
    ```powershell
    .\.venv\Scripts\python.exe bot.py
@@ -137,5 +156,6 @@ Channel IDs, role IDs and feature toggles live in `.env.example` on purpose. A D
 | `PROMOTION_EXEMPT_CHANNEL_IDS` | — | Include `#partnerships` and any bump channel, or legitimate partner invites get removed. |
 | `CONDUCT_REQUIRES_DIRECT_TARGET` | `true` | A message addressing nobody is allowed without any AI call. Turn off to restore per-message AI evaluation. |
 | `AUTO_ACTION_ONLY_DIRECT_THREATS` | `true` | Uncertain cases escalate to staff instead of auto-warning. |
-| `LANGUAGE_DETECTION_USE_AI` | `false` | Adds a model opinion only for ambiguous Latin-script text. Off means fully deterministic. |
+| `LANGUAGE_DETECTION_USE_AI` | `true` | Asks the model only about Latin-script text the rules cannot place. Off means fully deterministic. |
+| `HOME_TURF_SUBJECT_ROOMS`, `HOME_TURF_VIEWPOINT_ROOMS` | — | One `voice_room_id=host_role_id` per line. The order is the order of the application buttons; room names are read from the server. |
 | `LANGUAGE_MIN_CONFIDENCE` | `0.90` | Confidence required before a non-English message is removed. |

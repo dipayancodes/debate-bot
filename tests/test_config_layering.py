@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from config import (
+    _parse_id_pairs,
     is_secret_setting,
     load_config,
     load_shared_defaults,
@@ -216,3 +217,26 @@ def test_the_repository_example_file_carries_no_live_credential() -> None:
         if is_secret_setting(name.strip()) and looks_like_real_secret(value):
             offenders.append(name.strip())
     assert not offenders, f"live credentials in .env.example: {offenders}"
+
+
+def test_room_lists_allow_one_labelled_pair_per_line() -> None:
+    text = "\n111=222  # The Lab, Scientist\n\n333 = 444, 555=666\n# a whole line of comment\n"
+    assert _parse_id_pairs(text, "ROOMS") == ((111, 222), (333, 444), (555, 666))
+    assert _parse_id_pairs("", "ROOMS") == _parse_id_pairs(None, "ROOMS") == ()
+    with pytest.raises(RuntimeError, match="ROOMS"):
+        _parse_id_pairs("111", "ROOMS")
+
+
+def test_the_real_file_lists_every_home_turf_room_once() -> None:
+    from dotenv import dotenv_values
+
+    path = Path(__file__).resolve().parent.parent / ".env.example"
+    if not path.is_file():
+        pytest.skip(".env.example not present")
+    values = dotenv_values(path)
+    subjects = _parse_id_pairs(values["HOME_TURF_SUBJECT_ROOMS"], "subjects")
+    viewpoints = _parse_id_pairs(values["HOME_TURF_VIEWPOINT_ROOMS"], "viewpoints")
+    assert (len(subjects), len(viewpoints)) == (15, 10)
+    rooms, roles = zip(*subjects, *viewpoints)
+    # The same role on two rooms is how Equal Ground ended up with the wrong host.
+    assert len(set(rooms)) == len(set(roles)) == 25

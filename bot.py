@@ -15,8 +15,10 @@ from discord.ext import commands
 
 from cogs.ai_moderation import EscalationReviewButton
 from cogs.arena import ChangeMyMindButton, TimerControlButton
+from cogs.automate import AutomateUndoButton
 from cogs.channels import ChannelLockButton
 from cogs.debate import DebateActionButton
+from cogs.home_turf import HostApplyButton, HostReviewButton
 from cogs.moderation import ModActionButton
 from cogs.polls import PollActionButton
 from cogs.roles import SelfRoleHubButton
@@ -25,10 +27,14 @@ from cogs.topics import DailyTopicButton, SuggestReviewButton, WeeklyTopicButton
 from cogs.utility import AckButton
 from config import Config, load_config
 from database import Database
+from utils.log_hub import LogHub
 from utils.progression import apply_threshold_overrides
+from utils.registry import ObjectRegistry
 from utils.search_and_ai import close_ai_clients
 
 EXTENSIONS = (
+    # First, so that problems while loading the rest reach bot-errors.
+    "cogs.server_logs",
     "cogs.debate",
     "cogs.polls",
     "cogs.roles",
@@ -47,9 +53,17 @@ EXTENSIONS = (
     "cogs.news",
     "cogs.arena",
     "cogs.utility",
+    "cogs.invites",
+    "cogs.home_turf",
+    "cogs.automate",
 )
 
 log = logging.getLogger("debate_bot")
+
+# A deleted or edited message can only be logged with its text while the bot
+# still remembers it. The library keeps 1,000 by default, about an hour of a
+# busy evening.
+REMEMBERED_MESSAGES = 5000
 
 
 class DebateBot(commands.Bot):
@@ -60,9 +74,13 @@ class DebateBot(commands.Bot):
         intents.members = True
         intents.message_content = True
         intents.voice_states = True
-        super().__init__(command_prefix=commands.when_mentioned, intents=intents)
+        super().__init__(
+            command_prefix=commands.when_mentioned, intents=intents, max_messages=REMEMBERED_MESSAGES
+        )
         self.config = config
         self.db = db
+        self.registry = ObjectRegistry(db)
+        self.log_hub = LogHub(self)
         self.started_at = time.time()
         self.synced_command_count = 0
 
@@ -71,6 +89,9 @@ class DebateBot(commands.Bot):
         apply_threshold_overrides(self.config.progression_thresholds)
 
         await self.db.connect()
+        await self.registry.load()
+        # A debate that starts or ends becomes an event any cog can listen to.
+        self.db.on_event = self.dispatch
 
         # Register all persistent DynamicItem buttons so they keep working across restarts.
         self.add_dynamic_items(
@@ -88,6 +109,9 @@ class DebateBot(commands.Bot):
             TimerControlButton,
             ChangeMyMindButton,
             AckButton,
+            AutomateUndoButton,
+            HostApplyButton,
+            HostReviewButton,
         )
 
         for ext in EXTENSIONS:
@@ -139,6 +163,7 @@ class DebateBot(commands.Bot):
         else:
             log.exception("Unhandled slash command error", exc_info=error)
             msg = "Something went wrong while running that command."
+        self.dispatch("app_command_failed", interaction, error)
 
         try:
             if interaction.response.is_done():

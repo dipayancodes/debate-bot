@@ -12,7 +12,7 @@ This guide explains every channel and role you can see. Read it once from top to
 4. **Say hello.** Introduce yourself in <#1576232792004755467> and tell us which topics you enjoy.
 5. **Join in.** Chat in <#1576232789651488990> or <#1576850455856681051>, answer the question in <#1576232962486308988>, or simply read a few debates first. There is no pressure to debate on your first day.
 
-New members start with the <@&1576227188745834519> role. You grow from there by taking part in real debates (see **Ranks and progression** below).
+New members start with the <@&1576227188745834519> role. You grow from there by taking part (see **Ranks and progression** below).
 
 ## Our rules in short
 The full rules are in <#1576227797452718141>. Here is the quick version:
@@ -54,6 +54,7 @@ If nobody in this server is being attacked, the bot does not act. If it is unsur
 - Your existing roles are **saved** when you are muted and **restored automatically** when the mute ends, so you do not lose anything.
 - **3 active mute strikes** results in a ban. You will always receive a direct message explaining what happened and how to appeal.
 - Every automated action is logged for the team to review, and moderators can clear warnings.
+- Edited and deleted messages are kept in a log that only staff can read.
 
 **If you think a decision was wrong**, say so in <#1576232774602326067> or open a ticket in <#1576232769795653807>. Do not argue about it in public channels — that is the fastest way to make things worse, and the team genuinely does overturn mistakes.
 
@@ -62,9 +63,9 @@ If nobody in this server is being attacked, the bot does not act. If it is unsur
 ## About the English-only rule
 Every channel is English-only so that **everyone can follow every argument**. That is the whole reason for the rule — not preference.
 
-If a message is written in another language outside the language spaces, the bot removes it and tells you why. This check does not use AI and does not guess: it reads the writing system and distinctive words, so it behaves exactly the same way every time.
+If a message is written in another language outside the language spaces, the bot removes it and tells you why. It looks at the writing system and at common words. When that is not enough to tell, it asks an AI model, and it only acts when the answer is clear.
 
-You are completely free to use your own language in <#1576850717602349096>, <#1576850755653206178> and <#1576308833784176841>. Nothing you post there is touched.
+You are completely free to use your own language in <#1576850717602349096>, <#1576850755653206178> and <#1576308833784176841>, and in {channel:english-help} when you have a question about English. The bot leaves the language you use there alone.
 
 ## Where the daily and weekly topics come from
 <#1576232962486308988> posts a new question every day at 00:00 UTC, and <#1576232965556670595> posts a bigger one every Monday.
@@ -85,13 +86,14 @@ Both posts have buttons that open discussion threads, including separate threads
 - <#1576232732495974531> : Finish verification to unlock the server.
 
 ## Support: help, reports, and appeals
-- <#1576232769795653807> : Need help or have a question? Press the button to open a private ticket. Only you and the team can see it.
+- {channel:ask-for-help} : Quick questions about the server. Anyone can ask and anyone can answer.
+- <#1576232769795653807> : For anything private. Press the button to open a ticket. Only you and the team can see it.
 - <#1576232772270432378> : Saw someone break the rules? Open a private report and include what happened, where it happened, and screenshots or message links. You can also report **server advertising in direct messages** here, with a screenshot that shows the sender and the message.
 - <#1576232774602326067> : If you think a moderation decision was a mistake, this is where you find out how to appeal.
 - <#1576232776766726314> : For approved communities that want to partner with us.
-- <#1576232778612212008> : Applications to join the team appear here when they are open.
+- <#1576232778612212008> : Apply to host a Home Turf room (see **Become a Room Host** below). To join the staff team, open a ticket.
 
-**Good to know:** Tickets are private. Please be honest, give clear details, and be patient while the team replies.
+**Good to know:** Tickets are private, and the team keeps a copy after closing them. Please be honest, give clear details, and be patient while the team replies.
 
 ## Community channels
 - <#1576232792004755467> : Tell us who you are and what you like to debate.
@@ -101,12 +103,12 @@ Both posts have buttons that open discussion threads, including separate threads
 - <#1576232794697367572> : Share great arguments and memorable moments.
 - <#1576232799193530592> : Use bot commands here to keep other channels tidy.
 - <#1576232802075025580> : The bot announces new ranks here and tags the member who earned them.
-- <#1576130293734047918> : A space available for personal conversation.
 
 ## Language spaces
 English is the main language everywhere in the server. If you would like to chat in another language, use these spaces instead:
 - <#1576850717602349096> and <#1576850755653206178> : Text chat in languages other than English.
 - <#1576308833784176841> : A forum where you can start posts in any language. Each post is its own conversation.
+- {channel:english-help} : Ask about English words, grammar or translations in your own language.
 Keep each conversation in the right place so everyone can follow along.
 
 ## Daily and weekly discussion
@@ -153,6 +155,11 @@ These channels are for formal, organized debates with set rules.
 6. **Check the standings** in <#1576233002063634572>.
 7. **Look back and improve.** Finished debates are kept in <#1576233005498765373>, and you can ask for feedback on your arguments in <#1576233007893971138>.
 
+## Structured debates: helpful channels
+- {channel:debate-schedule} : Dates and times of upcoming debates.
+- {channel:motion-bank} : A forum of motions worth debating. Post your own, one per post, or pick one for your next debate.
+- {channel:fact-check-requests} : Not sure a claim is true? Post it with a link to where you saw it, and others will look for sources.
+
 ## Debate formats in simple words
 - **Oxford:** Two sides argue for and against a statement. The audience votes on who convinced them more.
 - **Lincoln-Douglas:** One against one. It focuses on values, fairness, and ethics.
@@ -172,6 +179,7 @@ Tournaments are organized competitions with brackets, winners, and a hall of fam
 - <#1576233023265964243> : See who debates whom and how the tournament is going.
 - <#1576233025753194566> : Chat with other players and spectators.
 - <#1576233028219572396> : A record of past winners.
+- {channel:match-room-1}, {channel:match-room-2}, {channel:match-room-3}, and {channel:match-room-4} : Voice rooms for matches. Everyone can listen. Players, judges and staff can speak.
 Tournament roles such as <@&1576227232559398932>, <@&1576227230218981500>, <@&1576227239505174683>, <@&1576227237731246080>, and <@&1576227234857881670> are given for the length of an event.
 
 ## Learning channels
@@ -187,6 +195,9 @@ Members with the <@&1576227142361153556> and <@&1576227144445591552> roles are h
 
 ## English learning
 Want to practice your English? Join these:
+- {channel:english-help} : Ask about words, grammar or translations. You can use your own language here.
+- {channel:writing-practice} : A forum to share something you wrote and get friendly corrections.
+- {channel:speaking-practice} : A small voice room for practicing conversation, up to 10 people.
 - <#1578383294263853107> : A voice channel for reading together and practicing out loud.
 - <#1578635177599434812> : A stage for guided speaking practice.
 - <#1576232843691032766> : A text channel for talking about books.
@@ -231,6 +242,7 @@ Voice channels are for talking out loud. Join one, say hello, and enjoy.
 - <#1576233093713367152> : Listen to music together.
 - <#1576233097991692380> : Focus on studying or working with others around.
 - <#1576233100424380446> and <#1576233102655889572> : Practice speaking and debating with no pressure.
+- {channel:prep-room-1} and {channel:prep-room-2} : Prepare with your team before a debate, up to 5 people each.
 - <#1576233105398829146>, <#1576233107957219530>, and <#1576233110343917799> : For scheduled or private debates.
 - <#1576233112721952970> : Listen to live debates quietly.
 - <#1576233115322687610> : For members who are away from the keyboard.
@@ -242,41 +254,48 @@ Stages are for events where a few people speak and everyone else listens. If you
 - <#1576233062981832704> : Lessons and talks from coaches and guests.
 - <#1576233065871704084> : Audience members take turns speaking or asking questions.
 - <#1576233068153409769> : Casual events and community hangouts.
+- {channel:green-room} : A voice room where speakers wait before they go on stage. Only speakers, judges and staff can join.
 
-## Guest rooms (part 1)
-Guest rooms are voice rooms for expert talks and discussions about one subject. Anyone can join to listen and take part respectfully. Stay on the room's topic and follow the host's instructions. The matching specialist role (for example <@&1576227191165813016>) is given to members with proven knowledge in that field.
-- <#1578129846440165396> : politics, for <@&1576227191165813016>
-- <#1578133470306107392> : law, for <@&1576227193565085716>
-- <#1578135026367729875> : economics, for <@&1576227195796463786>
-- <#1578135279896629359> : philosophy, for <@&1576227198145273968>
-- <#1578135386742325349> : religion, for <@&1576227200472973353>
-- <#1578135518258925629> : science, for <@&1576227202607882381>
-- <#1578135560399360191> : artificial intelligence, for <@&1576227204776599564>
-- <#1578135608579068014> : the environment, for <@&1576227206936531036>
-- <#1578135709410394163> : health and medicine, for <@&1576227209218232390>
-- <#1578135754268348499> : history, for <@&1576227211596406935>
-- <#1578135798719717497> : education, for <@&1576227214058332340>
-- <#1578135846337650728> : world affairs, for <@&1576227216390488176>
+## Home Turf (part 1)
+Home Turf is a set of voice rooms, each about one subject. Anyone can join to listen and take part respectfully. Stay on the room's subject and follow its **Room Host**, who keeps the talk going and keeps it friendly. Every room has its own host role.
+- <#1578129846440165396> : politics, hosted by <@&1576227191165813016>
+- <#1578133470306107392> : law, hosted by <@&1576227193565085716>
+- <#1578135026367729875> : economics, hosted by <@&1576227195796463786>
+- <#1578135279896629359> : philosophy, hosted by <@&1576227198145273968>
+- <#1578135386742325349> : religion, hosted by <@&1576227200472973353>
+- <#1578135518258925629> : science, hosted by <@&1576227202607882381>
+- <#1578135560399360191> : artificial intelligence, hosted by <@&1576227204776599564>
+- <#1578135608579068014> : the environment, hosted by <@&1576227206936531036>
+- <#1578135709410394163> : health and medicine, hosted by <@&1576227209218232390>
+- <#1578135754268348499> : history, hosted by <@&1576227211596406935>
+- <#1578135798719717497> : education, hosted by <@&1576227214058332340>
+- <#1578135846337650728> : world affairs, hosted by <@&1576227216390488176>
 
-## Guest rooms (part 2)
-- <#1578135893158404136> : society, for <@&1576227219934548070>
-- <#1578135943964008528> : sports, for <@&1576227223965409320>
-- <#1578135990541877440> : media and entertainment, for <@&1576227228059045979>
-- <#1578136062075609118> : veganism, for <@&1578127714995536032>
-- <#1578136136746934414> : the flat earth debate, for <@&1578127891395510462>
-- <#1578136195966304376> : feminism, for <@&1578128622177484922>
-- <#1578136247078101144> : Hinduism, for <@&1578128846245330944>
-- <#1578136301868417199> : Christianity, for <@&1578128925815738500>
-- <#1578136415177416824> : Islam, for <@&1578129017427460277>
-- <#1578136455493066752> : Buddhism, for <@&1578129119588253707>
-- <#1578143254963294310> : atheism, for <@&1578142425270984825>
-- <#1578143385888235582> : Judaism, for <@&1578142584998596799>
-- <#1578143609348161576> : Sikhism, for <@&1578142715462557776>
+## Home Turf (part 2)
+- <#1578135893158404136> : society, hosted by <@&1576227219934548070>
+- <#1578135943964008528> : sports, hosted by <@&1576227223965409320>
+- <#1578135990541877440> : media and entertainment, hosted by <@&1576227228059045979>
+- <#1578136062075609118> : veganism, hosted by <@&1578127714995536032>
+- <#1578136136746934414> : the flat earth debate, hosted by <@&1578127891395510462>
+- <#1578136195966304376> : feminism, hosted by <@&1578128622177484922>
+- <#1578136247078101144> : Hinduism, hosted by <@&1578128846245330944>
+- <#1578136301868417199> : Christianity, hosted by <@&1578128925815738500>
+- <#1578136415177416824> : Islam, hosted by <@&1578129017427460277>
+- <#1578136455493066752> : Buddhism, hosted by <@&1578129119588253707>
+- <#1578143254963294310> : atheism, hosted by <@&1578142425270984825>
+- <#1578143385888235582> : Judaism, hosted by <@&1578142584998596799>
+- <#1578143609348161576> : Sikhism, hosted by <@&1578142715462557776>
 Religion and belief rooms are for learning and respectful conversation. Everyone is expected to treat each other with respect.
+
+## Become a Room Host
+Want to run a Home Turf room? Go to <#1576232778612212008> and press the button for the room you want. You answer five short questions and the team reads them. They may open a private chat with you before they decide.
+- In their own room, hosts can mute people, remove them, delete messages in the chat, and set the room's status.
+- A mute from a host ends when you leave the room.
+- You can have two applications open at a time. If the answer is no, you can apply for that room again after 7 days.
 
 ## Private rooms for small groups
 Need a quiet space for just a few people? Use the numbered rooms. Each room has a member limit, so you will not be interrupted.
-- <#1576233119625904272> : Solo rooms hold 1 person (good for practicing a speech alone) and Duo rooms hold 2 (perfect for one-on-one debates).
+- <#1576233119625904272> : Duo rooms hold 2 people, which is perfect for one-on-one debates.
 - <#1576233188085342249> : Trio rooms hold 3 people and Quartet rooms hold 4.
 - <#1576233256875982909> : Squad rooms hold 5 people and Sextet rooms hold 6. These are great for team debates.
 Pick any empty room and share it with your friends.
@@ -293,16 +312,17 @@ As the owner you get a **Voice Control Panel** in the room's text chat. It shows
 The bot remembers your settings, so your next room is ready just how you like it. Only the room owner can use the panel.
 
 ## Ranks and progression
-Your rank shows how active you are in real debates. It goes up automatically.
+Your rank shows how active you are. It goes up automatically.
 - <@&1576227188745834519> : You have just arrived.
-- <@&1576227186598355055> : 10,000 debate messages
-- <@&1576227183909666816> : 20,000 debate messages
-- <@&1576227181401743370> : 30,000 debate messages
-- <@&1576227179350466570> : 40,000 debate messages
-- <@&1576227176737677435> : 50,000 debate messages
-- <@&1576227173537153038> : 60,000 debate messages
-- <@&1576227169967804546> : 70,000 debate messages
-**What counts?** Only genuine debate messages: making an argument, giving evidence, questioning or answering a point, or improving your position. Greetings, jokes, filler, repeated text, bot commands, and casual chat do not count.
+- <@&1576227186598355055> : 10,000 points
+- <@&1576227183909666816> : 20,000 points
+- <@&1576227181401743370> : 30,000 points
+- <@&1576227179350466570> : 40,000 points
+- <@&1576227176737677435> : 50,000 points
+- <@&1576227173537153038> : 60,000 points
+- <@&1576227169967804546> : 70,000 points
+**Messages:** Every real message is one point, whatever it is about. One-word replies, emoji on their own, bare links, bot commands and repeated messages do not count, and at most 12 messages count per minute.
+**Voice:** Time in voice channels adds 25 points an hour, for up to two hours a day, while you are unmuted and not alone. The AFK channel and rooms made with **Join to Create** do not count.
 **How it works:** You keep one rank at a time. When you move up, your old rank is replaced by the new one. You get a message in <#1576232802075025580>, and your profile shows your progress. Use `/rank` to check it.
 
 ## Roles you can pick for yourself
@@ -332,6 +352,7 @@ The <@&1576227352805908582> role shows that you finished verification.
 - **Help and events:** <@&1576227128595189820> answers tickets and <@&1576227130772037764> hosts events.
 - **Judging:** <@&1576227133091483700>, <@&1576227136640127007>, and <@&1576227139567493293> score debates. <@&1576227146643537950> checks claims, and <@&1576227148824322209> keeps speeches on time.
 - **Learning:** <@&1576227142361153556> and <@&1576227144445591552> help members improve.
+- **Room Hosts:** each Home Turf room has its own host role. Hosts look after their own room only.
 If you need help, open a ticket in <#1576232769795653807> and the right person will answer.
 
 ## Using the bot
@@ -346,15 +367,15 @@ If something goes wrong, tell the team through <#1576232769795653807>.
 ## Tips for newcomers
 - **Read before you reply.** Answer what the other person actually said.
 - **Start small.** Try <#1576232975551692850> or <#1576232962486308988> before a formal debate.
-- **Practice in private.** Use a Solo room or a Practice Room.
+- **Practice first.** Use a Practice Room, or a Duo room with a friend.
 - **Ask for feedback.** <#1576233007893971138> is a friendly place to improve.
 - **Stay calm and kind.** Disagreement is welcome. Disrespect is not.
 - **Have fun.** Debating is a skill, and every great debater started as a beginner.
 
 ## Quick questions
 **Where do I start?** Read <#1576227797452718141>, verify in <#1576232732495974531>, and pick your roles in <#1576232730075734066>.
-**How do I get a higher rank?** Take part in real debates. Casual chat does not count.
-**Can I speak another language?** Yes, in <#1576850717602349096>, <#1576850755653206178>, and <#1576308833784176841>.
+**How do I get a higher rank?** Take part. Every real message counts, and so does time in voice channels.
+**Can I speak another language?** Yes, in <#1576850717602349096>, <#1576850755653206178>, and <#1576308833784176841>. You can speak any language in voice channels.
 **How do I report a problem?** Use <#1576232772270432378> or <#1576232769795653807>.
 **I was moderated and I think it was wrong. What can I do?** See <#1576232774602326067>.
 **How do I get notified about debates and topics?** Pick the notification roles in <#1576232730075734066>.

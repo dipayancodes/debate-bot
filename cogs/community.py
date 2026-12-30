@@ -47,7 +47,7 @@ This is a community built around **structured, good-faith argument**. People her
 
 **Two things worth knowing**
 > This server is **English-only** outside {languages} and the other-languages channels, so everyone can follow every argument.
-> **Ranks are earned by debating**, not by chatting. Make real arguments — take a position, support it, respond to the other side — and you'll move up on your own.
+> **Ranks grow as you take part.** Every real message counts, and so does time in voice channels, so you'll move up on your own.
 
 Full orientation is in {guide}, and {faq} answers the common questions. If you get stuck or something's wrong, open a ticket in {tickets} and a human will pick it up.
 

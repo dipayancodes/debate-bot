@@ -8,7 +8,7 @@ import logging
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import aiosqlite
 
@@ -35,6 +35,10 @@ class Database:
         self.db_path = Path(db_path)
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        # Called with (name, payload) when a debate or tournament changes state.
+        # Every route to a change -- a button, a command, a timer running out --
+        # goes through this class, so one hook here cannot miss one.
+        self.on_event: Callable[[str, dict[str, Any]], None] | None = None
 
     async def connect(self) -> None:
         """Open the SQLite connection and ensure schema exists."""
@@ -59,6 +63,15 @@ class Database:
                 log.debug("WAL checkpoint on shutdown failed", exc_info=True)
             await self._conn.close()
             self._conn = None
+
+    def _announce(self, name: str, **payload: Any) -> None:
+        """Tell the bot something changed. Never lets a listener break a write."""
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(name, payload)
+        except Exception:
+            log.exception("A database event listener failed for %s", name)
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -584,6 +597,113 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_voice_activity_user
                     ON voice_activity (user_id);
+
+                -- Channels and messages this bot made or looks after itself,
+                -- under a stable key. A channel the bot makes is usable the
+                -- moment it exists, with no ID to copy into a settings file.
+                CREATE TABLE IF NOT EXISTS server_objects (
+                    guild_id INTEGER NOT NULL,
+                    key TEXT NOT NULL,
+                    object_id INTEGER NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (guild_id, key)
+                );
+
+                -- One row per /automate run, and one row per change it made.
+                -- A step is written down BEFORE Discord is asked to make the
+                -- change, so a run that is cut short can still be undone.
+                CREATE TABLE IF NOT EXISTS automation_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    job_id TEXT NOT NULL,
+                    started_by INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'running',
+                    started_at REAL NOT NULL,
+                    finished_at REAL
+                );
+                CREATE TABLE IF NOT EXISTS automation_steps (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER NOT NULL,
+                    label TEXT NOT NULL,
+                    undo_json TEXT NOT NULL,
+                    undone INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_automation_steps_run
+                    ON automation_steps (run_id);
+
+                -- Last known use count of every invite. Discord never says
+                -- which invite a member used, so it is worked out by comparing
+                -- the counts from before and after they joined.
+                CREATE TABLE IF NOT EXISTS invite_uses (
+                    guild_id INTEGER NOT NULL,
+                    code TEXT NOT NULL,
+                    uses INTEGER NOT NULL DEFAULT 0,
+                    max_uses INTEGER NOT NULL DEFAULT 0,
+                    inviter_id INTEGER,
+                    inviter_name TEXT,
+                    channel_id INTEGER,
+                    expires_at REAL,
+                    PRIMARY KEY (guild_id, code)
+                );
+                CREATE TABLE IF NOT EXISTS invite_snapshots (
+                    guild_id INTEGER PRIMARY KEY,
+                    taken_at REAL NOT NULL
+                );
+
+                -- One row per join, so a member who leaves and comes back
+                -- keeps both visits.
+                CREATE TABLE IF NOT EXISTS member_joins (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    user_name TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'unknown',
+                    invite_code TEXT,
+                    inviter_id INTEGER,
+                    inviter_name TEXT,
+                    invite_channel_id INTEGER,
+                    candidates_json TEXT NOT NULL DEFAULT '[]',
+                    joined_at REAL NOT NULL,
+                    left_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_member_joins_user
+                    ON member_joins (guild_id, user_id, id);
+                CREATE INDEX IF NOT EXISTS idx_member_joins_inviter
+                    ON member_joins (guild_id, inviter_id);
+
+                -- Applications to host a Home Turf room.
+                CREATE TABLE IF NOT EXISTS host_applications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    room_id INTEGER NOT NULL,
+                    role_id INTEGER NOT NULL,
+                    thread_id INTEGER,
+                    message_id INTEGER,
+                    answers_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'open',
+                    allowed INTEGER NOT NULL DEFAULT 0,
+                    decided_by INTEGER,
+                    created_at REAL NOT NULL,
+                    decided_at REAL
+                );
+                -- The database itself refuses a second open application for
+                -- the same room, so a double click cannot create two.
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_host_applications_open
+                    ON host_applications (guild_id, user_id, room_id)
+                    WHERE status = 'open';
+
+                -- A room host's voice mute belongs to that room only. Discord
+                -- mutes the member everywhere, so the bot remembers which
+                -- mutes came from a host and lifts them on the way out.
+                CREATE TABLE IF NOT EXISTS host_mutes (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    room_id INTEGER NOT NULL,
+                    host_id INTEGER NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (guild_id, user_id)
+                );
                 CREATE INDEX IF NOT EXISTS idx_debates_guild_status
                     ON debates (guild_id, status);
                 CREATE INDEX IF NOT EXISTS idx_polls_closed_ends
@@ -812,7 +932,9 @@ class Database:
             )
             debate_id = cur.lastrowid
             await self.conn.commit()
-        return await self.get_debate(debate_id)  # type: ignore[return-value]
+        debate = await self.get_debate(debate_id)
+        self._announce("debate_opened", debate=debate)
+        return debate  # type: ignore[return-value]
 
     async def get_debate(self, debate_id: int) -> dict[str, Any] | None:
         cur = await self.conn.execute("SELECT * FROM debates WHERE id = ?", (debate_id,))
@@ -1000,6 +1122,7 @@ class Database:
             await self.conn.commit()
 
         updated = await self.get_debate(debate_id)
+        self._announce("debate_started", debate=updated)
         return True, "Debate started!", updated
 
     async def advance_round(
@@ -1156,7 +1279,9 @@ class Database:
                 (debate_id,),
             )
             await self.conn.commit()
-        return await self.get_debate(debate_id)
+        debate = await self.get_debate(debate_id)
+        self._announce("debate_cancelled", debate=debate)
+        return debate
 
     async def finish_debate(
         self, debate_id: int, forced_winner: str | None = None
@@ -1248,7 +1373,11 @@ class Database:
             )
             await self.conn.commit()
 
-        return await self.get_debate(debate_id), counts, elo_deltas
+        finished = await self.get_debate(debate_id)
+        self._announce(
+            "debate_finished", debate=finished, votes=dict(counts), rating_changes=dict(elo_deltas)
+        )
+        return finished, counts, elo_deltas
 
     async def get_due_round_debates(self, now: float | None = None) -> list[dict[str, Any]]:
         ts = now if now is not None else time.time()
@@ -2617,6 +2746,7 @@ class Database:
                 (status, round_number, tournament_id),
             )
             await self.conn.commit()
+        self._announce("tournament_round", tournament=await self.get_tournament(tournament_id))
 
     async def create_tournament_match(
         self,
@@ -2665,6 +2795,10 @@ class Database:
                     (tournament_id, loser_id),
                 )
             await self.conn.commit()
+        self._announce(
+            "tournament_match_reported", tournament=await self.get_tournament(tournament_id),
+            match_id=match_id, winner_id=winner_id, loser_id=loser_id,
+        )
 
     async def finish_tournament(self, tournament_id: int, winner_id: int) -> None:
         async with self._lock:
@@ -2673,6 +2807,12 @@ class Database:
                 (winner_id, tournament_id),
             )
             await self.conn.commit()
+        self._announce("tournament_finished", tournament=await self.get_tournament(tournament_id))
+
+    async def get_tournament(self, tournament_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute("SELECT * FROM tournaments WHERE id = ?", (tournament_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
 
     # ------------------------------------------------------------------
     # Matchmaking
@@ -2735,7 +2875,12 @@ class Database:
                 (debate_id, judge_id, for_score, against_score, winner_side, feedback, time.time()),
             )
             await self.conn.commit()
-            return cur.lastrowid  # type: ignore[return-value]
+            ballot_id = cur.lastrowid
+        self._announce(
+            "judge_ballot_saved", debate_id=debate_id, judge_id=judge_id,
+            for_score=for_score, against_score=against_score, winner_side=winner_side,
+        )
+        return ballot_id  # type: ignore[return-value]
 
     async def create_tournament(
         self, guild_id: int, name: str, format_type: str, debate_format: str
@@ -2751,7 +2896,9 @@ class Database:
             tid = cur.lastrowid
             await self.conn.commit()
             cur = await self.conn.execute("SELECT * FROM tournaments WHERE id = ?", (tid,))
-            return dict(await cur.fetchone())
+            tournament = dict(await cur.fetchone())
+        self._announce("tournament_created", tournament=tournament)
+        return tournament
 
     async def get_active_tournament(self, guild_id: int) -> dict[str, Any] | None:
         cur = await self.conn.execute(
@@ -3461,5 +3608,345 @@ class Database:
                 original_nickname=excluded.original_nickname, allowed_name=excluded.allowed_name,
                 last_changed_name=excluded.last_changed_name""",
                 (guild_id, user_id, merged["original_nickname"], merged["allowed_name"], merged["last_changed_name"]),
+            )
+            await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Channels and messages the bot looks after itself
+    # ------------------------------------------------------------------
+
+    async def get_server_objects(self) -> list[dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM server_objects")
+        return [dict(row) for row in await cur.fetchall()]
+
+    async def set_server_object(self, guild_id: int, key: str, object_id: int) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "INSERT INTO server_objects (guild_id, key, object_id, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(guild_id, key) DO UPDATE SET object_id=excluded.object_id, "
+                "updated_at=excluded.updated_at",
+                (guild_id, key, object_id, time.time()),
+            )
+            await self.conn.commit()
+
+    async def delete_server_object(self, guild_id: int, key: str) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "DELETE FROM server_objects WHERE guild_id = ? AND key = ?", (guild_id, key)
+            )
+            await self.conn.commit()
+
+    async def clear_migration_flag(self, name: str) -> None:
+        async with self._lock:
+            await self.conn.execute("DELETE FROM migration_flags WHERE name = ?", (name,))
+            await self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # /automate runs
+    # ------------------------------------------------------------------
+
+    async def start_automation_run(self, guild_id: int, job_id: str, started_by: int) -> int:
+        async with self._lock:
+            # A run left "running" by a crash is over; say so rather than let
+            # it look as if two are going at once.
+            await self.conn.execute(
+                "UPDATE automation_runs SET status = 'interrupted', finished_at = ? "
+                "WHERE guild_id = ? AND job_id = ? AND status = 'running'",
+                (time.time(), guild_id, job_id),
+            )
+            cur = await self.conn.execute(
+                "INSERT INTO automation_runs (guild_id, job_id, started_by, started_at) VALUES (?, ?, ?, ?)",
+                (guild_id, job_id, started_by, time.time()),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid)
+
+    async def finish_automation_run(self, run_id: int, status: str) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE automation_runs SET status = ?, finished_at = ? WHERE id = ?",
+                (status, time.time(), run_id),
+            )
+            await self.conn.commit()
+
+    async def list_automation_runs(self, guild_id: int, job_id: str | None = None) -> list[dict[str, Any]]:
+        """Runs, newest first."""
+        if job_id is None:
+            cur = await self.conn.execute(
+                "SELECT * FROM automation_runs WHERE guild_id = ? ORDER BY id DESC", (guild_id,)
+            )
+        else:
+            cur = await self.conn.execute(
+                "SELECT * FROM automation_runs WHERE guild_id = ? AND job_id = ? ORDER BY id DESC",
+                (guild_id, job_id),
+            )
+        return [dict(row) for row in await cur.fetchall()]
+
+    async def add_automation_step(self, run_id: int, label: str, undo: dict[str, Any]) -> int:
+        async with self._lock:
+            cur = await self.conn.execute(
+                "INSERT INTO automation_steps (run_id, label, undo_json) VALUES (?, ?, ?)",
+                (run_id, label, json.dumps(undo, ensure_ascii=False)),
+            )
+            await self.conn.commit()
+            return int(cur.lastrowid)
+
+    async def update_automation_step(self, step_id: int, undo: dict[str, Any]) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE automation_steps SET undo_json = ? WHERE id = ?",
+                (json.dumps(undo, ensure_ascii=False), step_id),
+            )
+            await self.conn.commit()
+
+    async def delete_automation_step(self, step_id: int) -> None:
+        async with self._lock:
+            await self.conn.execute("DELETE FROM automation_steps WHERE id = ?", (step_id,))
+            await self.conn.commit()
+
+    async def mark_automation_step_undone(self, step_id: int) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE automation_steps SET undone = 1 WHERE id = ?", (step_id,)
+            )
+            await self.conn.commit()
+
+    async def list_automation_steps(
+        self, guild_id: int, job_id: str, *, include_undone: bool = False
+    ) -> list[dict[str, Any]]:
+        """Every change a job made in this server across all its runs, newest first."""
+        cur = await self.conn.execute(
+            "SELECT s.* FROM automation_steps s JOIN automation_runs r ON r.id = s.run_id "
+            "WHERE r.guild_id = ? AND r.job_id = ? "
+            + ("" if include_undone else "AND s.undone = 0 ")
+            + "ORDER BY s.id DESC",
+            (guild_id, job_id),
+        )
+        rows = []
+        for row in await cur.fetchall():
+            item = dict(row)
+            item["undo"] = json.loads(item.pop("undo_json"))
+            rows.append(item)
+        return rows
+
+    # ------------------------------------------------------------------
+    # Invites
+    # ------------------------------------------------------------------
+
+    async def save_invite_snapshot(
+        self, guild_id: int, invites: list[dict[str, Any]], taken_at: float | None = None
+    ) -> None:
+        async with self._lock:
+            await self.conn.execute("DELETE FROM invite_uses WHERE guild_id = ?", (guild_id,))
+            await self.conn.executemany(
+                "INSERT INTO invite_uses (guild_id, code, uses, max_uses, inviter_id, inviter_name, "
+                "channel_id, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        guild_id, inv["code"], int(inv.get("uses") or 0), int(inv.get("max_uses") or 0),
+                        inv.get("inviter_id"), inv.get("inviter_name"), inv.get("channel_id"),
+                        inv.get("expires_at"),
+                    )
+                    for inv in invites
+                ],
+            )
+            await self.conn.execute(
+                "INSERT INTO invite_snapshots (guild_id, taken_at) VALUES (?, ?) "
+                "ON CONFLICT(guild_id) DO UPDATE SET taken_at = excluded.taken_at",
+                (guild_id, taken_at if taken_at is not None else time.time()),
+            )
+            await self.conn.commit()
+
+    async def get_invite_snapshot(self, guild_id: int) -> tuple[dict[str, dict[str, Any]], float | None]:
+        cur = await self.conn.execute(
+            "SELECT taken_at FROM invite_snapshots WHERE guild_id = ?", (guild_id,)
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return {}, None
+        cur = await self.conn.execute("SELECT * FROM invite_uses WHERE guild_id = ?", (guild_id,))
+        return {r["code"]: dict(r) for r in await cur.fetchall()}, float(row["taken_at"])
+
+    async def record_member_join(
+        self,
+        *,
+        guild_id: int,
+        user_id: int,
+        user_name: str,
+        joined_at: float,
+        source: str,
+        invite_code: str | None = None,
+        inviter_id: int | None = None,
+        inviter_name: str | None = None,
+        invite_channel_id: int | None = None,
+        candidates: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        async with self._lock:
+            # Someone still marked as present must have left while the bot was
+            # offline: they could not be joining otherwise.
+            await self.conn.execute(
+                "UPDATE member_joins SET left_at = ? WHERE guild_id = ? AND user_id = ? AND left_at IS NULL",
+                (joined_at, guild_id, user_id),
+            )
+            cur = await self.conn.execute(
+                "INSERT INTO member_joins (guild_id, user_id, user_name, source, invite_code, inviter_id, "
+                "inviter_name, invite_channel_id, candidates_json, joined_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    guild_id, user_id, user_name, source, invite_code, inviter_id, inviter_name,
+                    invite_channel_id, json.dumps(candidates or []), joined_at,
+                ),
+            )
+            await self.conn.commit()
+            row_id = cur.lastrowid
+        cur = await self.conn.execute("SELECT * FROM member_joins WHERE id = ?", (row_id,))
+        return dict(await cur.fetchone())
+
+    async def mark_member_left(self, guild_id: int, user_id: int, left_at: float | None = None) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE member_joins SET left_at = ? WHERE guild_id = ? AND user_id = ? AND left_at IS NULL",
+                (left_at if left_at is not None else time.time(), guild_id, user_id),
+            )
+            await self.conn.commit()
+
+    async def get_member_joins(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
+        """Every recorded visit, newest first."""
+        cur = await self.conn.execute(
+            "SELECT * FROM member_joins WHERE guild_id = ? AND user_id = ? ORDER BY id DESC",
+            (guild_id, user_id),
+        )
+        return [dict(row) for row in await cur.fetchall()]
+
+    async def get_invited_members(self, guild_id: int, inviter_id: int) -> list[dict[str, Any]]:
+        """Members whose most recent join came from this person, newest first.
+
+        Only the latest visit counts, so leaving and coming back five times
+        through the same link is one member brought in, not five.
+        """
+        cur = await self.conn.execute(
+            "SELECT * FROM member_joins WHERE id IN ("
+            "  SELECT MAX(id) FROM member_joins WHERE guild_id = ? GROUP BY user_id"
+            ") AND inviter_id = ? AND source = 'invite' ORDER BY id DESC",
+            (guild_id, inviter_id),
+        )
+        return [dict(row) for row in await cur.fetchall()]
+
+    async def get_top_inviters(self, guild_id: int, limit: int = 15) -> list[dict[str, Any]]:
+        cur = await self.conn.execute(
+            "SELECT inviter_id, MAX(inviter_name) AS inviter_name, COUNT(*) AS total, "
+            "SUM(CASE WHEN left_at IS NULL THEN 1 ELSE 0 END) AS still_here "
+            "FROM member_joins WHERE id IN ("
+            "  SELECT MAX(id) FROM member_joins WHERE guild_id = ? GROUP BY user_id"
+            ") AND source = 'invite' AND inviter_id IS NOT NULL "
+            "GROUP BY inviter_id ORDER BY total DESC, still_here DESC, inviter_id LIMIT ?",
+            (guild_id, limit),
+        )
+        return [dict(row) for row in await cur.fetchall()]
+
+    # ------------------------------------------------------------------
+    # Room Host applications
+    # ------------------------------------------------------------------
+
+    async def create_host_application(
+        self, *, guild_id: int, user_id: int, room_id: int, role_id: int, answers: list[str]
+    ) -> int | None:
+        """Open an application. None when one is already open for this room."""
+        async with self._lock:
+            try:
+                cur = await self.conn.execute(
+                    "INSERT INTO host_applications (guild_id, user_id, room_id, role_id, answers_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (guild_id, user_id, room_id, role_id, json.dumps(answers, ensure_ascii=False), time.time()),
+                )
+            except aiosqlite.IntegrityError:
+                await self.conn.rollback()
+                return None
+            await self.conn.commit()
+            return int(cur.lastrowid)
+
+    async def update_host_application(self, application_id: int, **values: Any) -> None:
+        allowed = {"thread_id", "message_id", "allowed"}
+        values = {key: value for key, value in values.items() if key in allowed}
+        if not values:
+            return
+        assignments = ", ".join(f"{key} = ?" for key in values)
+        async with self._lock:
+            await self.conn.execute(
+                f"UPDATE host_applications SET {assignments} WHERE id = ?",
+                (*values.values(), application_id),
+            )
+            await self.conn.commit()
+
+    async def decide_host_application(self, application_id: int, status: str, decided_by: int | None) -> bool:
+        """Close an open application. False when somebody already did."""
+        async with self._lock:
+            cur = await self.conn.execute(
+                "UPDATE host_applications SET status = ?, decided_by = ?, decided_at = ? "
+                "WHERE id = ? AND status = 'open'",
+                (status, decided_by, time.time(), application_id),
+            )
+            await self.conn.commit()
+            return cur.rowcount > 0
+
+    async def reopen_host_application(self, application_id: int) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "UPDATE host_applications SET status = 'open', decided_by = NULL, decided_at = NULL WHERE id = ?",
+                (application_id,),
+            )
+            await self.conn.commit()
+
+    async def delete_host_application(self, application_id: int) -> None:
+        async with self._lock:
+            await self.conn.execute("DELETE FROM host_applications WHERE id = ?", (application_id,))
+            await self.conn.commit()
+
+    async def get_host_application(self, application_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute("SELECT * FROM host_applications WHERE id = ?", (application_id,))
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["answers"] = json.loads(item.pop("answers_json"))
+        return item
+
+    async def list_host_applications(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
+        """This member's applications, newest first."""
+        cur = await self.conn.execute(
+            "SELECT * FROM host_applications WHERE guild_id = ? AND user_id = ? ORDER BY id DESC",
+            (guild_id, user_id),
+        )
+        return [dict(row) for row in await cur.fetchall()]
+
+    # ------------------------------------------------------------------
+    # Room Host mutes
+    # ------------------------------------------------------------------
+
+    async def add_host_mute(self, guild_id: int, user_id: int, room_id: int, host_id: int) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "INSERT INTO host_mutes (guild_id, user_id, room_id, host_id, created_at) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(guild_id, user_id) DO UPDATE SET room_id=excluded.room_id, "
+                "host_id=excluded.host_id, created_at=excluded.created_at",
+                (guild_id, user_id, room_id, host_id, time.time()),
+            )
+            await self.conn.commit()
+
+    async def get_host_mute(self, guild_id: int, user_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM host_mutes WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def list_host_mutes(self, guild_id: int) -> list[dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM host_mutes WHERE guild_id = ?", (guild_id,))
+        return [dict(row) for row in await cur.fetchall()]
+
+    async def clear_host_mute(self, guild_id: int, user_id: int) -> None:
+        async with self._lock:
+            await self.conn.execute(
+                "DELETE FROM host_mutes WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
             )
             await self.conn.commit()

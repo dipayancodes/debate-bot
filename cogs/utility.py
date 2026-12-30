@@ -78,11 +78,12 @@ HELP_SECTIONS: dict[str, tuple[str, str, str, list[tuple[str, str]]]] = {
         ("/automod status · config · test · scan_history", "Automated moderation controls and dry-runs."),
         ("Escalation", "3 active warnings → 24h mute · 3 active mute strikes → ban."),
         ("Report DM Advertising", "Right-click a member → Apps to report DM spam."),
+        ("/invites who · by · top", "Who invited a member, everyone they invited, and the top inviters."),
     ]),
     "server": ("🧰", "Server Setup", "Roles, Channels & Panels", [
         ("/roles setup_server · catalog", "Create, colour and arrange the 100-role blueprint."),
         ("/roles panel · assign", "Self-assign hub, and staff role granting."),
-        ("/channels setup_server · blueprint", "Build 15 categories / 179 channels with permissions."),
+        ("/automate", "Set up the server changes the owner asked for (owner only)."),
         ("/channels lock · unlock", "Lock a channel with a toggle button."),
         ("/reportpanel · /supportpanel", "Post the private ticket panels."),
         ("/rulespanel · /guidepanel", "Publish the rules and the server guide."),

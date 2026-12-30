@@ -11,8 +11,10 @@ import pytest
 import pytest_asyncio
 
 from cogs.tickets import (
+    CloseTicketConfirmView,
     TicketControlButton,
     TicketOpenButton,
+    _staff_roles,
     open_ticket_for_member,
 )
 from config import Config
@@ -140,3 +142,54 @@ def test_ticket_dynamic_item_templates() -> None:
     assert re.fullmatch(TicketOpenButton.__discord_ui_compiled_template__, "ticket:open:support")  # type: ignore[attr-defined]
     assert re.fullmatch(TicketControlButton.__discord_ui_compiled_template__, "ticket:ctrl:claim:9001")  # type: ignore[attr-defined]
     assert re.fullmatch(TicketControlButton.__discord_ui_compiled_template__, "ticket:ctrl:close:9001")  # type: ignore[attr-defined]
+
+
+def test_support_team_is_on_the_ticket_staff() -> None:
+    """The guide says they answer tickets, and for a while they could not see one."""
+    support = MagicMock(spec=discord.Role)
+    support.id, support.name = 31, "Support Team"
+    support.is_default.return_value = False
+    guild = MagicMock(spec=discord.Guild)
+    guild.roles, guild.get_role.side_effect = [support], {31: support}.get
+    bot = MagicMock()
+    bot.config = Config(token="dummy", role_ids={"support-team": 31})
+    assert support in _staff_roles(guild, bot)
+
+
+def _closing(channel_send: AsyncMock) -> tuple[MagicMock, MagicMock]:
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id, channel.name, channel.guild = 9001, "alice-report", MagicMock(spec=discord.Guild)
+    channel.send, channel.delete = channel_send, AsyncMock()
+    interaction = MagicMock(spec=discord.Interaction)
+    interaction.user.id, interaction.channel, interaction.guild = 42, channel, channel.guild
+    interaction.response = MagicMock()
+    interaction.response.edit_message = AsyncMock()
+    return interaction, channel
+
+
+@pytest.mark.asyncio
+async def test_a_ticket_still_closes_when_its_copy_cannot_be_saved(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("cogs.tickets.asyncio.sleep", AsyncMock())
+    interaction, channel = _closing(AsyncMock())
+    channel.history.side_effect = RuntimeError("Discord is having a bad day")
+    bot = MagicMock()
+    bot.db = db
+    view = CloseTicketConfirmView(bot, 9001, 42)
+    await view.confirm_btn.callback(interaction)
+    channel.delete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_no_copy_is_attempted_before_ticket_logs_exists(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("cogs.tickets.asyncio.sleep", AsyncMock())
+    interaction, channel = _closing(AsyncMock())
+    bot = MagicMock()
+    bot.db = db
+    bot.log_hub.channel_id.return_value = None
+    await CloseTicketConfirmView(bot, 9001, 42).confirm_btn.callback(interaction)
+    channel.history.assert_not_called()
+    channel.delete.assert_awaited_once()

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
-from typing import TYPE_CHECKING
+import time
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
@@ -27,6 +29,9 @@ def _staff_roles(guild: discord.Guild, bot: DebateBot) -> list[discord.Role]:
         resolve_role(guild, cfg.administrator_role_id, "Administrator"),
         resolve_role(guild, cfg.head_moderator_role_id, "Head Moderator"),
         resolve_role(guild, cfg.moderator_role_id, "Moderator"),
+        # The guide tells members that the Support Team answers tickets, and
+        # until now they could not open one.
+        resolve_role(guild, cfg.role_ids.get("support-team"), "Support Team"),
     ]
     seen: set[int] = set()
     unique: list[discord.Role] = []
@@ -285,6 +290,7 @@ class CloseTicketConfirmView(discord.ui.View):
         )
         await self.bot.db.close_ticket(self.channel_id)
         if isinstance(interaction.channel, discord.TextChannel):
+            await save_ticket_copy(self.bot, interaction.channel, interaction.user)
             try:
                 await interaction.channel.send(
                     f"🔒 Ticket closed by {interaction.user.mention}. Channel will be deleted in **5 seconds**."
@@ -309,6 +315,85 @@ class CloseTicketConfirmView(discord.ui.View):
         if interaction.user.id != self.author_id:
             return
         await interaction.response.edit_message(content="Ticket close cancelled.", view=None)
+
+
+TRANSCRIPT_MESSAGES = 2000
+EVIDENCE_FILES = 10
+EVIDENCE_BYTES = 8 * 1024 * 1024
+SAVE_TIMEOUT_SECONDS = 60
+
+
+async def save_ticket_copy(
+    bot: DebateBot, channel: discord.TextChannel, closed_by: discord.abc.User
+) -> None:
+    """Keep a copy of a ticket in ticket-logs before its channel is deleted.
+
+    Closing always goes ahead. A ticket somebody wants closed must not stay
+    open because its copy could not be made.
+    """
+    if bot.log_hub.channel_id(channel.guild, "ticket-logs") is None:
+        return
+    try:
+        await asyncio.wait_for(_save_ticket_copy(bot, channel, closed_by), timeout=SAVE_TIMEOUT_SECONDS)
+    except Exception:
+        log.exception("Could not save a copy of ticket %s", channel.name)
+
+
+async def _save_ticket_copy(
+    bot: DebateBot, channel: discord.TextChannel, closed_by: discord.abc.User
+) -> None:
+    ticket: dict[str, Any] = await bot.db.get_ticket_by_channel(channel.id) or {}
+    messages = [message async for message in channel.history(limit=TRANSCRIPT_MESSAGES, oldest_first=True)]
+    lines: list[str] = []
+    attachments: list[discord.Attachment] = []
+    for message in messages:
+        text = message.content or ""
+        for embed in message.embeds:
+            text += "".join(f"\n  | {part}" for part in (embed.title, embed.description) if part)
+        lines.append(f"[{message.created_at:%Y-%m-%d %H:%M} UTC] {message.author} ({message.author.id}): {text}")
+        for attachment in message.attachments:
+            lines.append(f"  [file: {attachment.filename}]")
+            attachments.append(attachment)
+
+    opened = ticket.get("created_at")
+    people = {message.author.id for message in messages if not message.author.bot}
+    embed = discord.Embed(
+        title=f"🔒 Ticket closed: {channel.name}",
+        description="\n".join([
+            f"**Opened by:** <@{ticket.get('opener_id', 0)}>",
+            f"**Type:** {ticket.get('ticket_type', 'unknown')}",
+            "**Handled by:** " + (f"<@{ticket['claimed_by']}>" if ticket.get("claimed_by") else "nobody claimed it"),
+            f"**Closed by:** {closed_by.mention}",
+            f"**Open for:** <t:{int(opened)}:f> to <t:{int(time.time())}:f>" if opened else "",
+            f"**Messages:** {len(messages)} from {len(people)} people",
+        ]).strip(),
+        color=Colors.NEUTRAL, timestamp=discord.utils.utcnow(),
+    )
+    copy = discord.File(io.BytesIO("\n".join(lines).encode("utf-8")), filename=f"{channel.name}.txt")
+    bot.log_hub.push(channel.guild, "ticket-logs", embed, files=[copy])
+
+    # Discord deletes the screenshots together with the channel, and in a
+    # report they are often the whole point, so they are copied across.
+    kept: list[discord.File] = []
+    for attachment in attachments[:EVIDENCE_FILES]:
+        if attachment.size > EVIDENCE_BYTES:
+            continue
+        try:
+            kept.append(await attachment.to_file())
+        except discord.HTTPException:
+            log.warning("Could not copy %s from ticket %s", attachment.filename, channel.name)
+    missing = len(attachments) - len(kept)
+    note = f" {missing} more could not be kept (too large or too many)." if missing else ""
+    # One file per message keeps every upload inside Discord's size limit.
+    for number, file in enumerate(kept, start=1):
+        bot.log_hub.push(
+            channel.guild, "ticket-logs",
+            discord.Embed(
+                description=f"📎 File {number} of {len(kept)} from **{channel.name}**.{note if number == 1 else ''}",
+                color=Colors.NEUTRAL,
+            ),
+            files=[file],
+        )
 
 
 async def open_ticket_for_member(
@@ -406,6 +491,17 @@ async def open_ticket_for_member(
         ticket_type=ticket_type,
         reported_user_id=reported_user.id if reported_user else None,
     )
+    about = f"\n**About:** {reported_user.mention}" if reported_user else ""
+    bot.log_hub.push(guild, "ticket-logs", discord.Embed(
+        title=f"🎫 Ticket opened: {ticket_channel.name}",
+        description=f"**Opened by:** {opener.mention}\n**Type:** {ticket_type}\n"
+                    f"**Channel:** {ticket_channel.mention}{about}",
+        color=Colors.INFO, timestamp=discord.utils.utcnow(),
+    ))
+
+    # Only said when it is true: copies start once ticket-logs exists.
+    kept = bot.log_hub.channel_id(guild, "ticket-logs") is not None
+    copy_notice = "\n\nThe team keeps a copy of this ticket after it is closed." if kept else ""
 
     staff_mentions = " ".join(r.mention for r in staff)
     ping_line = f"{opener.mention} {staff_mentions}".strip()
@@ -429,6 +525,7 @@ async def open_ticket_for_member(
                 "This ticket is also the right place to report unsolicited server invites sent in DMs — "
                 "please attach screenshots clearly showing **the sender** and **the message**.\n\n"
                 "⚠️ *Please do not share anyone else's private personal information or discuss this report publicly.*"
+                f"{copy_notice}"
                 f"{prefill}"
             ),
             color=Colors.DANGER,
@@ -445,6 +542,7 @@ async def open_ticket_for_member(
                 "• Moderation appeals or server partnership inquiries\n\n"
                 "Please describe your request in detail (and attach any helpful links or screenshots) — "
                 "a staff member will reply as soon as possible."
+                f"{copy_notice}"
             ),
             color=Colors.PRIMARY,
             footer=bot.config.embed_footer_text,

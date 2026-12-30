@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+import re
+from abc import abstractmethod
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import discord
@@ -10,7 +13,9 @@ from discord import app_commands
 from discord.ext import commands
 
 from cogs.roles import build_role_hub_embed, build_role_hub_view
+from utils.automation import Blocked, Context, Plan, Step
 from utils.progression import PROGRESSION_RANKS
+from utils.registry import ENGLISH_HELP, registered_id
 from utils.resolvers import resolve_channel
 from utils.search_and_ai import DEBATE_FORMATS
 
@@ -84,6 +89,16 @@ def chunk_sections(sections: list[str], max_len: int) -> list[str]:
 
 def build_rules_messages(guild: discord.Guild, bot: DebateBot) -> list[str]:
     """Build the full rules text split at rule boundaries under 2000 characters each."""
+    return chunk_sections(build_rules_sections(guild, bot), max_len=1950)
+
+
+def _english_help(guild: discord.Guild, bot: DebateBot) -> list[str]:
+    """The help channel where any language is allowed, once it exists."""
+    channel_id = registered_id(bot, guild.id, ENGLISH_HELP)
+    return [f"<#{channel_id}>"] if channel_id is not None else []
+
+
+def build_rules_sections(guild: discord.Guild, bot: DebateBot) -> list[str]:
     cfg = bot.config
     c_rules = _ch_mention(guild, "rules", bot)
     c_roles = _ch_mention(guild, "roles", bot)
@@ -96,7 +111,7 @@ def build_rules_messages(guild: discord.Guild, bot: DebateBot) -> list[str]:
         _ch_id_mention(guild, cid, f"#language-channel-{idx}")
         for idx, cid in enumerate(cfg.additional_language_channel_ids, start=1)
     ]
-    lang_list = ", ".join([c_lang_forum, *c_lang_chs]) if c_lang_chs else c_lang_forum
+    lang_list = ", ".join([c_lang_forum, *c_lang_chs, *_english_help(guild, bot)])
 
     sections = [
         (
@@ -151,9 +166,9 @@ def build_rules_messages(guild: discord.Guild, bot: DebateBot) -> list[str]:
             "than arguing in public channels."
         ),
         (
-            "**8. Use the Right Channels, Guest Rooms & Private Rooms**\n"
-            "Keep discussions in their matching channels and debate topic forums. Respect Guest Room "
-            "topics, Guest Mod guidance, and Private Room capacity limits (`Solo` through `Sextet`)."
+            "**8. Use the Right Channels, Home Turf & Private Rooms**\n"
+            "Keep discussions in their matching channels and debate topic forums. In Home Turf, stay on "
+            "the room's topic and listen to its Room Host. Respect Private Room limits (`Duo` to `Sextet`)."
         ),
         (
             "**9. Sensitive & Controversial Topics**\n"
@@ -181,7 +196,7 @@ def build_rules_messages(guild: discord.Guild, bot: DebateBot) -> list[str]:
             "**12. Privacy & Safety**\n"
             "Never share anyone's personal information (doxxing), private DMs without consent, or "
             "make real-world threats. Recording voice or stage debates without explicit participant "
-            "and staff consent is strictly forbidden."
+            "and staff consent is strictly forbidden. Edited and deleted messages are kept in a staff log."
         ),
         (
             "**13. No NSFW or Illegal Content**\n"
@@ -189,9 +204,9 @@ def build_rules_messages(guild: discord.Guild, bot: DebateBot) -> list[str]:
             "prohibited everywhere, including images, GIFs, stickers, custom emojis, and links."
         ),
         (
-            "**14. Voice, Stage & Guest Room Etiquette**\n"
+            "**14. Voice, Stage & Home Turf Etiquette**\n"
             "Do not talk over speakers, use soundboards/voice-changers to disrupt, or ignore Stage "
-            "moderators and Guest Mods. Mute your mic when not speaking in busy rooms."
+            "moderators and Room Hosts. Mute your mic when not speaking in busy rooms."
         ),
         (
             "**15. No Impersonation & No Alt Accounts**\n"
@@ -230,13 +245,15 @@ def build_rules_messages(guild: discord.Guild, bot: DebateBot) -> list[str]:
             f"Once you've read everything, react with ✅ below and head to {c_roles} to pick your roles!"
         ),
     ]
-    return chunk_sections(sections, max_len=1950)
-
-
+    return sections
 
 
 def build_faq_messages(guild: discord.Guild, bot: DebateBot) -> list[str]:
-    """Build the FAQ as plain-text messages (no embeds).
+    return chunk_sections(build_faq_sections(guild, bot), 1900)
+
+
+def build_faq_sections(guild: discord.Guild, bot: DebateBot) -> list[str]:
+    """Build the FAQ as plain text (no embeds).
 
     Answers describe what this bot and server actually do, so the FAQ cannot
     drift from the implementation. Competition speech times are the published
@@ -351,15 +368,15 @@ def build_faq_messages(guild: discord.Guild, bot: DebateBot) -> list[str]:
     sections.append(
         "## Ranks and stats\n"
         "**How do I rank up?**\n"
-        "> By making real arguments. The bot counts messages that take a position, give reasoning or "
-        "evidence, rebut someone, or concede a point. Chatter, reactions, one-word replies and "
-        "copy-paste don't count.\n\n"
+        "> By taking part. Every real message is one point, whatever it is about. Time in voice "
+        "channels adds 25 points an hour for up to two hours a day, while you are unmuted and not "
+        "alone.\n\n"
         f"**The ladder**\n> {ranks}\n\n"
         "> Ranks never go down. Once you've earned one, it's yours.\n\n"
         "**Why didn't my message count?**\n"
-        "> It was probably too short, nearly identical to something you just said, in an excluded "
-        "channel, or it hit the per-minute cap that stops farming. Messages removed by moderation "
-        "are uncounted retroactively.\n\n"
+        "> It was probably a one-word reply, only emoji or a link, a command, nearly the same as "
+        "something you just said, or past the limit of 12 a minute. Language channels, tickets and "
+        "the chat inside voice rooms don't count, and neither do messages moderation removed.\n\n"
         "**Where do I see my progress?**\n"
         f"> `/profile` or `/rank` for your card, `/leaderboard` for the rankings — also posted in "
         f"{leaderboard} — `/achievements` for badges, and `/stats head-to-head` to compare yourself "
@@ -370,8 +387,8 @@ def build_faq_messages(guild: discord.Guild, bot: DebateBot) -> list[str]:
         "## Language and moderation\n"
         "**Why was my message removed for language?**\n"
         f"> Channels are **English-only** so every member can follow every argument. "
-        f"{language_forum} and the other-languages channels exist precisely so you can use your own "
-        "language — use those freely.\n\n"
+        f"{', '.join([language_forum, *_english_help(guild, bot)])} and the other-languages channels "
+        "exist precisely so you can use your own language — use those freely.\n\n"
         "**Will the bot warn me for arguing about violent topics?**\n"
         "> No. Debating war, crime, capital punishment, terrorism, atrocity or abuse is normal here "
         "and is explicitly allowed. The bot only acts on an attack aimed at a **specific real "
@@ -411,7 +428,140 @@ def build_faq_messages(guild: discord.Guild, bot: DebateBot) -> list[str]:
         f"**My question isn't here.**\n> Open a ticket in {tickets} and a human will answer."
     )
 
-    return chunk_sections(sections, 1900)
+    return sections
+
+
+# ---------------------------------------------------------------------------
+# Changing text that is already posted
+# ---------------------------------------------------------------------------
+
+_BOLD_LINE_RE = re.compile(r"^\*\*(.+?)\*\*$", re.MULTILINE)
+MESSAGE_LIMIT = 2000
+
+
+def paragraph_key(paragraph: str) -> str | None:
+    """What a paragraph is about: its rule number, or the question it answers."""
+    match = _BOLD_LINE_RE.search(paragraph)
+    if match is None:
+        return None
+    title = match.group(1).strip()
+    number = re.match(r"(\d+)\.", title)
+    return f"rule {number.group(1)}" if number else title.casefold()
+
+
+def replace_paragraphs(text: str, new: dict[str, str]) -> str:
+    return "\n\n".join(
+        new.get(paragraph_key(paragraph) or "", paragraph) for paragraph in text.split("\n\n")
+    )
+
+
+class _EditPostedText(Step):
+    """Change a few paragraphs inside messages the bot has already posted.
+
+    The messages are edited where they stand rather than posted again. Members
+    confirm the rules by reacting to the last one, and a new message would
+    start without those reactions.
+    """
+
+    section: str
+    timeout = 120.0
+    title: str
+    about: str
+    how_to_post: str
+    paragraphs: frozenset[str]
+
+    @abstractmethod
+    def _channel_id(self, ctx: Context) -> int | None: ...
+
+    @abstractmethod
+    def _sections(self, ctx: Context) -> list[str]: ...
+
+    async def _edits(self, ctx: Context) -> list[dict[str, str]]:
+        channel_id = self._channel_id(ctx)
+        if channel_id is None or channel_id not in ctx.channels:
+            raise Blocked("the channel it is posted in was not found")
+        new = {
+            key: paragraph
+            for paragraph in "\n\n".join(self._sections(ctx)).split("\n\n")
+            if (key := paragraph_key(paragraph)) in self.paragraphs
+        }
+        me = ctx.bot.user.id if ctx.bot.user else 0
+        found = False
+        edits: list[dict[str, str]] = []
+        for message in await ctx.rest.messages(channel_id):
+            if int(message["author"]["id"]) != me:
+                continue
+            before = str(message["content"])
+            if not any(paragraph_key(part) in new for part in before.split("\n\n")):
+                continue
+            found = True
+            after = replace_paragraphs(before, new)
+            if after != before:
+                if len(after) > MESSAGE_LIMIT:
+                    raise Blocked(f"the new text is too long for one message; {self.how_to_post}")
+                edits.append({"id": str(message["id"]), "before": before, "after": after})
+        if not found:
+            raise Blocked(f"the bot has not posted them there; {self.how_to_post}")
+        return edits
+
+    async def plan(self, ctx: Context) -> Plan:
+        line = f"{self.title}: {self.about}"
+        try:
+            edits = await self._edits(ctx)
+        except Blocked as exc:
+            return Plan("blocked", line, (str(exc),))
+        return Plan("todo" if edits else "done", line)
+
+    async def apply(self, ctx: Context) -> None:
+        edits = await self._edits(ctx)
+        channel_id = self._channel_id(ctx)
+        assert channel_id is not None
+        await ctx.record(
+            f"Edit {self.title.lower()}",
+            {
+                "op": "restore_messages", "channel_id": channel_id,
+                "name": ctx.channels[channel_id]["name"], "messages": edits,
+            },
+        )
+        for edit in edits:
+            await ctx.rest.edit_message(channel_id, int(edit["id"]), edit["after"])
+
+
+@dataclass(slots=True)
+class EditRulesText(_EditPostedText):
+    section: str
+    title = "Rules"
+    about = (
+        "rules 8 and 14 mention Home Turf and Room Hosts, rule 6 allows other languages in "
+        "english-help, rule 12 says edited and deleted messages are logged"
+    )
+    how_to_post = "post them again with /rulespanel"
+    paragraphs = frozenset({"rule 6", "rule 8", "rule 12", "rule 14"})
+
+    def _channel_id(self, ctx: Context) -> int | None:
+        channel = resolve_channel(ctx.guild, "rules", ctx.bot.config)
+        return channel.id if channel is not None else None
+
+    def _sections(self, ctx: Context) -> list[str]:
+        return build_rules_sections(ctx.guild, ctx.bot)
+
+
+@dataclass(slots=True)
+class EditFaqText(_EditPostedText):
+    section: str
+    title = "FAQ"
+    about = "corrects what counts toward ranks and adds english-help"
+    how_to_post = "post it again with /faqpanel"
+    paragraphs = frozenset({
+        "how do i rank up?", "why didn't my message count?", "why was my message removed for language?",
+    })
+
+    def _channel_id(self, ctx: Context) -> int | None:
+        channel = resolve_channel(ctx.guild, "faq", ctx.bot.config)
+        return channel.id if channel is not None else None
+
+    def _sections(self, ctx: Context) -> list[str]:
+        return build_faq_sections(ctx.guild, ctx.bot)
 
 
 class PanelsCog(commands.Cog):
@@ -511,7 +661,7 @@ class PanelsCog(commands.Cog):
             configured = self.bot.config.channel_ids.get("roles")
             target = interaction.guild.get_channel(configured) if configured else None
         if target is None:
-            target = resolve_channel(interaction.guild, None, "roles", self.bot)
+            target = resolve_channel(interaction.guild, "roles", self.bot.config)
         if target is None:
             target = interaction.channel
         if not isinstance(target, (discord.TextChannel, discord.Thread)):

@@ -5,13 +5,16 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+from utils.automation import Blocked, Context, Plan, Step, undoes
+from utils.registry import registered_id
 from utils.resolvers import resolve_channel, resolve_role, strip_channel_prefix
 
 if TYPE_CHECKING:
@@ -19,6 +22,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("debate_bot.guide")
 _TOKEN_RE = re.compile(r"\{(channel|role):([^{}]+)\}", re.IGNORECASE)
+
+# The guide republishes itself whenever the bot starts. The current text
+# describes channels that /automate creates, so on the home server it waits
+# until that job has run instead of announcing channels nobody can find.
+GUIDE_RELEASED = "guide_released:2026-12-logs-and-home-turf"
 _CHANNEL_ALIASES = {
     "general": ("general", "community", "text"),
     "general-2": ("general2", "community", "text"),
@@ -100,6 +108,10 @@ def _chunks(text: str, limit: int = 1950) -> list[str]:
     return output
 
 
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 class GuideCog(commands.Cog):
     def __init__(self, bot: DebateBot) -> None:
         self.bot = bot
@@ -117,6 +129,14 @@ class GuideCog(commands.Cog):
         if channel is None:
             await interaction.response.send_message(
                 "The configured server-guide channel is unavailable.", ephemeral=True
+            )
+            return
+
+        if await self.is_held(interaction.guild):
+            await interaction.response.send_message(
+                "The new guide describes channels that `/automate` has not made yet. "
+                "Run `/automate` first; it publishes the guide too.",
+                ephemeral=True,
             )
             return
 
@@ -139,10 +159,28 @@ class GuideCog(commands.Cog):
             f"Published the plain-text server guide in {channel.mention}.", ephemeral=True
         )
 
+    def _release_flag(self, guild: discord.Guild) -> str:
+        return f"{GUIDE_RELEASED}:{guild.id}"
+
+    async def is_held(self, guild: discord.Guild) -> bool:
+        """Whether the new guide is still waiting for /automate."""
+        if guild.id != self.bot.config.guild_id:
+            return False
+        return not await self.bot.db.migration_flag_exists(self._release_flag(guild))
+
+    async def release(self, guild: discord.Guild) -> None:
+        await self.bot.db.set_migration_flag(self._release_flag(guild))
+
+    async def hold(self, guild: discord.Guild) -> None:
+        await self.bot.db.clear_migration_flag(self._release_flag(guild))
+
     @commands.Cog.listener()
     async def on_ready(self) -> None:
         for guild in self.bot.guilds:
             if guild.id in self._synced_guilds:
+                continue
+            if await self.is_held(guild):
+                log.info("The new server guide will be published when /automate has run")
                 continue
             try:
                 if await self.sync_guide(guild):
@@ -229,6 +267,11 @@ class GuideCog(commands.Cog):
         def replace(match: re.Match[str]) -> str:
             kind, name = match.group(1).casefold(), match.group(2).strip()
             if kind == "channel":
+                # A channel /automate just made is known by its key at once,
+                # while the library only hears about it a moment later.
+                own = registered_id(self.bot, guild.id, name.casefold())
+                if own is not None:
+                    return f"<#{own}>"
                 channel = self._channel(guild, name)
                 if channel is not None:
                     return f"<#{channel.id}>"
@@ -243,14 +286,38 @@ class GuideCog(commands.Cog):
 
         return _TOKEN_RE.sub(replace, source)
 
+    def render(self, guild: discord.Guild) -> list[str]:
+        """The guide as the list of messages it is posted as."""
+        path = Path(__file__).resolve().parent.parent / "content" / "server_guide.md"
+        return _chunks(self._resolve(guild, path.read_text(encoding="utf-8")))
+
+    async def is_current(self, guild: discord.Guild) -> bool:
+        """Whether what is posted is exactly what would be posted now."""
+        rows = await self.bot.db.get_guide_messages(guild.id)
+        return [row["content_hash"] for row in rows] == [_digest(text) for text in self.render(guild)]
+
+    async def posted_texts(self, guild: discord.Guild) -> list[str]:
+        """The guide as members see it now, so that it can be put back."""
+        channel = await self._guide_channel(guild)
+        if channel is None:
+            return []
+        texts: list[str] = []
+        for row in await self.bot.db.get_guide_messages(guild.id):
+            try:
+                texts.append((await channel.fetch_message(row["message_id"])).content)
+            except discord.NotFound:
+                continue
+        return texts
+
     async def sync_guide(self, guild: discord.Guild) -> bool:
+        return await self.publish(guild, self.render(guild))
+
+    async def publish(self, guild: discord.Guild, chunks: list[str]) -> bool:
+        """Make the posted guide match these messages, editing in place."""
         channel = await self._guide_channel(guild)
         if channel is None:
             return False
-        path = Path(__file__).resolve().parent.parent / "content" / "server_guide.md"
-        resolved = self._resolve(guild, path.read_text(encoding="utf-8"))
-        chunks = _chunks(resolved)
-        hashes = [hashlib.sha256(chunk.encode("utf-8")).hexdigest() for chunk in chunks]
+        hashes = [_digest(chunk) for chunk in chunks]
         rows = await self.bot.db.get_guide_messages(guild.id)
 
         existing: list[discord.Message] = []
@@ -344,6 +411,59 @@ class GuideCog(commands.Cog):
                 await message.delete()
             except discord.HTTPException:
                 log.warning("Could not delete out-of-order guide message %s", message.id)
+
+
+def _running(ctx: Context) -> GuideCog | None:
+    """The loaded guide cog.
+
+    Found by name and never with isinstance: the library loads each cog file
+    as a fresh copy, so the running cog's class is not this module's class.
+    """
+    return ctx.bot.get_cog("GuideCog")  # type: ignore[return-value]
+
+
+@dataclass(slots=True)
+class PublishGuide(Step):
+    """Publish the new guide, keeping the old one for Undo."""
+
+    section: str
+    # Around thirty messages, edited at the pace Discord allows.
+    timeout = 300.0
+
+    async def plan(self, ctx: Context) -> Plan:
+        line = "Server guide: adds the new channels, Home Turf and how to become a Room Host"
+        cog = _running(ctx)
+        if cog is None:
+            return Plan("blocked", line, ("the guide part of the bot is not running",))
+        if not await cog.is_held(ctx.guild) and await cog.is_current(ctx.guild):
+            return Plan("done", line)
+        return Plan("todo", line, (
+            "also corrects what counts toward ranks and how languages are checked, which no "
+            "longer matched the bot",
+            "also removes a link to a channel members cannot open",
+        ))
+
+    async def apply(self, ctx: Context) -> None:
+        cog = _running(ctx)
+        if cog is None:
+            raise Blocked("the guide part of the bot is not running")
+        await ctx.record(
+            "Update the server guide",
+            {"op": "restore_guide", "texts": await cog.posted_texts(ctx.guild)},
+        )
+        if not await cog.publish(ctx.guild, cog.render(ctx.guild)):
+            raise Blocked("the server guide channel is unavailable")
+        await cog.release(ctx.guild)
+
+
+@undoes("restore_guide")
+async def _undo_guide(ctx: Context, undo: dict[str, Any]) -> str | None:
+    cog = _running(ctx)
+    if cog is None:
+        return "The server guide was left as it is, because that part of the bot is not running."
+    await cog.publish(ctx.guild, list(undo["texts"]))
+    await cog.hold(ctx.guild)
+    return None
 
 
 async def setup(bot: DebateBot) -> None:

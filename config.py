@@ -62,6 +62,25 @@ def _parse_int_tuple(raw: str | None, name: str) -> tuple[int, ...]:
     return tuple(result)
 
 
+def _parse_id_pairs(raw: str | None, name: str) -> tuple[tuple[int, int], ...]:
+    """Parse ``channel=role`` pairs, one per line or comma-separated.
+
+    Anything after a ``#`` is a comment, so each pair can be labelled with the
+    room it belongs to. A pair of bare 19-digit numbers is unreviewable.
+    """
+    pairs: list[tuple[int, int]] = []
+    for line in (raw or "").splitlines():
+        for item in line.split("#", 1)[0].split(","):
+            item = item.strip()
+            if not item:
+                continue
+            left, sep, right = item.partition("=")
+            if not sep or not left.strip().isdigit() or not right.strip().isdigit():
+                raise RuntimeError(f"Invalid entry '{item}' in {name}: expected channel_id=role_id.")
+            pairs.append((int(left), int(right)))
+    return tuple(pairs)
+
+
 def _parse_thresholds(raw: str | None, default: tuple[int, ...]) -> tuple[int, ...]:
     """Parse a comma-separated progression ladder, validated against the rank count."""
     items = _parse_str_tuple(raw)
@@ -176,7 +195,19 @@ class Config:
     topic_category_forum_map: dict[str, str] = field(default_factory=dict)
     channel_name_prefix_strip: bool = True
 
+    # Roles and categories by a readable key, for the /automate jobs, the logs
+    # and Home Turf. The older per-role fields above stay for existing callers.
+    role_ids: dict[str, int] = field(default_factory=dict)
+    category_ids: dict[str, int] = field(default_factory=dict)
+
+    # Home Turf: (voice room, role that hosts it), in the order shown on the
+    # application panels.
+    home_turf_subject_rooms: tuple[tuple[int, int], ...] = ()
+    home_turf_viewpoint_rooms: tuple[tuple[int, int], ...] = ()
+    host_applications_channel_id: int | None = None
+
     # Separate Moderation & Bot Log Channels
+    invite_log_channel_id: int | None = None
     moderation_log_channel_id: int | None = None
     warning_log_channel_id: int | None = None
     deletion_log_channel_id: int | None = None
@@ -247,6 +278,11 @@ class Config:
     topic_weekly_time_utc: str = "00:00"
     topic_weekly_day: str = "Monday"
     topic_thread_archive_delay_hours: int = 24
+
+    @property
+    def home_turf_rooms(self) -> dict[int, int]:
+        """Every Home Turf voice room mapped to the role that hosts it."""
+        return dict((*self.home_turf_subject_rooms, *self.home_turf_viewpoint_rooms))
 
     @property
     def effective_ai_api_key(self) -> str:
@@ -400,12 +436,66 @@ def load_config(env_file: str | Path | None = None,
         "report-a-user": "CHANNEL_REPORT_A_USER",
         "create-ticket": "CHANNEL_CREATE_TICKET",
         "appeals": "CHANNEL_APPEALS",
+        "quick-takes": "CHANNEL_QUICK_TAKES",
+        "change-my-mind": "CHANNEL_CHANGE_MY_MIND",
+        "devils-advocate": "CHANNEL_DEVILS_ADVOCATE",
     }
     channel_ids: dict[str, int] = {}
     for canonical, env_name in channel_env_keys.items():
         val = _parse_opt_int(os.getenv(env_name), env_name)
         if val is not None:
             channel_ids[canonical] = val
+
+    role_env_keys = {
+        "owner": "OWNER_ROLE_ID",
+        "co-owner": "CO_OWNER_ROLE_ID",
+        "administrator": "ADMINISTRATOR_ROLE_ID",
+        "head-moderator": "HEAD_MODERATOR_ROLE_ID",
+        "head-judge": "HEAD_JUDGE_ROLE_ID",
+        "community-manager": "COMMUNITY_MANAGER_ROLE_ID",
+        "tournament-director": "TOURNAMENT_DIRECTOR_ROLE_ID",
+        "senior-moderator": "SENIOR_MODERATOR_ROLE_ID",
+        "moderator": "MODERATOR_ROLE_ID",
+        "trial-moderator": "TRIAL_MODERATOR_ROLE_ID",
+        "topic-moderator": "TOPIC_MODERATOR_ROLE_ID",
+        "support-team": "SUPPORT_TEAM_ROLE_ID",
+        "event-staff": "EVENT_STAFF_ROLE_ID",
+        "chief-adjudicator": "CHIEF_ADJUDICATOR_ROLE_ID",
+        "judge": "JUDGE_ROLE_ID",
+        "trial-judge": "TRIAL_JUDGE_ROLE_ID",
+        "coach": "COACH_ROLE_ID",
+        "mentor": "MENTOR_ROLE_ID",
+        "fact-checker": "FACT_CHECKER_ROLE_ID",
+        "timekeeper": "TIMEKEEPER_ROLE_ID",
+        "team-captain": "TEAM_CAPTAIN_ROLE_ID",
+        "participant": "PARTICIPANT_ROLE_ID",
+        "guest-speaker": "GUEST_SPEAKER_ROLE_ID",
+        "muted": "MUTED_ROLE_ID",
+        "debate-cooldown": "DEBATE_COOLDOWN_ROLE_ID",
+        "restricted-access": "RESTRICTED_ACCESS_ROLE_ID",
+        "room-hosts-heading": "ROOM_HOSTS_HEADING_ROLE_ID",
+    }
+    role_ids: dict[str, int] = {}
+    for canonical, env_name in role_env_keys.items():
+        val = _parse_opt_int(os.getenv(env_name), env_name)
+        if val is not None:
+            role_ids[canonical] = val
+
+    category_env_keys = {
+        "support": "CATEGORY_SUPPORT",
+        "structured-debates": "CATEGORY_STRUCTURED_DEBATES",
+        "voice-channels": "CATEGORY_VOICE_CHANNELS",
+        "stage-channels": "CATEGORY_STAGE_CHANNELS",
+        "tournaments": "CATEGORY_TOURNAMENTS",
+        "english-learning": "CATEGORY_ENGLISH_LEARNING",
+        "staffs": "CATEGORY_STAFFS",
+        "home-turf": "GUEST_ROOMS_CATEGORY_ID",
+    }
+    category_ids: dict[str, int] = {}
+    for canonical, env_name in category_env_keys.items():
+        val = _parse_opt_int(os.getenv(env_name), env_name)
+        if val is not None:
+            category_ids[canonical] = val
 
     forum_env_keys = {
         "politics-and-government": "FORUM_POLITICS",
@@ -574,6 +664,20 @@ def load_config(env_file: str | Path | None = None,
         ),
         bot_log_channel_id=_parse_opt_int(
             os.getenv("BOT_LOG_CHANNEL_ID"), "BOT_LOG_CHANNEL_ID"
+        ),
+        invite_log_channel_id=_parse_opt_int(
+            os.getenv("INVITE_LOG_CHANNEL_ID"), "INVITE_LOG_CHANNEL_ID"
+        ),
+        role_ids=role_ids,
+        category_ids=category_ids,
+        home_turf_subject_rooms=_parse_id_pairs(
+            os.getenv("HOME_TURF_SUBJECT_ROOMS"), "HOME_TURF_SUBJECT_ROOMS"
+        ),
+        home_turf_viewpoint_rooms=_parse_id_pairs(
+            os.getenv("HOME_TURF_VIEWPOINT_ROOMS"), "HOME_TURF_VIEWPOINT_ROOMS"
+        ),
+        host_applications_channel_id=_parse_opt_int(
+            os.getenv("HOST_APPLICATIONS_CHANNEL_ID"), "HOST_APPLICATIONS_CHANNEL_ID"
         ),
         rank_excluded_channel_ids=_parse_int_tuple(
             os.getenv("RANK_EXCLUDED_CHANNEL_IDS"), "RANK_EXCLUDED_CHANNEL_IDS"

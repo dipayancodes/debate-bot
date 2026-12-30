@@ -19,6 +19,7 @@ from utils.groq_moderator import (
     ModerationDecision,
     extract_promotion_candidates,
 )
+from utils.registry import ENGLISH_HELP, HOST_APPLICATIONS, LOGS_CATEGORY, registered_id
 from utils.text_rules import (
     child_safety_tripwire,
     contains_personal_identifiers,
@@ -444,6 +445,12 @@ class AIModerationCog(
         cfg = self.bot.config
         if channel.id in cfg.moderation_exempt_channel_ids:
             return True
+        guild_id = getattr(getattr(channel, "guild", None), "id", None)
+        # An application is a private talk with the team, like a ticket.
+        if isinstance(channel, discord.Thread) and channel.parent_id is not None and (
+            channel.parent_id == registered_id(self.bot, guild_id, HOST_APPLICATIONS)
+        ):
+            return True
         if isinstance(channel, discord.Thread) and channel.parent_id in cfg.moderation_exempt_channel_ids:
             return True
         log_ids = {
@@ -469,6 +476,8 @@ class AIModerationCog(
         if cat:
             if cat.id in cfg.moderation_exempt_category_ids:
                 return True
+            if cat.id == registered_id(self.bot, guild_id, LOGS_CATEGORY):
+                return True
             # Substring match so categories named "Staffs", "Staff Only",
             # "Moderation" etc. are all covered, not just an exact "staff".
             if any(word in cat.name.casefold() for word in ("staff", "moderation")):
@@ -482,6 +491,12 @@ class AIModerationCog(
         if channel.id in cfg.allowed_language_channel_ids:
             return True
         if channel.id in cfg.additional_language_channel_ids:
+            return True
+        # People ask about English in their own language there.
+        help_id = registered_id(
+            self.bot, getattr(getattr(channel, "guild", None), "id", None), ENGLISH_HELP
+        )
+        if help_id is not None and help_id in (channel.id, getattr(channel, "parent_id", None)):
             return True
         if isinstance(channel, discord.Thread):
             if channel.parent_id == cfg.additional_language_forum_id:
