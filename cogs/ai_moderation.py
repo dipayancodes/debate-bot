@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections import defaultdict, deque
-from dataclasses import dataclass, replace
+from collections import OrderedDict, defaultdict, deque
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -19,17 +19,18 @@ from utils.groq_moderator import (
     ModerationDecision,
     extract_promotion_candidates,
 )
-from utils.registry import ENGLISH_HELP, HOST_APPLICATIONS, LOGS_CATEGORY, registered_id
-from utils.text_rules import (
-    child_safety_tripwire,
-    contains_personal_identifiers,
-    detect_language,
-    find_targets,
-)
+from utils.languages import detect_language
 from utils.mod_actions import (
+    CHATS,
     apply_escalation_punishments,
     post_bot_log,
     post_mod_log_embed,
+)
+from utils.registry import HOST_APPLICATIONS, LOGS_CATEGORY, registered_id
+from utils.text_rules import (
+    child_safety_tripwire,
+    contains_personal_identifiers,
+    find_targets,
 )
 
 if TYPE_CHECKING:
@@ -38,6 +39,28 @@ if TYPE_CHECKING:
 log = logging.getLogger("debate_bot.ai_cog")
 
 EXEMPT_CHANNEL_NAMES = frozenset({"mod-log", "bot-logs", "moderator-chat", "staff-chat"})
+
+# The chat inside a voice or stage channel. Only the language is checked there.
+VOICE_CHATS = (discord.VoiceChannel, discord.StageChannel)
+# How many messages to remember, so that a link preview arriving later does not
+# have the same words checked, and warned about, a second time.
+LANGUAGE_MEMORY = 500
+LANGUAGE_NAME_RE = re.compile(r"[^\W\d_]{2,20}(?:[ /-][^\W\d_]{2,20}){0,2}")
+
+
+def words_written(message: discord.Message, forum_title: str | None = None) -> str:
+    """Everything a member wrote with a message: its text, the title of a forum
+    post, a poll, and the text of a forwarded message. Not the link previews,
+    which are somebody else's words."""
+    parts = [forum_title or "", message.content or ""]
+    poll = getattr(message, "poll", None)
+    if isinstance(poll, discord.Poll):
+        parts.append(poll.question)
+        parts.extend(answer.text for answer in poll.answers)
+    forwarded = getattr(message, "message_snapshots", None)
+    if isinstance(forwarded, list):
+        parts.extend(snapshot.content for snapshot in forwarded)
+    return "\n".join(part for part in parts if part).strip()
 
 
 @dataclass(slots=True)
@@ -59,6 +82,9 @@ class ModerationJob:
     channel_type: str = "text"
     referenced_message: dict[str, Any] | None = None
     event_key: str = ""
+    # What the member wrote, for the language check. Empty means ``content``.
+    written: str = ""
+    language_only: bool = False
 
 
 class ChannelContextStore:
@@ -412,6 +438,7 @@ class AIModerationCog(
         )
         self.queue: asyncio.Queue[ModerationJob] = asyncio.Queue(maxsize=500)
         self._workers: list[asyncio.Task[None]] = []
+        self._language_checked: OrderedDict[int, str] = OrderedDict()
 
     async def cog_load(self) -> None:
         await self.groq.start()
@@ -497,12 +524,6 @@ class AIModerationCog(
             return True
         if channel.id in cfg.additional_language_channel_ids:
             return True
-        # People ask about English in their own language there.
-        help_id = registered_id(
-            self.bot, getattr(getattr(channel, "guild", None), "id", None), ENGLISH_HELP
-        )
-        if help_id is not None and help_id in (channel.id, getattr(channel, "parent_id", None)):
-            return True
         if isinstance(channel, discord.Thread):
             if channel.parent_id == cfg.additional_language_forum_id:
                 return True
@@ -513,6 +534,20 @@ class AIModerationCog(
         elif cfg.additional_language_forum_id and channel.id == cfg.additional_language_forum_id:
             return True
         return False
+
+    async def _is_own_room(self, channel: discord.abc.GuildChannel | discord.Thread) -> bool:
+        """Whether a member opened this voice room through Join to Create.
+
+        It is found by its category, and by the list of rooms in case somebody
+        moved it to another one.
+        """
+        cfg = self.bot.config
+        if not isinstance(channel, discord.VoiceChannel) or channel.id == cfg.create_room_hub_channel_id:
+            return False
+        if cfg.create_room_category_id is not None and channel.category_id == cfg.create_room_category_id:
+            return True
+        rooms = await self.bot.db.list_voice_rooms(channel.guild.id)
+        return any(int(room["channel_id"]) == channel.id for room in rooms)
 
     def _is_promotion_exempt_channel(
         self, channel: discord.abc.GuildChannel | discord.Thread
@@ -571,11 +606,14 @@ class AIModerationCog(
             return
         if self._is_exempt_member(message.author):
             return
-        if not isinstance(message.channel, (discord.TextChannel, discord.Thread)):
+        if not isinstance(message.channel, CHATS):
             return
         if self._is_exempt_channel(message.channel) or await self._is_ticket(message.channel):
             return
         if not self.bot.config.moderation_enabled or not self.bot.config.ai_moderation_enabled:
+            return
+        if isinstance(message.channel, VOICE_CHATS):
+            await self._enqueue_voice_chat(message, is_edit=is_edit)
             return
 
         settings = await self.bot.db.get_guild_settings(message.guild.id)
@@ -587,7 +625,7 @@ class AIModerationCog(
         await self.context_store.ensure_seeded(message.channel, limit=12)
 
         content = re.sub(r"<a?:[a-zA-Z0-9_]{2,32}:\d{15,22}>", " ", message.content or "").strip()
-        if not content and not forum_title:
+        if not content and not forum_title and not words_written(message):
             return
 
         ref_payload = await self._build_referenced_payload(message)
@@ -641,21 +679,52 @@ class AIModerationCog(
             channel_type=ch_type,
             referenced_message=ref_payload,
             event_key=event_key,
+            written=words_written(message, forum_title),
+            # The word lists of the language check work without the AI.
+            language_only=not self.groq.is_configured,
         )
 
         # Record in rolling channel context immediately
-        self.context_store.add_message(
-            message.channel.id,
-            message_id=message.id,
-            author_id=message.author.id,
-            author_name=message.author.display_name,
-            content=content or (f"[Forum: {forum_title}]" if forum_title else ""),
-            reply_to_id=message.reference.message_id if message.reference else None,
+        if content or forum_title:
+            self.context_store.add_message(
+                message.channel.id,
+                message_id=message.id,
+                author_id=message.author.id,
+                author_name=message.author.display_name,
+                content=content or f"[Forum: {forum_title}]",
+                reply_to_id=message.reference.message_id if message.reference else None,
+            )
+        self._put_in_queue(job)
+
+    async def _enqueue_voice_chat(self, message: discord.Message, *, is_edit: bool) -> None:
+        """Have the language of a message in a voice or stage chat checked."""
+        channel = message.channel
+        assert isinstance(channel, VOICE_CHATS) and message.guild is not None
+        written = words_written(message)
+        if not written or await self._is_own_room(channel):
+            return
+        settings = await self.bot.db.get_guild_settings(message.guild.id)
+        if not settings.get("ai_mod_enabled", 1):
+            return
+        self._put_in_queue(
+            ModerationJob(
+                kind="message",
+                guild_id=message.guild.id,
+                channel_id=channel.id,
+                message_id=message.id,
+                author_id=message.author.id,
+                author_name=message.author.display_name,
+                content=message.content or "",
+                is_edit=is_edit,
+                channel_name=channel.name,
+                category_name=channel.category.name if channel.category else "",
+                channel_type="voice",
+                written=written,
+                language_only=True,
+            )
         )
 
-        if not self.groq.is_configured:
-            return
-
+    def _put_in_queue(self, job: ModerationJob) -> None:
         try:
             self.queue.put_nowait(job)
         except asyncio.QueueFull:
@@ -753,6 +822,10 @@ class AIModerationCog(
         if not settings.get("ai_mod_enabled", 1):
             return
 
+        if job.language_only:
+            await self._check_language(guild, member, job)
+            return
+
         threshold = settings.get("ai_confidence_threshold") or self.bot.config.moderation_confidence_threshold
         sensitivity = settings.get("ai_sensitivity", "balanced")
 
@@ -801,63 +874,10 @@ class AIModerationCog(
                         # generic text pass and double-notify staff.
                         return
 
-        # English-only enforcement. Decided WITHOUT a model: Unicode script and
-        # distinctive word markers are deterministic, so Hindi, Spanish, Russian
-        # and so on are caught identically every time. A model is consulted only
-        # for the genuinely ambiguous middle band, and only if explicitly enabled.
-        if self.bot.config.english_only_enabled and job.content:
-            ch_obj = guild.get_channel_or_thread(job.channel_id)
-            lang_allowed = ch_obj is not None and self._is_language_allowed_channel(ch_obj)
-            if not lang_allowed:
-                verdict = detect_language(job.content)
-                language = verdict.language
-                confidence = verdict.confidence
-                detected_by = verdict.method
-
-                if verdict.needs_ai and self.bot.config.language_detection_use_ai:
-                    lang_res = await self.groq.evaluate_language(job.content)
-                    if not lang_res["is_english"]:
-                        language = lang_res["detected_language"]
-                        confidence = lang_res["confidence"]
-                        detected_by = "ai"
-                        verdict = replace(
-                            verdict, is_english=False, language=language, confidence=confidence
-                        )
-
-                if not verdict.is_english and confidence >= self.bot.config.language_min_confidence:
-                    markers = (
-                        f" Markers: {', '.join(verdict.marker_hits[:4])}."
-                        if verdict.marker_hits
-                        else ""
-                    )
-                    lang_decision = ModerationDecision(
-                        action="delete_warn",
-                        severity=45,
-                        category=f"non_english:{language}",
-                        targeted_user=None,
-                        reason=(
-                            f"This channel is English-only. The message was written in "
-                            f"{language}, so it was removed."
-                        ),
-                        context_summary=(
-                            f"#{job.channel_name} requires English. Detected {language} "
-                            f"by {detected_by} at {confidence:.2f} confidence.{markers}"
-                        ),
-                        confidence=confidence,
-                        evidence=[str(job.message_id)],
-                        source="language",
-                    )
-                    await self._enforce_decision(
-                        guild,
-                        member,
-                        job,
-                        lang_decision,
-                        removed_item_label=f"Non-English ({language}) message in <#{job.channel_id}>",
-                        log_type="language",
-                        dm_kind="language",
-                        immediate_delete=False,
-                    )
-                    return
+        # English only. Decided by word lists; the model is asked about the few
+        # messages that they cannot place.
+        if await self._check_language(guild, member, job):
+            return
 
         # Contextual text and forum evaluation.
         if not job.content and not job.forum_title:
@@ -991,6 +1011,99 @@ class AIModerationCog(
             immediate_delete=job.kind == "forum_thread",
         )
 
+    def _already_checked(self, message_id: int, text: str) -> bool:
+        """Whether the same words of this message were checked before."""
+        if self._language_checked.get(message_id) == text:
+            return True
+        self._language_checked[message_id] = text
+        self._language_checked.move_to_end(message_id)
+        while len(self._language_checked) > LANGUAGE_MEMORY:
+            self._language_checked.popitem(last=False)
+        return False
+
+    def _language_places(self, guild: discord.Guild) -> str:
+        """Where other languages are welcome, as links to click."""
+        cfg = self.bot.config
+        places = [
+            channel.mention
+            for channel_id in (
+                *cfg.additional_language_channel_ids,
+                *cfg.allowed_language_channel_ids,
+                cfg.additional_language_forum_id,
+            )
+            if channel_id and (channel := guild.get_channel(channel_id)) is not None
+        ]
+        if len(places) > 1:
+            return f"{', '.join(places[:-1])} and {places[-1]}"
+        return places[0] if places else ""
+
+    async def _check_language(
+        self, guild: discord.Guild, member: discord.Member, job: ModerationJob
+    ) -> bool:
+        """Remove a message that is not in English. True when it was removed."""
+        cfg = self.bot.config
+        text = job.written or job.content
+        if not cfg.english_only_enabled or not text:
+            return False
+        channel = guild.get_channel_or_thread(job.channel_id)
+        if channel is not None and self._is_language_allowed_channel(channel):
+            return False
+        if self._already_checked(job.message_id, text):
+            return False
+
+        verdict = detect_language(text)
+        language, confidence, found_by = verdict.language, verdict.confidence, "word lists"
+        if verdict.needs_ai:
+            if not cfg.language_detection_use_ai:
+                return False
+            answer = await self.groq.evaluate_language(text)
+            if answer["is_english"]:
+                return False
+            confidence, found_by = answer["confidence"], "AI"
+            # The name goes into a public notice, so it may only be a name.
+            named = LANGUAGE_NAME_RE.fullmatch(answer["detected_language"])
+            language = named[0] if named else "another language"
+        elif verdict.is_english:
+            return False
+        if confidence < cfg.language_min_confidence:
+            return False
+
+        places = self._language_places(guild)
+        member_text = f"This server is English only. Your message was in {language}, so it is removed."
+        if places:
+            member_text += f" You can use other languages in {places}"
+            hub = guild.get_channel(cfg.create_room_hub_channel_id or 0)
+            member_text += f", and in a room that you open with {hub.mention}." if hub is not None else "."
+        words = f" Words: {', '.join(verdict.marker_hits[:6])}." if verdict.marker_hits else ""
+        await self._enforce_decision(
+            guild,
+            member,
+            job,
+            ModerationDecision(
+                action="delete_warn",
+                severity=45,
+                category=f"non_english:{language}",
+                targeted_user=None,
+                reason=f"This server is English only. The message was in {language}, so it was removed.",
+                context_summary=(
+                    f"#{job.channel_name} is English only. Recognised as {language} by {found_by}, "
+                    f"{confidence:.0%} sure.{words}"
+                ),
+                confidence=confidence,
+                evidence=[str(job.message_id)],
+                source="language",
+            ),
+            removed_item_label=f"Non-English ({language}) message in <#{job.channel_id}>",
+            log_type="language",
+            dm_kind="language",
+            immediate_delete=False,
+            # One warning for one message, however often it is edited.
+            event_key=f"language:{job.message_id}",
+            member_text=member_text,
+            message_content=text,
+        )
+        return True
+
     async def _handle_escalation_only(
         self,
         guild: discord.Guild,
@@ -1108,6 +1221,9 @@ class AIModerationCog(
         log_type: str = "warning",
         dm_kind: str = "warning",
         immediate_delete: bool = False,
+        event_key: str | None = None,
+        member_text: str | None = None,
+        message_content: str | None = None,
     ) -> None:
         will_delete = decision.action in ("delete_warn", "mute_recommendation")
         delay_secs = 0
@@ -1124,7 +1240,7 @@ class AIModerationCog(
                         deleted_ok = True
                     except discord.HTTPException as exc:
                         delete_err = str(exc)
-                elif isinstance(ch, (discord.TextChannel, discord.Thread)):
+                elif isinstance(ch, CHATS):
                     try:
                         msg = await ch.fetch_message(job.message_id)
                         await msg.delete()
@@ -1158,13 +1274,15 @@ class AIModerationCog(
             channel_id=job.channel_id,
             message_id=job.message_id,
             evidence=evidence_str,
-            event_key=f"enforce:{job.event_key}",
+            message_content=message_content,
+            event_key=event_key or f"enforce:{job.event_key}",
             removed_item_desc=actual_removed,
             context_summary=decision.context_summary,
             action_label=decision.action,
             log_type=log_type,
             dm_kind=dm_kind,
             delay_delete_seconds=delay_secs,
+            member_text=member_text,
         )
 
     # ------------------------------------------------------------------

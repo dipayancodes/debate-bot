@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("debate_bot.mod_actions")
 
+# Everything people can write in. Voice and stage channels have a chat too.
+CHATS = (discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread)
+
 _user_locks: dict[tuple[int, int], asyncio.Lock] = {}
 
 
@@ -103,9 +106,13 @@ async def send_warning_dm(
     reason: str = "",
     message_source: str | None = None,
     highlighted_message: str | None = None,
+    member_text: str | None = None,
 ) -> bool:
-    """Send the fixed warning format with a fresh, short explanation."""
-    explanation = await _member_explanation(bot, "warning", reason)
+    """Send the fixed warning format with a fresh, short explanation.
+
+    ``member_text`` is sent as it is when the caller already has the right words.
+    """
+    explanation = member_text or await _member_explanation(bot, "warning", reason)
     highlighted_message = _safe_highlight(highlighted_message)
     lines = [
         "Hello,",
@@ -145,9 +152,15 @@ async def send_role_mute_dm(
     reason: str = "",
     message_source: str | None = None,
     highlighted_message: str | None = None,
+    member_text: str | None = None,
 ) -> bool:
     """Send the fixed 24-hour mute format with no internal escalation details."""
-    explanation = await _member_explanation(bot, "mute", reason) if reason.strip() else "No reason was given."
+    if member_text:
+        explanation = member_text
+    elif reason.strip():
+        explanation = await _member_explanation(bot, "mute", reason)
+    else:
+        explanation = "No reason was given."
     highlighted_message = _safe_highlight(highlighted_message)
     lines = [
         "Hello,",
@@ -256,7 +269,7 @@ async def _delayed_delete_task(
         if delay_seconds > 0:
             await asyncio.sleep(delay_seconds)
         ch = guild.get_channel_or_thread(channel_id)
-        if not isinstance(ch, (discord.TextChannel, discord.Thread)):
+        if not isinstance(ch, CHATS):
             return
         if isinstance(ch, discord.Thread) and ch.id == message_id:
             # Forum/thread starter: deleting the thread removes the whole post.
@@ -299,8 +312,13 @@ async def apply_escalation_punishments(
     dm_kind: str = "warning",
     delay_delete_seconds: int = 0,
     force_role_mute: bool = False,
+    member_text: str | None = None,
 ) -> dict[str, Any]:
-    """Record warnings, apply role mutes, and enforce expiring active mute strikes."""
+    """Record warnings, apply role mutes, and enforce expiring active mute strikes.
+
+    ``member_text`` is what the member reads, in the channel and in the DM.
+    Without it the DM explanation is written from ``reason``.
+    """
     cfg = bot.config
     async with get_user_lock(guild.id, target.id):
         if message_id is not None:
@@ -451,12 +469,12 @@ async def apply_escalation_punishments(
         if mute_applied:
             dm_delivered = await send_role_mute_dm(
                 target, bot=bot, reason=explanation or reason,
-                message_source=source, highlighted_message=highlight,
+                message_source=source, highlighted_message=highlight, member_text=member_text,
             )
         else:
             dm_delivered = await send_warning_dm(
                 target, bot=bot, guild_id=guild.id, reason=explanation or reason,
-                message_source=source, highlighted_message=highlight,
+                message_source=source, highlighted_message=highlight, member_text=member_text,
             )
 
         # The one-line channel notice is posted whether or not a mute was
@@ -467,6 +485,7 @@ async def apply_escalation_punishments(
         if message_id is not None and channel_id is not None and category != "manual_warning":
             await _post_warning_notice(
                 bot, guild, target, channel_id, category, explanation or reason,
+                member_text=member_text,
                 linger=_NOTICE_LINGER_LANGUAGE
                 if ("language" in category.casefold() or "non_english" in category.casefold())
                 else _NOTICE_LINGER_DEFAULT,
@@ -503,6 +522,7 @@ async def apply_escalation_punishments(
             mute_applied=mute_applied, mute_error=mute_error,
             ban_applied=ban_applied, ban_error=ban_error,
             removed_item_desc=removed_item_desc, log_id=log_id, log_type=log_type,
+            message_content=message_content,
         )
         if removed_item_desc:
             del_ch = await resolve_log_channel(bot, guild, "deletion")
@@ -559,10 +579,11 @@ async def _post_warning_notice(
     channel_id: int,
     category: str,
     reason: str,
+    member_text: str | None = None,
     linger: int = 10,
 ) -> None:
     channel = guild.get_channel_or_thread(channel_id)
-    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+    if not isinstance(channel, CHATS):
         return
     category_text = category.casefold()
     if "promotion" in category_text:
@@ -580,9 +601,10 @@ async def _post_warning_notice(
     )
     safe_reason = re.sub(r"\s+", " ", safe_reason).strip(" .")[:130]
     detail = f" {safe_reason}." if safe_reason else ""
+    text = f"{target.mention} {member_text}" if member_text else f"{target.mention}, please {request}.{detail}"
     try:
         notice = await channel.send(
-            f"{target.mention}, please {request}.{detail}",
+            text,
             allowed_mentions=discord.AllowedMentions(users=[target], roles=False, everyone=False),
         )
         asyncio.create_task(_delete_notice_after(notice, linger))
@@ -626,6 +648,7 @@ async def post_mod_log_embed(
     log_id: int | None = None,
     log_type: str = "general",
     view: discord.ui.View | None = None,
+    message_content: str | None = None,
 ) -> discord.Message | None:
     """Post a rich structured moderation event embed to the routed log channel."""
     log_channel = await resolve_log_channel(bot, guild, log_type)
@@ -656,6 +679,8 @@ async def post_mod_log_embed(
     ]
     if removed_item_desc:
         desc_lines.append(f"**Removed:** {removed_item_desc}")
+    if quoted := _safe_highlight(message_content):
+        desc_lines.append("\n**What was written:**\n" + "\n".join(f"> {line}" for line in quoted.splitlines()))
     if explanation:
         desc_lines.append(f"\n**Explanation:**\n{explanation}")
     if context_summary:

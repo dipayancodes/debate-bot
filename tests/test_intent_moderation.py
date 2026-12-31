@@ -14,10 +14,10 @@ from cogs.ai_moderation import AIModerationCog, ModerationJob
 from config import Config
 from database import Database
 from utils.groq_moderator import GroqModerator, parse_moderation_decision
+from utils.languages import detect_language
 from utils.text_rules import (
     child_safety_tripwire,
     contains_personal_identifiers,
-    detect_language,
     find_targets,
     has_directed_threat_shape,
 )
@@ -41,7 +41,7 @@ async def db(tmp_path: Path):
     "text,language",
     [
         ("आप कैसे हैं भाई, सब ठीक है क्या", "Hindi"),
-        ("kya kar rahe ho bhai, sab theek hai na yaar", "Hindi"),
+        ("kya kar rahe ho bhai, sab theek hai na yaar", "Hindi/Urdu"),
         ("Hola amigo, como estas? Muy bien gracias porque todo esta bien", "Spanish"),
         ("Bonjour, merci beaucoup pour votre aide, c'est tres bien", "French"),
         ("Das ist nicht gut, aber wir haben auch keine andere Wahl", "German"),

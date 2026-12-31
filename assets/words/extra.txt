@@ -1,0 +1,624 @@
+# Words that the English word list does not have, one group per section.
+# Everything here may be edited; the bot reads it when it starts.
+
+[english] short forms, chat slang, debate talk, and foreign words that English has taken over
+im ive id ill youre youve youll youd hes shes its itll theyre theyve theyll theyd weve weren't werent thats that's thatll theres there's heres here's
+whats what's whos who's wheres where's whens hows how's whys lets let's dont don't doesnt doesn't didnt didn't cant can't cannot couldnt couldn't wont
+won't wouldnt wouldn't shouldnt shouldn't isnt isn't arent aren't wasnt wasn't hasnt hasn't havent haven't hadnt hadn't aint ain't mustnt mustn't
+neednt needn't mightnt i'm i've i'd i'll you're you've you'll you'd he's he'd he'll she's she'd she'll it's it'd it'll we're we've we'll we'd they're
+they've they'll they'd that'd that'll who'd who'll what'd what'll would've could've should've might've must've wouldve couldve shouldve woulda coulda
+shoulda y'all yall ya'll ma'am o'clock cause em til n't one's else's everyone's someone's lol lols lolol lololol lmao lmaoo lmfao lmfaoo rofl roflmao
+omg omfg omgg wtf wth wtaf idk idek idc idgaf ikr imo imho imao tbh tbqh ngl smh smfh fr frfr ong istg iykyk icl afaik afaict fyi btw brb gtg ttyl
+ttys irl dm dms dmed pm pms gg ggs ggwp wp ez ezz glhf gl hf afk nvm nvmd jk jks jkjk ty tysm tyvm tysvm thx thnx thanx thankyou tnx tks np npnp yw
+ywc pls plz plss pleasee plox u ur urs r y k kk kkk okie okies okay okey okayy cuz coz cos cus bcz bcoz bcuz bc cya cu wanna gonna gotta gimme gimmie
+lemme kinda sorta dunno tryna tryin finna boutta bouta ima imma aight ight alr alrighty yep yup yuh yea yeah yeahh yessir nah nahh naw nope nop noo
+hmm hm mhm mm mmm uh uhh um umm uhm erm er huh hah meh eh ah aha ahh aah aw aww awww oh ohh ooh oooh oof oops oopsie whoops ouch ow yikes yay woah
+whoa wow woww woohoo yipee haha hahaha hahah hehe hehehe heh hihi lel lul lulz xd xdd bruh bruhh bro bros broo broski brother sis sista fam homie
+homies dude dudes lad lads mate mates lowkey highkey sus sussy cap capping nocap based cringe cringy simp simping stan stans vibe vibes vibing yeet
+rizz rizzler gyatt skibidi sigma ohio mid goat goated slay drip bussin delulu solulu oomf moot moots mutuals ratio copium hopium cope seethe mald
+malding pog poggers pogchamp kek kekw rip sadge pepega monka monkas bot bots botted mod mods modded admin admins vc vcs gc gcs discord emoji emojis
+emote emotes gif gifs meme memes memed memer nsfw sfw tw spam spammer spamming troll trolls trolling trolled noob noobs newb newbie newbies nerf
+nerfed buff buffed op meta fps rpg mmo moba pvp pve npc npcs dlc pc pcs ps xbox nintendo playstation steam twitch youtube youtuber youtubers yt insta
+instagram ig fb facebook tiktok tiktoker twitter tweet tweets tweeted retweet rt snap snapchat reddit redditor subreddit whatsapp telegram google
+googled chatgpt gpt openai gemini grok ai agi llm llms api url urls html css json python javascript linux windows ios iphone android wifi app apps vpn
+cpu gpu ram usb pdf ppt excel zoom meet spotify netflix amazon ebay paypal wiki wikipedia etc eg aka vs ft feat approx mins sec secs hr hrs wk wks yr
+yrs ppl peeps folks sth smth smthn smt sm sb smb sumn somethin nothin nothing anythin everythin nun nuttin doin goin talkin sayin thinkin lookin
+gettin comin makin takin playin workin tho doe thou thru altho rn atm asap tmrw tmr tmw tomo tonite tonight bday hbd gn gm gnight goodnight gudnight
+goodmorning gmorning gudmorning goodevening sry srry soz sowwy congrats congratz grats gratz prob probs probly prolly def defo deffo definately defly
+obv obvs obvi obviously tbf fwiw iirc ofc ofcourse wdym wym wydm wyd hbu wbu wsp wassup wazzup sup whatsup whaddup wagwan hru hwru hyd lmk hmu ily
+ilysm luv lil lilbit stfu gtfo ffs jfc kys kms pfp pfps bio alt alts oc ocs ama tldr tl dr nft nfts crypto btc eth bitcoin ethereum blockchain covid
+corona vax vaxxed antivax lgbt lgbtq lgbtqia trans enby queer blm maga gop dems lib libs libtard woke wokeism wokeness incel incels redpill redpilled
+blackpill bluepill manosphere femboy femcel milf alpha omega boomer boomers millennial zoomer genz karen karens chad gigachad virgin dang dayum damnn
+dammit goddamn heck hella helluva freakin frickin friggin effing fkn fking fk fck fckin fuk fukin wtff shiz shit shite bs bullshit bullsht bs'ing
+dumbass jackass badass smartass asshole arsehole arse prick wanker bollocks bloke bloody innit bruv blud peng mandem wag hiya heya heyo hey hi hii
+hiii hello helloo helo yo yoo howdy bye byebye byee baii bai toodles tata xoxo xx xxx mwah hugs hug yass yas yaas yes yess yesss ok okk rekt pwned
+wuts wut wat wot whut dat dis dey thot thicc fav favs fave faves faq faqs info infos intro intros outro convo convos collab collabs combo combos demo
+demos pic pics vid vids vlog vlogs podcast podcasts blog blogger playlist screenshot screenshots ss selfie selfies livestream livestreams streamer
+streamers influencer influencers hashtag hashtags username usernames login logins signup logout offline online setup lagging laggy laggin lag unban
+unbanned unmute unmuted timeout timeouts ping pings pinged pinging bump bumped boosted boosts verified unverified lobby queue ranked elo rankup
+leaderboard leaderboards nitro stage mic mics headset webcam opener rebuttal rebuttals poi pois affirmative oxford lincoln douglas parli parliamentary
+asian worlds mun ld pf cx crossfire adjudicator adjudicators whip whips reply gov opp proposition opposition motions infoslide strawman strawmanning
+strawmanned steelman steelmanning steelmanned whataboutism whataboutery goalpost goalposts goalposting gaslight gaslighting gaslit gish gallop dogpile
+dogpiling cherrypick cherrypicking cherrypicked handwave ragebait ragebaiting clickbait ragequit edgelord edgy doomer doomscrolling shitpost
+shitposting shitposts copypasta normie normies cuck cucked soyboy neckbeard weeb weebs otaku tradwife girlboss mansplain mansplaining manspreading
+catcalling microaggression microaggressions intersectionality intersectional cisgender cishet heteronormative patriarchy patriarchal misandry misogyny
+misogynist misogynistic transphobia transphobic homophobia homophobic islamophobia islamophobic xenophobia xenophobic hinduphobia hinduphobic
+antisemitism antisemitic zionism zionist zionists neocon neocons neolib neolibs neoliberal neoliberalism ancap ancaps ancom tankie tankies commie
+commies nazi nazis neonazi fascist fascists fascism marxist marxists marxism leninist leninism stalinist stalinism maoist maoism trotskyist socialism
+socialist socialists communism communist capitalist capitalists capitalism libertarian libertarians libertarianism authoritarian authoritarianism
+totalitarian utilitarian utilitarianism deontology deontological deontologist consequentialism consequentialist kantian nietzschean hegelian
+aristotelian platonic solipsism solipsist nihilist nihilism nihilistic existentialism existentialist absurdism absurdist epistemology epistemological
+epistemic ontology ontological metaphysics metaphysical theism theist theists atheism atheist atheists atheistic agnostic agnostics agnosticism deism
+deist pantheism pantheist monotheism monotheistic polytheism polytheistic polytheist antitheist secular secularism secularist secularists creationism
+creationist abiogenesis geopolitics geopolitical geopolitically whitewash whitewashed whitewashing decolonize decolonization decolonial colonialism
+colonizer colonizers colonisers casteism casteist brahmanical brahminical savarna dalit dalits kwargs ceo ceos cto cfo phd mba bsc msc ba ma mbbs md
+iq eq gpa sat act gre gmat ielts toefl pte upsc neet jee cbse icse am bce ce ad wwi wwii wwiii usa us uk eu un uae ussr nato who imf wto unesco unicef
+isis hamas idf irgc cia fbi nsa kgb mossad raf nypd lapd nhs nasa isro fda cdc epa gdp ngo ngos hiv aids adhd ocd ptsd bpd dna rna lsd mdma thc cbd tv
+ac dc ids pov gfs bfs gf bf bff bffs exes hubby wifey kiddo kiddos preggo mom moms mum mums mommy mummy dad dads daddy papa grandma grandpa granny nan
+auntie aunty uncle bestie besties bby bb babe babes hon cutie cuties sweetie sweetheart darlin darling honeyy boi bois gurl gurls gal gals dawg dogg
+doggo pupper catto kitty puppy uwu owo nyan rawr teehee tee hee nya waifu husbando anime manga kpop jpop bts blackpink mukbang bollywood hollywood
+tollywood cricket ipl csk rcb mi bcci icc fifa nba nfl nhl mlb ufc wwe epl nite nites nitey dum niteynite da tha ya den dem ex min hun og ko mon yah
+ie unfollow unfollowed unfollowers followback jus tht wats gud gd nyt wud cud shud dnt cnt wnt hv hav havin luvv plzz wid wif tru bcs bcause abt bt nt
+frm kno knw knoww noe tel txt txts msg msgs frnd frnds frend frends fren frens lyk lyke lyf lyfe gurlz boyz ppls evry evrything evryone sumthing
+anyways anywho welp sheesh sheeesh periodt fire lit yolo fomo hmph psst shh shhh tsk pfft pff ugh ughh argh gah jeez geez gosh golly dayumm hecka mega
+ultra uber boo booo brrr vroom boom bam pew meow woof moo quack oink beep boop bleh blah yada nom noms yum yummy yuck ew eww brah breh breddah brodie
+broskis chum pal pals matey lass laddie kik wb bbl bbs msn aft aftr amt swt chk ans jr hottie hotties enuff juz jst thnk thnks thnkx thks urself
+urselves myslf mb gb kb tb mp cm km kg lb lbs oz desc dict rec ref refs diff diffs acc accs posible sho sum ofcos juss jussst anyway tysmm cyas lmaooo
+ikyk ikwym ik ikyfl iyk frl fre deadass dead ded istfg omw otw wya wsg gng twin ts pmo js icky icks ick glaze glazing glazed glazer cooked aura yap
+yapper yapping yaps yapped mewing looksmaxxing mogging mogged sybau karma dharma nirvana mantra yoga yogi guru avatar chakra salam salaam
+assalamualaikum assalamu alaikum aleikum alaykum walaikum walaikumsalam walaikumassalam wassalam asalam asalamualaikum assalam slm shalom inshallah
+insha'allah inshaallah mashallah masha'allah mashaallah alhamdulillah alhamdulilah subhanallah astaghfirullah jazakallah jazakallahu khair khairan
+bismillah allahuakbar allahu wallah wallahi sheikh shaykh maulana mufti chai samosa biryani naan roti curry masala paneer tandoori dal ghee lassi
+paratha dosa idli vada pani puri panipuri gulab jamun jalebi laddu ladoo kurta saree salwar lehenga dupatta lakh lakhs crore crores rupee rupees paisa
+rs inr usd eur gbp taka bazaar bungalow pajamas thug loot jungle pundit siesta fiesta macho mojito salsa taco tacos burrito burritos nacho nachos
+guacamole tequila paella tapas sangria señorita señor touche faux pas deja vu cliche genre rendezvous fiance fiancee protege entrepreneur bourgeois
+bourgeoisie proletariat crepe croissant baguette cafe latte espresso cappuccino mocha chateau connoisseur debut decor elite facade naive resume risque
+sabotage souvenir suite schadenfreude zeitgeist doppelganger kindergarten angst wanderlust kaput gesundheit über blitzkrieg reich fuhrer führer
+lebensraum realpolitik weltanschauung ubermensch übermensch bratwurst pretzel poltergeist autobahn samurai ninja sushi ramen tofu tsunami karaoke
+origami haiku bonsai kimono katana shogun sake wasabi teriyaki tempura ibid versus verbatim veto agenda alibi begging perestroika glasnost sputnik
+cosmonaut vodka babushka tsar czar soviet bolshevik bolsheviks gulag oligarch oligarchs intifada fatwa ayatollah kibbutz chutzpah schlep klutz kosher
+bar mitzvah apartheid ubuntu safari hakuna matata satyagraha swaraj ahimsa sati jizya zakat umrah hajj iftar sehri suhoor masjid mosque mandir
+gurudwara azaan namaz salah roza puja pooja aarti bhakt bhakts andh jai hind shanti swachh aadhaar lok sabha rajya vidhan panchayat via vice status
+persona homo ego pro ameen amen amin om shri shree sari vis petit
+
+[names] people, peoples, places, religions, days and months: evidence of no language
+monday tuesday wednesday thursday friday saturday sunday mon tue tues wed thu thur thurs fri sat sun january february march april may june july august
+september october november december jan feb mar apr jun jul aug sep sept oct nov dec christmas xmas easter ramadan ramzan ramadhan eid diwali
+deepavali holi navratri dussehra pongal onam hanukkah halloween thanksgiving valentine valentines earth europe european europeans asia asian asians
+africa african africans america american americans australia australian australians antarctica oceania arctic atlantic pacific mediterranean caribbean
+scandinavia scandinavian balkan balkans eurasia latin latino latina latinos latinas hispanic caucasian arab arabs arabian arabia persian persians kurd
+kurds kurdish slavic slav slavs nordic celtic germanic turkic india indian indians bharat pakistan pakistani pakistanis bangladesh bangladeshi
+bangladeshis nepal nepali nepalese sri lanka lankan bhutan maldives afghanistan afghan afghans china chinese japan japanese korea korean koreans
+taiwan taiwanese hong kong tibet tibetan tibetans mongolia mongolian vietnam vietnamese thailand thai indonesia indonesian malaysia malaysian
+singapore singaporean philippines filipino filipinos filipina pinoy myanmar burma burmese cambodia cambodian laos russia russian russians ukraine
+ukrainian ukrainians poland polish germany german germans france french spain spanish italy italian italians portugal portuguese greece greek greeks
+turkey turkish turks turk england english britain british brit brits scotland scottish wales welsh ireland irish netherlands dutch holland belgium
+belgian switzerland swiss austria austrian sweden swedish norway norwegian denmark danish finland finnish iceland icelandic hungary hungarian romania
+romanian bulgaria bulgarian serbia serbian serbs croatia croatian bosnia bosnian kosovo albania albanian slovenia slovakia czech czechia estonia
+latvia lithuania belarus moldova georgia georgian armenia armenian azerbaijan kazakhstan uzbekistan turkmenistan kyrgyzstan tajikistan israel israeli
+israelis palestine palestinian palestinians gaza lebanon lebanese syria syrian syrians iraq iraqi iraqis iran iranian iranians jordan jordanian saudi
+saudis kuwait qatar qatari bahrain oman omani yemen yemeni emirates dubai egypt egyptian egyptians libya libyan tunisia tunisian algeria algerian
+morocco moroccan sudan sudanese ethiopia ethiopian somalia somali kenya kenyan tanzania uganda ugandan rwanda rwandan nigeria nigerian nigerians ghana
+ghanaian cameroon senegal mali niger congo congolese angola zambia zimbabwe mozambique botswana namibia madagascar mexico mexican mexicans canada
+canadian canadians cuba cuban cubans haiti haitian jamaica jamaican brazil brazilian brazilians argentina argentine chile chilean peru peruvian
+colombia colombian venezuela venezuelan bolivia ecuador paraguay uruguay guatemala honduras salvador nicaragua panama zealand kiwi kiwis fiji london
+paris berlin rome madrid moscow kyiv kiev beijing shanghai tokyo seoul delhi mumbai bombay kolkata calcutta chennai madras bangalore bengaluru
+hyderabad pune lucknow jaipur ahmedabad kashmir kashmiri kashmiris kerala keralite punjab punjabi bengal bengali bengalis gujarat gujarati maharashtra
+marathi rajasthan bihar bihari assam assamese odisha goa tamil nadu telugu telangana andhra karnataka kannada malayalam malayali hindi urdu sanskrit
+bhojpuri sindh sindhi baloch balochistan pashtun pashto pathan lahore karachi islamabad rawalpindi peshawar dhaka chittagong kathmandu colombo kabul
+tehran baghdad damascus beirut jerusalem aviv cairo istanbul ankara riyadh mecca medina doha athens vienna amsterdam brussels geneva zurich stockholm
+oslo copenhagen helsinki warsaw prague budapest lisbon dublin edinburgh manchester liverpool birmingham glasgow washington york california texas
+florida ohio chicago boston seattle detroit atlanta houston dallas miami vegas philadelphia pennsylvania michigan virginia carolina arizona nevada
+oregon colorado minnesota wisconsin illinois indiana missouri tennessee kentucky alabama louisiana mississippi oklahoma kansas nebraska iowa dakota
+montana idaho utah wyoming alaska hawaii maryland delaware massachusetts connecticut maine vermont hampshire jersey angeles francisco diego toronto
+vancouver montreal ottawa ontario quebec alberta sydney melbourne brisbane perth auckland johannesburg nairobi lagos hindu hindus hinduism hindutva
+sanatan sanatani dharma muslim muslims moslem islam islamic islamist islamists islamism sunni sunnis shia shias shiite sufi sufism ahmadiyya salafi
+wahhabi sharia shariah quran koran quranic hadith hadiths sunnah allah muhammad mohammed prophet imam mullah jihad jihadi jihadist jihadists hijab
+niqab burqa halal haram kafir caliphate caliph ummah christian christians christianity catholic catholics catholicism protestant protestants
+protestantism orthodox evangelical evangelicals baptist methodist lutheran calvinist calvinism mormon mormons jesus christ biblical bible gospel
+gospels testament torah talmud jew jews jewish judaism kosher rabbi synagogue buddhist buddhists buddhism buddha sikh sikhs sikhism khalistan
+khalistani jain jains jainism parsi zoroastrian taoism confucianism confucius vedas vedic veda gita bhagavad ramayana mahabharata krishna rama ram
+shiva vishnu brahma brahmin brahmins kshatriya ambedkar manusmriti lord satan satanic pagan paganism wicca trump biden obama clinton bush reagan nixon
+kennedy lincoln roosevelt churchill thatcher blair boris sunak starmer putin zelensky zelenskyy stalin lenin trotsky hitler goebbels himmler mussolini
+franco mao xi jinping kim jong un modi rahul gandhi gandhiji nehru indira kejriwal shah yogi adityanath savarkar godse bose patel vajpayee manmohan
+singh imran khan bhutto sharif jinnah zia musharraf hasina yunus netanyahu bibi erdogan assad saddam gaddafi khomeini khamenei macron merkel scholz
+trudeau carney poilievre modi's musk elon bezos zuckerberg gates jobs buffett soros epstein maxwell kanye drake kendrick taylor swift beyonce rihanna
+eminem messi ronaldo neymar mbappe kohli dhoni sachin tendulkar rohit sharma babar azam marx engels hegel kant nietzsche plato socrates aristotle
+descartes hume locke hobbes rousseau voltaire spinoza aquinas augustine kierkegaard sartre camus wittgenstein russell popper rawls nozick foucault
+derrida chomsky zizek freud jung darwin einstein newton hawking dawkins hitchens harris dennett peterson shapiro destiny hasan piker tate andrew kirk
+candace owens tucker carlson rogan fuentes sowell friedman hayek keynes rand ayn orwell huxley shakespeare tolstoy dostoevsky kafka rss bjp inc aap
+tmc cpi cpm dmk aiadmk ncp pti ppp pmln bnp jamaat shiv sena vhp bajrang dal labour tory tories democrat democrats democratic republican republicans
+congressman senator scotus potus flotus brexit brexiteer brexiteers obamacare medicare medicaid john james robert michael david william richard joseph
+thomas charles chris christopher daniel matthew anthony mark donald steven paul joshua kevin brian george edward ronald timothy jason jeffrey ryan
+jacob gary nicholas eric jonathan stephen larry justin scott brandon benjamin samuel gregory frank alexander raymond patrick jack dennis jerry tyler
+aaron jose adam nathan henry douglas zachary peter kyle walter ethan jeremy harold keith roger noah gerald carl terry sean austin arthur lawrence
+jesse dylan bryan joe billy bruce albert willie gabriel logan alan juan wayne roy ralph randy eugene vincent elijah louis bobby philip johnny mike
+dave dan ben matt nick steve tony tom tim jim bob bill sam alex max leo liam oliver lucas mason jake luke mary patricia jennifer linda elizabeth
+barbara susan jessica sarah karen nancy lisa betty margaret sandra ashley kimberly emily donna michelle dorothy carol amanda melissa deborah stephanie
+rebecca sharon laura cynthia kathleen amy angela shirley anna brenda pamela emma nicole helen samantha katherine christine debra rachel carolyn janet
+catherine maria heather diane ruth julie olivia joyce victoria kelly lauren christina joan evelyn judith megan andrea cheryl hannah jacqueline martha
+gloria teresa ann sara madison frances kathryn janice jean abigail alice julia judy sophia grace denise amber doris marilyn danielle beverly isabella
+theresa diana natalie brittany charlotte marie kayla alexis lori kate jane sophie ella mia ava chloe zoe lily ellie katie jenny jess annie rosie molly
+daisy lucy ahmed ahmad mohammad mohamed ali hassan hussain hussein omar umar usman uthman abdul abdullah ibrahim yusuf ismail hamza bilal tariq khalid
+saad zaid faisal salman aamir amir shahrukh srk akbar aurangzeb babur tipu fatima ayesha aisha khadija maryam zainab sana hina raj ravi rohan arjun
+amit ankit vikram vijay suresh ramesh mahesh ganesh dinesh rakesh rajesh mukesh sanjay ajay anil sunil deepak pankaj manoj ashok kumar gupta verma
+mishra yadav reddy iyer nair menon das chowdhury chatterjee banerjee mukherjee sen ghosh dutta priya pooja neha sneha anjali kavya divya riya shreya
+ananya aishwarya deepika katrina dipayan arnab sourav souvik sayan rahim karim tanvir nusrat
+
+[loans] foreign words that people sprinkle over English. One of them is fine; two and no English is not
+bhai bhaiya bhaijaan bhau yaar yar desi didi behen bhen ji sahab sahib babu beta beti dada achha accha acha arre arey haan chalo namaste namaskar
+dhanyavad dhanyawad shukriya hola amigo amigos amiga gracias adios senor senorita chico chica vamos loco bueno buenos dias noches porfavor merci
+bonjour bonsoir voila oui monsieur madame salut danke hallo bitte nein tschuss ciao bella grazie prego privet spasibo nyet habibi habibti yalla yallah
+akhi ukhti ustad ustadh shukran konnichiwa arigato arigatou sayonara nani baka kawaii senpai sensei oppa unnie noona hyung annyeong saranghae nihao
+xiexie aloha mahalo abbu ammi amma appa akka thambi machan macha
+
+[phrases] fixed foreign phrases, greetings and prayers that are fine anywhere
+assalamu alaikum
+assalam o alaikum
+assalamu alaykum
+as salamu alaikum
+assalam alaikum
+asalam alaikum
+asalamu alaikum
+salam alaikum
+salaam alaikum
+salam aleikum
+walaikum assalam
+walaikum salam
+wa alaikum assalam
+wa alaikum salam
+wa alaikumus salam
+walaikum assalam wa rahmatullahi wa barakatuh
+wa rahmatullahi wa barakatuh
+assalamu alaikum wa rahmatullahi wa barakatuh
+allahu akbar
+la ilaha illallah
+la ilaha illa allah
+muhammadur rasulullah
+in sha allah
+ma sha allah
+al hamdulillah
+jazak allah
+jazakallah khair
+jazakallahu khairan
+barakallahu feek
+barakallah
+fi amanillah
+eid mubarak
+ramadan kareem
+ramadan mubarak
+jummah mubarak
+jumma mubarak
+khuda hafiz
+allah hafiz
+sat sri akal
+sat shri akal
+waheguru ji
+waheguru ji ka khalsa waheguru ji ki fateh
+jai hind
+jai shri ram
+jai shree ram
+jai sri ram
+jai shree krishna
+jai shri krishna
+hare krishna
+hare rama
+har har mahadev
+om namah shivaya
+om shanti
+ram ram
+radhe radhe
+jai bhim
+jai mata di
+jai jinendra
+vande mataram
+bharat mata ki jai
+inquilab zindabad
+pakistan zindabad
+satyameva jayate
+vasudhaiva kutumbakam
+joy bangla
+jana gana mana
+sare jahan se accha
+shubho noboborsho
+shubho bijoya
+subho bijoya
+ganpati bappa morya
+hasta la vista
+mi casa es su casa
+mi casa su casa
+que sera sera
+viva la revolucion
+viva la france
+viva la vida
+por favor
+cinco de mayo
+dia de los muertos
+el nino
+la nina
+el clasico
+la liga
+costa rica
+puerto rico
+buenos aires
+los angeles
+las vegas
+san francisco
+sao paulo
+rio de janeiro
+no pasaran
+bella ciao
+dolce vita
+la dolce vita
+al dente
+mamma mia
+cosa nostra
+prima donna
+bon appetit
+bon voyage
+c'est la vie
+cest la vie
+vive la france
+liberte egalite fraternite
+je suis charlie
+je ne sais quoi
+deja vu
+faux pas
+faux ami
+coup d'etat
+coup detat
+coup de grace
+laissez faire
+raison d'etre
+joie de vivre
+vis a vis
+carte blanche
+avant garde
+en route
+en masse
+en bloc
+en passant
+esprit de corps
+tour de france
+tour de force
+creme de la creme
+creme brulee
+piece de resistance
+pied a terre
+au pair
+au revoir
+a la carte
+a la mode
+force majeure
+fait accompli
+femme fatale
+film noir
+nom de guerre
+nom de plume
+nouveau riche
+noblesse oblige
+objet d'art
+petit bourgeois
+crime passionnel
+cause celebre
+cordon bleu
+double entendre
+enfant terrible
+ancien regime
+sacre bleu
+mot juste
+eau de toilette
+hors d'oeuvre
+roman a clef
+trompe l'oeil
+l'etat c'est moi
+ceci n'est pas une pipe
+cogito ergo sum
+j'accuse
+ich bin ein berliner
+mein kampf
+sieg heil
+heil hitler
+arbeit macht frei
+deutschland uber alles
+deutschland über alles
+das kapital
+ding an sich
+wunderbar
+guten tag
+auf wiedersehen
+das boot
+der spiegel
+die zeit
+alternative fur deutschland
+drang nach osten
+hakuna matata
+thich nhat hanh
+ho chi minh
+viet cong
+tet offensive
+feng shui
+tai chi
+yin yang
+yin and yang
+kung fu
+dim sum
+kung pao
+tao te ching
+falun gong
+xi jinping
+mao zedong
+sun tzu
+hong kong
+kim jong un
+kim jong il
+bon odori
+hara kiri
+harakiri
+jiu jitsu
+shinzo abe
+oda nobunaga
+taekwondo
+omae wa mou shindeiru
+ora ora ora
+muda muda muda
+gangnam style
+mazel tov
+bar mitzvah
+bat mitzvah
+am yisrael chai
+shabbat shalom
+hava nagila
+rosh hashanah
+yom kippur
+ad hoc
+ad hominem
+ad hominems
+ad infinitum
+ad libitum
+ad nauseam
+ad populum
+ad verecundiam
+ad ignorantiam
+ad absurdum
+ad baculum
+ad misericordiam
+ad valorem
+a priori
+a posteriori
+a fortiori
+ab initio
+actus reus
+mens rea
+alma mater
+alter ego
+amicus curiae
+amor fati
+anno domini
+annus horribilis
+annus mirabilis
+ante bellum
+argumentum ad populum
+argumentum ad hominem
+argumentum ex silentio
+bona fide
+bona fides
+carpe diem
+casus belli
+caveat emptor
+circa
+cogito
+cui bono
+cum laude
+magna cum laude
+summa cum laude
+curriculum vitae
+de facto
+de jure
+de novo
+dei gratia
+deo volente
+deus ex machina
+deus vult
+dramatis personae
+dura lex sed lex
+e pluribus unum
+ecce homo
+ergo
+erga omnes
+et al
+et cetera
+et tu brute
+et tu
+ex ante
+ex post
+ex post facto
+ex cathedra
+ex nihilo
+ex officio
+ex parte
+ex gratia
+fiat lux
+flagrante delicto
+in flagrante delicto
+habeas corpus
+homo sapiens
+homo erectus
+homo economicus
+homo homini lupus
+honoris causa
+horror vacui
+humani generis
+ignoratio elenchi
+imago dei
+in absentia
+in camera
+in extremis
+in loco parentis
+in medias res
+in memoriam
+in re
+in situ
+in toto
+in utero
+in vino veritas
+in vitro
+in vivo
+inter alia
+ipso facto
+ipse dixit
+jus ad bellum
+jus in bello
+jus cogens
+jus soli
+jus sanguinis
+lingua franca
+locus standi
+magna carta
+magnum opus
+mea culpa
+mea maxima culpa
+memento mori
+modus operandi
+modus ponens
+modus tollens
+modus vivendi
+ne plus ultra
+nolo contendere
+non compos mentis
+non sequitur
+nota bene
+novus ordo seclorum
+numerus clausus
+obiter dictum
+opus dei
+pater familias
+pax romana
+pax americana
+per annum
+per capita
+per diem
+per se
+persona non grata
+post hoc
+post hoc ergo propter hoc
+cum hoc ergo propter hoc
+post mortem
+prima facie
+primus inter pares
+pro bono
+pro forma
+pro rata
+pro tempore
+quid pro quo
+quis custodiet ipsos custodes
+quo vadis
+quod erat demonstrandum
+ratio decidendi
+reductio ad absurdum
+reductio ad hitlerum
+requiescat in pace
+res ipsa loquitur
+res judicata
+res publica
+semper fidelis
+semper fi
+senatus populusque romanus
+sic semper tyrannis
+sic transit gloria mundi
+si vis pacem para bellum
+sine die
+sine qua non
+stare decisis
+status quo
+status quo ante
+stricto sensu
+sub judice
+sub rosa
+sui generis
+tabula rasa
+terra firma
+terra incognita
+terra nullius
+tu quoque
+ultra vires
+urbi et orbi
+ubi jus ibi remedium
+vade mecum
+veni vidi vici
+versus
+vice versa
+vox populi
+vox dei
+vox populi vox dei
+petitio principii
+onus probandi
+nemo judex in causa sua
+audi alteram partem
+pacta sunt servanda
+ei incumbit probatio qui dicit
+falsus in uno falsus in omnibus
+sapere aude
+gott mit uns
+gott ist tot
+slava ukraini
+heroiam slava
+za rodinu
+da svidanya
+do svidaniya
+na zdorovie
+na zdrowie
+perestroika
+free palestine
+am israel chai
+allons y
+allons enfants
+bismillah ir rahman ir rahim
+tawheed
+la la
+la la la
+na na
+na na na
+da da
+ta da
+ta ta
+de la
+van der
+von der
+de los
+de las
+del rey
+el salvador
+bin laden
+al qaeda
+al jazeera
+al aqsa
+ibn sina
+ibn rushd
+ibn khaldun
+mein fuhrer
+ta nehisi
+san diego
+san antonio
+santa claus
+santa cruz
+sri lanka
+tel aviv
+abu dhabi
+kuala lumpur
+ku klux klan
+da vinci
+de gaulle
+de beauvoir
+van gogh
+simone de beauvoir
+don quixote
+sri aurobindo
+dum de dum
+dum dum
+ene mene
+eeny meeny miny moe
+la la land
+que pasa
+no bueno
+bon jour
