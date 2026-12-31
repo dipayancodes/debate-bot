@@ -96,8 +96,9 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - **Debate Coaching & Engagement:** `/debate-tools` commands, `/changemymind`, `/devilsadvocate`, `/hottake`, `/fallacy daily`, `/trivia`, `/glossary`, `/resources`, `/formats`, `/practice`, `/matchmaking`, `/tournament`, `/setup`, and `/settings`.
 - Personal voice rooms include remembered owner settings, a private control panel, and room-only moderation actions.
 
-### 🧰 Utilities (`/help`, `/ping`, `/serverinfo`, `/userinfo`, `/announce`, `/diagnostics`, `/fetch`, `/sync`)
+### 🧰 Utilities (`/help`, `/ping`, `/uptime`, `/serverinfo`, `/userinfo`, `/announce`, `/diagnostics`, `/fetch`, `/sync`)
 - Nine-tab `/help` Center covering every command group, refreshable `/ping`, inspectable `/serverinfo` and `/userinfo`, Modal-powered `/announce` with a persistent **Acknowledge 👍** counter button, and `/sync` for admins.
+- `/uptime` — Administrator-only. Shows privately how long the bot has been running and when it last restarted, so you can tell whether an update is live.
 - `/diagnostics` — Administrator health check that verifies every configured channel and role ID resolves in the guild, that the `Muted` and progression roles sit below the bot, that all required bot permissions are granted, and that Groq is reachable. Reports problems, warnings, and healthy checks separately.
 - `/fetch` — Administrator-only export. Posts a `.json` file in the channel it is run in, listing every role with its permissions and every category, text, voice, stage, forum and announcement channel with its settings and per-role permissions, plus open threads, emojis, stickers and sounds. Discord hides channels a bot cannot view, so give the bot View Channel everywhere (or Administrator) for a complete file; anything hidden is reported rather than skipped.
 

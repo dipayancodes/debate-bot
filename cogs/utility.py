@@ -15,7 +15,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.cards import CardView
-from utils.embeds import Colors, make_embed
+from utils.embeds import Colors, discord_ts, make_embed
 from utils.member_cards import profile_card, server_info_card, user_info_card
 from utils.progression import PROGRESSION_RANKS, progression_role
 from utils.role_mutes import find_muted_category, get_muted_role
@@ -100,6 +100,7 @@ HELP_SECTIONS: dict[str, tuple[str, str, str, list[tuple[str, str]]]] = {
         ("/serverinfo · /userinfo", "Inspect the server or a member."),
         ("/announce", "Publish an announcement with an Acknowledge counter."),
         ("/settings · /setup", "Personal DM reminders, and feature toggles."),
+        ("/uptime", "How long the bot has been running since its last restart (admin)."),
         ("/diagnostics", "Admin health check: config, channels, roles, permissions."),
         ("/fetch", "Export every role, channel and permission as a JSON file (admin)."),
         ("/sync", "Re-sync slash commands (admin)."),
@@ -192,6 +193,16 @@ class _HelpSectionButton(discord.ui.Button):
 def _websocket_time(bot: DebateBot) -> str:
     """How fast Discord answers. Unknown until it has answered once after a start."""
     return f"{round(bot.latency * 1000)} ms" if math.isfinite(bot.latency) else "not measured yet"
+
+
+def running_for(seconds: float) -> str:
+    """3 days 4 hours, 12 minutes 5 seconds, 8 seconds: the two largest units."""
+    left, parts = max(0, int(seconds)), []
+    for size, unit in ((86400, "day"), (3600, "hour"), (60, "minute"), (1, "second")):
+        amount, left = divmod(left, size)
+        if amount:
+            parts.append(f"{amount} {unit}{'' if amount == 1 else 's'}")
+    return " ".join(parts[:2]) or "0 seconds"
 
 
 class PingView(discord.ui.View):
@@ -441,6 +452,18 @@ class UtilityCog(commands.Cog):
             color=Colors.SUCCESS,
         )
         await interaction.response.send_message(embed=embed, view=PingView(self.bot))
+
+    @app_commands.command(name="uptime", description="Admin: how long the bot has been running since its last restart")
+    @app_commands.default_permissions(administrator=True)  # Hides it from everyone else.
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def uptime_cmd(self, interaction: discord.Interaction) -> None:
+        started = self.bot.started_at
+        await interaction.response.send_message(
+            f"⏱️ The bot has been running for **{running_for(time.time() - started)}**.\n"
+            f"Last restart: {discord_ts(started, 'F')}",
+            ephemeral=True,
+        )
 
     @app_commands.command(name="serverinfo", description="Display server info with inspection buttons")
     @app_commands.guild_only()
