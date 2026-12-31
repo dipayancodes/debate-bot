@@ -444,6 +444,408 @@ how do i get better at debating
 can you explain the rules of evidence
 """.strip().splitlines()
 
+# Words of the server that a debate uses for something else, and other people's
+# microphones, voices and bans.
+SAME_WORDS_OTHER_MEANING = """
+the mic is broken again lol
+my mic is broken
+mic not working
+my mic is not working
+fix your mic
+your mic is so bad
+discord is broken
+discord not loading for me
+discord is lagging
+my voice is gone
+i lost my voice
+my voice is broken today
+your points are wrong
+those points are wrong
+both points are wrong
+all your points are missing something
+your points dont work
+the points still dont work
+your points are not showing anything
+no points lost
+you lost points there
+you are missing the points
+points are missing here
+the judge is wrong
+the judges are wrong
+the judge got it wrong
+the rules are broken
+the rules are wrong
+rules are missing
+he broke the rules
+the vote is wrong
+the poll is wrong
+that poll is broken
+the ranking is wrong
+those rankings are wrong
+the levels are wrong
+level up
+the category is wrong
+wrong category
+wrong channel
+wrong channel sorry
+sorry wrong channel
+wrong server lol
+wrong thread
+oops wrong chat
+wrong vc
+the voice is missing
+voices are missing in this debate
+what is the issue
+what's wrong
+the problem is not the server
+the issue is the rank
+he has a permission issue
+no permission needed
+permission is not needed
+you dont have permission
+they dont have permission
+i dont have permission from my mom
+rank and file
+the threads are gone
+the thread is dead
+this channel is dead
+the server is dead
+server is dead
+this server is dead lol
+this vc is dead
+vc is dead
+general is dead
+the chat is dead
+bot is dead lol
+bots are not people
+bots dont have feelings
+the bot is wrong
+that bot is wrong
+the bot got it wrong
+bots are the problem
+the menu is wrong
+no roles for women
+gender roles are broken
+gender roles are wrong
+the roles are not equal
+roles are not the problem
+role models are missing
+i lost
+we lost
+who lost
+i lost the debate
+i lost the match
+i lost my partner
+the match is stuck
+my partner is missing
+my opponent left
+my opponent is missing
+my opponent disappeared
+where is my opponent
+where is the judge
+help
+help me
+help me out here
+can you help me
+can someone help me understand
+help me with my argument
+help me prepare for a debate
+someone help him lol
+that's not helping
+i need help with homework
+i need help with my essay
+i need help with math
+i need help in life
+i need help with my argument about guns
+need help finding sources
+can anyone help me find a source
+i need a new mic
+can i ask something
+can i ask a question
+i have a question
+i have a question for you
+any questions
+new here in this topic
+i am new to politics
+i'm new to philosophy
+new topic
+new round
+start
+let's start
+how do i start my speech
+how do we begin the speech
+how did you get that
+what are the rules for this debate
+those rules are unfair
+the rules of logic
+what is the topic today
+who is the judge
+is there a debate today
+any debate tonight
+where are you from
+how do i win this argument
+how does the government work
+how does capitalism work
+how does this work
+his report is missing
+report card
+reports are wrong
+that report is broken
+i reported it
+i already reported it
+did you report it
+i reported him already
+he got reported
+he was banned from twitter
+i got banned from reddit
+i was banned on twitter
+i got kicked out of class
+i was warned by my mom
+i got a warning from my boss
+unban him
+free my boy unban him
+mute him
+someone mute him please
+mute yourself
+unmute yourself
+you are muted
+youre muted
+you are on mute
+ur muted bro
+can you unmute
+please unmute
+unmute please
+are you muted
+why are you muted
+why is he muted
+why was he banned
+your points are weak
+my points are stronger than yours
+my points still stand
+my points are not wrong
+so my points are wrong?
+my point is not wrong
+you never address my points
+you didnt address any of my points
+none of my points were addressed
+i lost my point
+i lost my train of thought
+i have three points
+can i make a point
+can i make two points here
+let me make my points first
+my name is alex
+my name is not important
+my message is clear
+my message is simple
+the message is not getting through
+my level of english is not good
+my english level is b1
+my level is not that high
+i am on another level
+that is next level
+at a national level
+at some level you are right
+sea levels are rising and we cant stop it
+the issue is not the issue here
+no issue
+no problem
+what is your problem
+whats the problem with that
+i have an issue with that argument
+i have a problem with your first point
+the problem with the un is that it has no power
+there is an error in your logic
+you made an error
+thats an error on your part
+can you verify that
+verify your claims
+verify your sources
+is that verified
+that has been verified by scientists
+is that a verified account
+unverified claims
+can anyone verify this
+how do we verify that this is true
+fox is not a news channel
+which channel did you see that on
+what channel was it on
+the channel is owned by murdoch
+the english channel is cold
+the suez channel is stuck
+his youtube channel got banned
+i have a youtube channel
+subscribe to my channel
+check my channel
+my channel is not monetized
+i cant find my ticket for the concert
+i got a speeding ticket
+my ticket was expensive
+i bought tickets for the game
+the ticket price is too high
+plane tickets are expensive now
+trump is on the ticket
+who is on the ticket
+i play this role in a movie
+my role as a father is important
+what is the role of the state
+what role does religion play
+whats the role of the un
+the role of women has changed
+the roles have reversed
+his role is not clear
+my role is to ask questions
+i cant find a role for religion in politics
+rank these arguments
+how would you rank these presidents
+i rank him second
+my rank in the army was sergeant
+command economy
+the ten commands
+at your command
+who gave the command
+you cant command respect
+you sound like a bot
+you are a bot
+are you a bot
+is this a bot
+is this guy a bot
+that guy is a bot
+im not a bot
+i am not a bot lol
+i think he is a bot
+twitter is full of bots
+russian bots are everywhere
+i am talking to a bot
+stop talking like a bot
+we have permission from the government
+you need permission to build here
+i dont need your permission
+i never gave permission
+who gave you permission
+did he get permission
+hands down the best
+hands up dont shoot
+on the other hand i cant see why
+i cant find any source for that
+i cant see how that helps
+i cant hear anything
+i cant talk right now
+i cant speak now im at work
+i cant join tonight
+i cant join the debate tonight
+i cant come on stage today
+i cant open that link
+i cant open the article its paywalled
+i cant access that site from my country
+the link does not work
+that link is broken
+your link is not working
+the site is down
+communism does not work
+sanctions dont work
+prisons do not work
+the war on drugs is not working
+this argument does not work
+that analogy is broken
+the system isnt working for poor people
+democracy is broken
+the constitution is stuck in the past
+i am stuck at home
+i got banned from tiktok lol
+i was banned from my school library
+i was kicked out of the group
+i got a warning at work
+he got a warning from the teacher
+guns should be banned
+abortion is banned in texas
+books were removed from libraries
+they removed the statue
+they removed his post on facebook
+my post got removed on reddit
+who removed the statue
+warning graphic content
+trigger warning
+spoiler warning
+mute button exists for a reason
+i will mute you
+i muted him
+block and mute
+mods are asleep
+the mods are great here
+i love the mods
+good mods
+shoutout to the mods
+thanks to the admins
+the owner of the company resigned
+twitter staff were fired
+the staff at my hospital are on strike
+hospital staff need better pay
+we need more staff in hospitals
+teachers and support staff deserve more
+the admin of trump
+trumps admin is a mess
+biden admin failed
+the team lost
+we need help from the government
+ukraine needs help from the us
+refugees need help
+poor people need help
+foreign aid does not help
+that helps a lot
+this really helped me
+can you help him with his argument
+i need help understanding utilitarianism
+i need some help here with the argument
+support for the war is falling
+i support the death penalty
+who supports this
+you have my support
+new laws are needed
+im new to this topic
+i am new to this subject
+its a new start
+where do we start
+where should we start with this topic
+where do i even start with this
+how do we start a revolution
+how do i change my mind
+how can i change my view on this
+how to join the eu
+how can ukraine join nato
+how do countries join the eu
+how do people become judges
+how do judges get chosen in the us
+how do you become a judge
+how do i become a lawyer
+how do i become a better debater
+how can i become a better debater
+how do debates work in parliament
+how does the voting work in the us
+how does the electoral college work
+what are the rules of engagement
+what are the rules in islam about this
+what is this debate about
+what are we debating
+what are we talking about
+what is going on here
+what happened here
+what happened in this chat
+what are you guys doing
+what are you guys talking about
+who made this rule
+rules are rules
+i dont understand the rules of cricket
+i dont understand your point
+i dont understand this argument
+i dont get it
+i have no idea what you mean
+im so confused by your logic
+im lost
+im confused
+i am confused about your position
+""".strip().splitlines()
+
 
 @pytest.mark.parametrize("wanted,text", [
     *((Wanted.REPORT, text) for text in REPORT),
@@ -455,7 +857,7 @@ def test_a_question_about_the_server_is_understood(wanted: Wanted, text: str) ->
     assert found is not None and found.sure and found.wanted is wanted, (text, found)
 
 
-@pytest.mark.parametrize("text", SOMETHING_ELSE)
+@pytest.mark.parametrize("text", [*SOMETHING_ELSE, *SAME_WORDS_OTHER_MEANING])
 def test_a_debate_is_not_interrupted(text: str) -> None:
     found = asked_for(text)
     assert found is None or not found.sure, (text, found)
