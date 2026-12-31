@@ -14,6 +14,7 @@ import math
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, Iterable
 
 from utils.news_sources import KNOWN_OUTLETS, is_paywalled, outlet_key, source_tier
@@ -56,13 +57,14 @@ january february march april june july august september october november decembe
 
 def words_of(text: str) -> list[str]:
     """The telling words of a text, cut down so that "strikes" meets "strike"."""
-    found = []
-    for word in _WORD.findall(text.casefold()):
-        word = re.sub(r"['’]s?$|['’]", "", word)
-        if len(word) < 2 or word in _COMMON:
-            continue
-        found.append(_stem(_SAME_WORD.get(word, word)))
-    return found
+    return [telling for word in _WORD.findall(text.casefold()) if (telling := _telling(word))]
+
+
+@lru_cache(maxsize=20_000)
+def _telling(word: str) -> str:
+    """The form a word is compared in, or nothing if it says nothing about the subject."""
+    word = re.sub(r"['’]s?$|['’]", "", word)
+    return "" if len(word) < 2 or word in _COMMON else _stem(_SAME_WORD.get(word, word))
 
 
 def _stem(word: str) -> str:
@@ -194,40 +196,54 @@ def group_events(
 
 
 class _Board:
-    """All events so far, and which words lead to which of them."""
+    """All events so far, and how much each word weighs in which of them.
+
+    Every text is compared with every event it shares a telling word with, which
+    for a day's news is more than half a million comparisons. The board is laid
+    out by word, so that one comparison only touches the words both sides have.
+    """
 
     def __init__(self, weights: _Weights) -> None:
         self.weights = weights
         self.events: list[Event] = []
-        self._index: dict[str, set[int]] = defaultdict(set)
+        self._lengths: list[float] = []
+        self._index: dict[str, dict[int, float]] = defaultdict(dict)  # word -> event number -> weight
 
     def best_match(self, vector: dict[str, float], enough: float, skip: int = -1) -> int | None:
-        candidates = {
-            number for word in vector if self.weights.is_telling(word) for number in self._index.get(word, ())
-        }
-        best, best_score = None, enough
-        for number in candidates - {skip}:
-            words = self.events[number].words
-            score = sum(value * words.get(word, 0.0) for word, value in vector.items()) / _length(words)
-            if score >= best_score:
-                best, best_score = number, score
-        return best
+        scores: dict[int, float] = {}
+        frequent: list[tuple[float, dict[int, float]]] = []
+        for word, value in vector.items():
+            found = self._index.get(word)
+            if not found:
+                continue
+            if not self.weights.is_telling(word):
+                frequent.append((value, found))
+                continue
+            for number, weight in found.items():
+                scores[number] = scores.get(number, 0.0) + value * weight
+        # A frequent word brings no new candidates, but it does count for those there are.
+        for value, found in frequent:
+            for number in scores.keys() & found.keys():
+                scores[number] += value * found[number]
+        scores.pop(skip, None)
+        score, best = max(((score / self._lengths[number], number) for number, score in scores.items()), default=(0.0, -1))
+        return best if score >= enough else None
 
     def add(self, number: int | None, vectors: list[dict[str, float]]) -> Event:
         if number is None:
             self.events.append(Event())
+            self._lengths.append(1.0)
             number = len(self.events) - 1
         event = self.events[number]
         for vector in vectors:
             for word, value in vector.items():
-                event.words[word] = event.words.get(word, 0.0) + value
-                self._index[word].add(number)
+                event.words[word] = self._index[word][number] = event.words.get(word, 0.0) + value
+        self._lengths[number] = _length(event.words)
         return event
 
     def join_halves(self, enough: float) -> None:
         for number in sorted(range(len(self.events)), key=lambda n: self.events[n].size):
-            event = self.events[number]
-            length = _length(event.words)
+            event, length = self.events[number], self._lengths[number]
             other = self.best_match({word: value / length for word, value in event.words.items()}, enough, number)
             if other is None:
                 continue
@@ -236,7 +252,7 @@ class _Board:
             into.headlines.extend(event.headlines)
             into.outlets.update(event.outlets)
             for word in event.words:
-                self._index[word].discard(number)
+                del self._index[word][number]
             self.events[number] = Event()
 
 

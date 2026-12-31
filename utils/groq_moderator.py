@@ -24,6 +24,7 @@ from groq import (
 )
 
 from config import Config
+from utils.ai_answers import read_json, think_less
 
 log = logging.getLogger("debate_bot.ai_mod")
 
@@ -272,29 +273,6 @@ class TTLCache:
             self._store.popitem(last=False)
 
 
-
-
-def _safe_json_loads(raw: str) -> dict[str, Any]:
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if len(lines) >= 3:
-            text = "\n".join(lines[1:-1]).strip()
-    try:
-        data = json.loads(text)
-        return data if isinstance(data, dict) else {}
-    except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end > start:
-            try:
-                data = json.loads(text[start : end + 1])
-                return data if isinstance(data, dict) else {}
-            except json.JSONDecodeError:
-                return {}
-        return {}
-
-
 # Categories serious enough to act on even when nobody in the server is addressed.
 TARGETLESS_ACTIONABLE = frozenset({"minor_safety", "doxxing", "csam", "child_safety"})
 
@@ -310,7 +288,7 @@ def parse_moderation_decision(
     only_direct_threats: bool = True,
 ) -> ModerationDecision:
     """Parse and calibrate structured JSON returned by Groq into a ModerationDecision."""
-    data = _safe_json_loads(raw_json)
+    data = read_json(raw_json)
     if not data:
         return ModerationDecision(
             action="escalate",
@@ -507,8 +485,14 @@ class GroqModerator:
         model: str,
         messages: list[dict[str, Any]],
         max_tokens: int = 1400,
+        as_json: bool = True,
     ) -> tuple[str, str]:
-        """Execute a Groq chat completion with exponential backoff and rate-limit handling."""
+        """Execute a Groq chat completion with exponential backoff and rate-limit handling.
+
+        ``max_tokens`` has to hold the model's thinking as well. If that left no
+        room for an answer, the second try gets twice as much, asks for less
+        thinking, and does without JSON mode.
+        """
         if self._client is None:
             raise RuntimeError("Groq client is not started.")
 
@@ -525,20 +509,25 @@ class GroqModerator:
                 await asyncio.sleep(min(5.0, self._rate_limit_until - now))
 
             for candidate_model in models_to_try:
-                use_json_format = True
+                other_way = False  # more room, less thinking, no JSON mode
                 for attempt in range(2):
+                    kwargs: dict[str, Any] = {
+                        "model": candidate_model,
+                        "messages": messages,
+                        "temperature": 0.1,
+                        "max_tokens": max_tokens * 2 if other_way else max_tokens,
+                    }
+                    if other_way:
+                        kwargs.update(think_less(candidate_model))
+                    elif as_json:
+                        kwargs["response_format"] = {"type": "json_object"}
                     try:
-                        kwargs: dict[str, Any] = {
-                            "model": candidate_model,
-                            "messages": messages,
-                            "temperature": 0.1,
-                            "max_tokens": max_tokens,
-                        }
-                        if use_json_format:
-                            kwargs["response_format"] = {"type": "json_object"}
                         resp = await self._client.chat.completions.create(**kwargs)
-                        content = resp.choices[0].message.content or "{}"
-                        return content, candidate_model
+                        if content := resp.choices[0].message.content:
+                            return content, candidate_model
+                        last_exc = ValueError("the model gave no answer")
+                        other_way = True
+                        self.stats["retries"] += 1
                     except RateLimitError as exc:
                         last_exc = exc
                         self.stats["retries"] += 1
@@ -552,9 +541,8 @@ class GroqModerator:
                         await asyncio.sleep(1.0 * (2**attempt) + random.uniform(0.1, 0.4))
                     except APIStatusError as exc:
                         last_exc = exc
-                        if exc.status_code == 400 and use_json_format:
-                            # Retry once without strict json_object validation if reasoning clipped
-                            use_json_format = False
+                        if exc.status_code == 400 and not other_way:
+                            other_way = True
                             self.stats["retries"] += 1
                             continue
                         if exc.status_code >= 500:
@@ -699,7 +687,8 @@ class GroqModerator:
                     {"role": "system", "content": "Write concise, respectful moderation notices for community members."},
                     {"role": "user", "content": prompt},
                 ],
-                max_tokens=180,
+                max_tokens=700,
+                as_json=False,
             )
         except Exception as exc:
             self.stats["failures"] += 1
@@ -742,9 +731,9 @@ class GroqModerator:
                         + "\n</UNTRUSTED_DISCORD_DATA>",
                     },
                 ],
-                max_tokens=max(300, min(1800, 90 * len(messages))),
+                max_tokens=max(800, min(2400, 400 + 90 * len(messages))),
             )
-            rows = _safe_json_loads(raw).get("results")
+            rows = read_json(raw).get("results")
             if not isinstance(rows, list):
                 raise ValueError("Malformed debate classification response.")
             classified = {
@@ -778,9 +767,9 @@ class GroqModerator:
                     {"role": "system", "content": system},
                     {"role": "user", "content": f"<UNTRUSTED_DISCORD_DATA>\n{name[:100]}\n</UNTRUSTED_DISCORD_DATA>"},
                 ],
-                max_tokens=180,
+                max_tokens=700,
             )
-            data = _safe_json_loads(raw)
+            data = read_json(raw)
             if not isinstance(data.get("approved"), bool):
                 raise ValueError("Malformed room-name review response.")
             return data["approved"], str(data.get("reason", "That room name is not allowed."))[:180]
@@ -807,9 +796,9 @@ class GroqModerator:
                     {"role": "system", "content": system},
                     {"role": "user", "content": f"<UNTRUSTED_DISCORD_DATA>\n{name[:100]}\n</UNTRUSTED_DISCORD_DATA>"},
                 ],
-                max_tokens=180,
+                max_tokens=700,
             )
-            data = _safe_json_loads(raw)
+            data = read_json(raw)
             if not isinstance(data.get("approved"), bool):
                 raise ValueError("Malformed nickname review response.")
             return data["approved"], str(data.get("reason", "Name violates the community rules."))[:180]
@@ -851,9 +840,9 @@ class GroqModerator:
                     {"role": "system", "content": PROMOTION_SYSTEM_PROMPT},
                     {"role": "user", "content": user_prompt},
                 ],
-                max_tokens=700,
+                max_tokens=1200,
             )
-            data = _safe_json_loads(raw_json)
+            data = read_json(raw_json)
             verdict = str(data.get("verdict", "unclear")).strip().lower()
             if verdict not in ("promote", "allow", "unclear"):
                 verdict = "unclear"
@@ -888,9 +877,9 @@ class GroqModerator:
                     {"role": "system", "content": LANGUAGE_SYSTEM_PROMPT},
                     {"role": "user", "content": user_prompt},
                 ],
-                max_tokens=450,
+                max_tokens=800,
             )
-            data = _safe_json_loads(raw_json)
+            data = read_json(raw_json)
             if not data:
                 return {"is_english": True, "detected_language": "Unknown", "confidence": 0.0, "reason": "Malformed JSON."}
             return {
@@ -916,13 +905,13 @@ class GroqModerator:
                     {"role": "system", "content": SIGNPOST_SYSTEM_PROMPT},
                     {"role": "user", "content": f"<UNTRUSTED_DISCORD_DATA>\n{text[:400]}\n</UNTRUSTED_DISCORD_DATA>"},
                 ],
-                max_tokens=300,
+                max_tokens=700,
             )
         except Exception as exc:
             self.stats["failures"] += 1
             log.warning("Could not ask what a message is looking for: %s", exc)
             return "none"
-        wanted = str((_safe_json_loads(raw) or {}).get("wanted", "none")).strip().casefold()
+        wanted = str(read_json(raw).get("wanted", "none")).strip().casefold()
         return wanted if wanted in ("report", "help", "guide") else "none"
 
 

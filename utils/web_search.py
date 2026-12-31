@@ -130,7 +130,10 @@ def _clean_text(raw: str | None) -> str:
 
 
 def _normalise_url(url: str) -> str:
-    """Unwrap DuckDuckGo redirect links and drop tracking parameters."""
+    """Unwrap DuckDuckGo redirect links and drop tracking parameters.
+
+    An address that is not one, such as "http://[link]", comes back empty.
+    """
     if not url:
         return ""
     # href attributes arrive HTML-escaped ("a=1&amp;b=2"); without unescaping,
@@ -140,12 +143,14 @@ def _normalise_url(url: str) -> str:
     url = html_mod.unescape(url.strip())
     if url.startswith("//"):
         url = "https:" + url
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.netloc.endswith("duckduckgo.com") and parsed.path.startswith("/l/"):
-        target = urllib.parse.parse_qs(parsed.query).get("uddg", [""])[0]
-        if target:
-            url = target
-            parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.netloc.endswith("duckduckgo.com") and parsed.path.startswith("/l/"):
+            target = urllib.parse.parse_qs(parsed.query).get("uddg", [""])[0]
+            if target:
+                parsed = urllib.parse.urlsplit(target)
+    except ValueError:
+        return ""
     if parsed.query:
         kept = [
             (k, v)

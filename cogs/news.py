@@ -328,7 +328,7 @@ class NewsCog(commands.Cog):
                           if not looks_posted(event.lead().title, posted)]
                 return file_events(events, max_age_hours=max_age_hours)
 
-            # Some thousand stories take a second or two, in which the bot must stay responsive.
+            # Some thousand stories take a while on a small host, in which the bot must stay responsive.
             filed = await asyncio.to_thread(sort_out)
             log.info("News filed: %s", ", ".join(f"{key} {len(found)}" for key, found in filed.items()) or "none")
 
@@ -672,8 +672,7 @@ def sources_report(news: News) -> str:
     """Which outlets answered, and which feeds did not."""
     working = [feed for feed in news.feeds if not feed.problem]
     broken = [feed for feed in news.feeds if feed.problem]
-    outlets = {feed.outlet for feed in working}
-    silent = sorted({feed.outlet for feed in broken} - outlets)
+    outlets, silent = {feed.outlet for feed in working}, news.silent()
     spread = region_counts([story.url for story in news.stories])
     lines = [
         f"**{len(outlets)} outlets answered**, through {len(working)} of {len(news.feeds)} feeds, "

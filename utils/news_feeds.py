@@ -20,9 +20,14 @@ import asyncio
 import logging
 import re
 import ssl
+import time
+from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
+from typing import Any, TypeVar
 from xml.etree import ElementTree
 
 import aiohttp
@@ -38,10 +43,13 @@ from utils.web_search import (
 )
 
 log = logging.getLogger(__name__)
+_Found = TypeVar("_Found")
 
-_REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=20)
 SUMMARY_LIMIT = 600
 BODY_LIMIT = 1800
+# Some feeds hold whole articles. This many characters of them are enough for
+# the part that is kept, and cleaning up all of it takes a small host long.
+_CODE_LIMIT = 20_000
 
 
 @dataclass(slots=True)
@@ -469,6 +477,14 @@ _NOT_NEWS_LINK = re.compile(
 )
 
 
+def _plain(code: str) -> str:
+    """The words of a summary or an article, without the "read more" at its end."""
+    if len(code) > _CODE_LIMIT:
+        code = code[:_CODE_LIMIT].rpartition("<")[0] or code[:_CODE_LIMIT]
+    text = _clean_text(code)
+    return text[:-400] + _FILLER.sub("", text[-400:])
+
+
 def is_news(title: str, url: str) -> bool:
     """Whether an entry is a news story, and not a video, a quiz or somebody's opinion."""
     return not _NOT_NEWS_TITLE.search(title) and not _NOT_NEWS_LINK.search(url)
@@ -567,8 +583,8 @@ def parse_feed(xml_text: str, *, default_source: str = "", limit: int = 25,
 
         summary = body = ""
         if not strip_suffix:
-            summary = _FILLER.sub("", _clean_text(text("description", "summary")))
-            body = _FILLER.sub("", _clean_text(text("encoded", "content")))
+            summary = _plain(text("description", "summary"))
+            body = _plain(text("encoded", "content"))
             if len(summary) < 40:
                 summary = _first_sentences(body, SUMMARY_LIMIT)
         stories.append(NewsStory(
@@ -678,6 +694,12 @@ def _text_of(story: NewsStory) -> tuple[set[str], set[str], str]:
     )
 
 
+@lru_cache(maxsize=64)
+def _terms(terms: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ...]]:
+    """A topic's single words, and its phrases of several words."""
+    return frozenset(term for term in terms if " " not in term), tuple(term for term in terms if " " in term)
+
+
 def score_topic(story: NewsStory, spec: TopicSpec,
                 text: tuple[set[str], set[str], str] | None = None) -> int:
     """How strongly a story belongs to one topic.
@@ -689,19 +711,15 @@ def score_topic(story: NewsStory, spec: TopicSpec,
     its summary happens to contain.
     """
     title_words, all_words, blob = text or _text_of(story)
-    for term in spec.exclude:
-        if (" " in term and term in blob) or (term in all_words):
-            return 0
+    words, phrases = _terms(spec.exclude)
+    if not words.isdisjoint(all_words) or any(phrase in blob for phrase in phrases):
+        return 0
 
-    score = 0
-    for term in spec.include:
-        if " " in term:
-            if term in blob:
-                score += 3 if term in story.title.casefold() else 1
-        elif term in title_words:
-            score += 3
-        elif term in all_words:
-            score += 1
+    words, phrases = _terms(spec.include)
+    score = 2 * len(words & title_words) + len(words & all_words)  # a headline's words are in both
+    for phrase in phrases:
+        if phrase in blob:
+            score += 3 if phrase in story.title.casefold() else 1
     if story.hint == spec.key:
         score += _HINT_WORTH.get(spec.key, 3)
     return score
@@ -808,6 +826,14 @@ class News:
     feeds: list[FeedCheck]
     google_pages: int = 0  # how many of the Google News pages answered
 
+    def silent(self) -> dict[str, str]:
+        """The outlets without a single working feed, and why."""
+        heard = {feed.outlet for feed in self.feeds if not feed.problem}
+        return {
+            feed.outlet: feed.problem
+            for feed in sorted(self.feeds, key=lambda feed: feed.outlet) if feed.problem and feed.outlet not in heard
+        }
+
 
 def news_session() -> aiohttp.ClientSession:
     """Many outlets at once, but never more than a few requests to one of them."""
@@ -815,47 +841,91 @@ def news_session() -> aiohttp.ClientSession:
     return aiohttp.ClientSession(connector=connector)
 
 
-async def _get(session: aiohttp.ClientSession, url: str,
-               params: dict[str, str] | None = None) -> tuple[str, str]:
-    """The text at an address, and what went wrong if there is none."""
-    try:
-        async with session.get(
-            url,
-            params=params,
-            headers={
-                "User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9",
-                "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.8",
-            },
-            timeout=_REQUEST_TIMEOUT,
-            allow_redirects=True,
-        ) as resp:
-            if resp.status != 200:
-                return "", f"HTTP {resp.status}"
-            return await resp.text(errors="ignore"), ""
-    except asyncio.TimeoutError:
-        return "", "no answer in time"
-    except (aiohttp.ClientError, UnicodeError, LookupError, ValueError) as exc:
-        return "", type(exc).__name__
+NO_ANSWER, NOTHING_IN_IT = "no answer in time", "no stories in it"
+# How many pages are read at once. With many more, a small host falls behind,
+# and then even a site that answers quickly looks as if it did not.
+AT_ONCE = 16
+# This many seconds after the start, no further page is asked for.
+READ_SECONDS = 240
 
 
-async def _read_feed(session: aiohttp.ClientSession, url: str, hint: str) -> tuple[FeedCheck, list[NewsStory]]:
-    check = FeedCheck(feed_outlet(url), url)
-    xml_text, check.problem = await _get(session, url)
-    if not xml_text:
-        return check, []
-    stories = await asyncio.to_thread(parse_feed, xml_text, default_source=check.outlet, limit=40, hint=hint)
-    stories = [story for story in filter_trusted(stories) if is_news(story.title, story.url)]
-    check.stories = len(stories)
-    if not stories:
-        check.problem = "no stories in it"
-    return check, stories
+class _Reader:
+    """Reads pages, a few at a time, and gives each of them its full time.
+
+    The session has a queue of its own, but there the waiting counts as part of
+    a request's time. With 231 feeds sent off together, the last ones ran out of
+    time before the site was even asked, mostly those of outlets with many feeds.
+    """
+
+    def __init__(self, session: aiohttp.ClientSession, until: float, *, per_site: int = 3, seconds: float = 20) -> None:
+        self._session = session
+        self._until = until
+        self._timeout = aiohttp.ClientTimeout(total=seconds)
+        self._turns = asyncio.Semaphore(AT_ONCE)
+        self._sites: defaultdict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(per_site))
+
+    async def read(self, url: str, parse: Callable[[str], list[_Found]],
+                   params: dict[str, str] | None = None) -> tuple[list[_Found], str]:
+        """What ``parse`` finds in a page, and what went wrong if that is nothing.
+
+        A page keeps its turn until it is worked through. So a slow host does
+        not go on loading pages while the ones it already has pile up.
+        """
+        async with self._sites[_domain(url)], self._turns:
+            if time.monotonic() > self._until:
+                return [], NO_ANSWER
+            text, problem = await self._text(url, params)
+            if problem:
+                return [], problem
+            try:
+                found = await asyncio.to_thread(parse, text)
+            except Exception:  # one odd page must not cost the whole digest
+                log.warning("Cannot read what %s sent", url, exc_info=True)
+                found = []
+            return found, "" if found else NOTHING_IN_IT
+
+    async def _text(self, url: str, params: dict[str, str] | None) -> tuple[str, str]:
+        try:
+            async with self._session.get(
+                url,
+                params=params,
+                headers={
+                    "User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9",
+                    "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.8",
+                },
+                timeout=self._timeout,
+                allow_redirects=True,
+            ) as resp:
+                if resp.status != 200:
+                    return "", f"HTTP {resp.status}"
+                return await resp.text(errors="ignore"), ""
+        except asyncio.TimeoutError:
+            return "", NO_ANSWER
+        except (aiohttp.ClientError, OSError, UnicodeError, LookupError, ValueError) as exc:
+            return "", type(exc).__name__
 
 
-async def _read_coverage(session: aiohttp.ClientSession, url: str, params: dict[str, str]) -> list[list[Headline]]:
-    xml_text, problem = await _get(session, url, params)
-    if problem:
-        log.info("Google News did not answer (%s)", problem)
-    return await asyncio.to_thread(parse_coverage, xml_text) if xml_text else []
+def _may_answer_later(problem: str) -> bool:
+    """Whether a second try makes sense. A site that turns the bot away (403)
+    or has no such page (404) will do the same again."""
+    refused = problem.startswith("HTTP 4") and problem not in ("HTTP 408", "HTTP 425", "HTTP 429")
+    return bool(problem) and problem != NOTHING_IN_IT and not refused
+
+
+async def _read_feed(reader: _Reader, url: str, hint: str) -> tuple[FeedCheck, list[NewsStory]]:
+    outlet = feed_outlet(url)
+
+    def news_in(text: str) -> list[NewsStory]:
+        stories = filter_trusted(parse_feed(text, default_source=outlet, limit=40, hint=hint))
+        return [story for story in stories if is_news(story.title, story.url)]
+
+    stories, problem = await reader.read(url, news_in)
+    return FeedCheck(outlet, url, len(stories), problem), stories
+
+
+async def _read_coverage(reader: _Reader, url: str, params: dict[str, str]) -> tuple[FeedCheck, list[list[Headline]]]:
+    groups, problem = await reader.read(url, parse_coverage, params)
+    return FeedCheck("Google News", url, len(groups), problem), groups
 
 
 async def read_news(session: aiohttp.ClientSession, *, max_age_hours: int = 24) -> News:
@@ -863,38 +933,50 @@ async def read_news(session: aiohttp.ClientSession, *, max_age_hours: int = 24) 
     def edition(country: str, language: str) -> dict[str, str]:
         return {"hl": language, "gl": country, "ceid": f"{country}:en"}
 
-    pages: list[tuple[str, dict[str, str]]] = [
-        (GOOGLE_NEWS_TOP, edition(*region)) for region in NEWS_REGIONS
-    ]
     sections = sorted({topic for spec in TOPICS for topic in spec.google_topics})
+    pages: list[tuple[str, dict[str, str]]] = [(GOOGLE_NEWS_TOP, edition(*region)) for region in NEWS_REGIONS]
     pages += [(f"{GOOGLE_NEWS_TOPIC}/{topic}", edition(*region)) for region in POOL_REGIONS for topic in sections]
     pages += [
         (GOOGLE_NEWS_RSS, {"q": f"when:{max_age_hours}h {spec.query}", **edition("US", "en-US")})
         for spec in TOPICS if not spec.google_topics
     ]
-    read = await asyncio.gather(*(
-        _read_feed(session, url, hint) for hint, urls in FEEDS.items() for url in urls
-    ))
-    coverage = await asyncio.gather(*(_read_coverage(session, url, params) for url, params in pages))
+    wanted: list[tuple[Any, str, Any]] = [
+        (_read_feed, url, hint) for hint, urls in FEEDS.items() for url in urls
+    ]
+    feed_count = len(wanted)
+    wanted += [(_read_coverage, url, params) for url, params in pages]
+
+    started = time.monotonic()
+    reader = _Reader(session, started + READ_SECONDS)
+    found = list(await asyncio.gather(*(read(reader, url, about) for read, url, about in wanted)))
+    late = [number for number, (check, _content) in enumerate(found) if _may_answer_later(check.problem)]
+    if late:
+        # The rush is over now. Whoever did not answer gets more time, and one request at a time.
+        reader = _Reader(session, started + READ_SECONDS, per_site=1, seconds=30)
+        again = await asyncio.gather(*(read(reader, url, about) for read, url, about in (wanted[n] for n in late)))
+        for number, answer in zip(late, again):
+            found[number] = answer
 
     seen: set[str] = set()
     stories: list[NewsStory] = []
-    for _check, found in read:
-        for story in found:
+    for _check, content in found[:feed_count]:
+        for story in content:
             if story.url not in seen:
                 seen.add(story.url)
                 stories.append(story)
     stories = filter_fresh(stories, max_age_hours=max_age_hours * SLOW_TOPIC_DAYS)
-    checks = [check for check, _found in read]
-    failed = [check for check in checks if check.problem]
+    coverage = [groups for _check, groups in found[feed_count:] if groups]
+    unread = next((f" ({check.problem})" for check, _groups in found[feed_count:] if check.problem), "")
+    news = News(stories, [group for page in coverage for group in page],
+                [check for check, _content in found[:feed_count]], len(coverage))
     log.info(
-        "Read %d of %d news feeds: %d stories from %d outlets%s",
-        len(checks) - len(failed), len(checks), len(stories), len({story.source for story in stories}),
-        f". Not answering: {', '.join(sorted({check.outlet for check in failed}))}" if failed else "",
+        "Read %d of %d news feeds and %d of %d Google News pages%s in %.0f seconds: %d stories from %d outlets%s",
+        sum(not check.problem for check in news.feeds), feed_count, len(coverage), len(pages), unread,
+        time.monotonic() - started, len(stories), len({story.source for story in stories}),
+        "".join(f"{', ' if n else '. Nothing from '}{outlet} ({problem})"
+                for n, (outlet, problem) in enumerate(news.silent().items())),
     )
-    return News(
-        stories, [group for page in coverage for group in page], checks, sum(1 for page in coverage if page)
-    )
+    return news
 
 
 def find_events(news: News, *, exclude_urls: set[str]) -> list[Event]:

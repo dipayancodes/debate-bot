@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from groq import AsyncGroq, BadRequestError, RateLimitError
 
+from utils.ai_answers import read_json, think_less
 from utils.web_search import run_search
 
 if TYPE_CHECKING:
@@ -232,6 +233,55 @@ async def close_ai_clients() -> None:
         await _close_ai_client_locked()
 
 
+# How often the digest asks again when the account's limit per minute is used
+# up, and the longest it waits each time. More means the limit of the day.
+_TRIES = 6
+_LONGEST_WAIT = 75.0
+
+
+async def _ask_for_json(
+    client: AsyncGroq, *, deadline: float = 0.0, briefly: bool = False, **request: Any
+) -> dict[str, Any]:
+    """Ask the model for a JSON object, and raise if it gives none.
+
+    It thinks before it answers, and that counts towards ``max_tokens``. Faced
+    with 135 headlines, it once sent back nothing at all, twice in a row. So the
+    second try is a different one: the model is told to think little, and JSON
+    mode is off, in which one wrong character costs the whole answer. With
+    ``briefly``, it is told to think little from the start.
+
+    Until ``deadline`` it waits when the account's limit per minute is used up.
+    The digest asks some sixteen times in a row, which a small account spreads
+    over several minutes. That is why the digest is prepared ahead of time.
+    """
+    request["response_format"] = {"type": "json_object"}
+    if briefly:
+        request.update(think_less(request["model"]))
+    problem: Exception = ValueError("the model gave no answer in JSON")
+    for attempt in range(1, _TRIES + 1):
+        try:
+            answer = await client.chat.completions.create(**request)
+            if data := read_json(answer.choices[0].message.content):
+                return data
+        except RateLimitError as exc:
+            try:
+                wait = float(exc.response.headers.get("retry-after") or 20) + 1
+            except ValueError:
+                wait = 20.0
+            if attempt == _TRIES or wait > _LONGEST_WAIT or time.time() + wait > deadline:
+                raise
+            log.info("The AI account is at its limit; asking again in %.0f seconds", wait)
+            await asyncio.sleep(wait)
+            continue
+        except BadRequestError as exc:
+            problem = exc
+        if "response_format" not in request:
+            break
+        del request["response_format"]
+        request.update(think_less(request["model"]))
+    raise problem
+
+
 GENERAL_FALLBACK_TOPICS: dict[str, str] = {
     "daily": "Should phones be banned in schools?",
     "weekly": "Is technology making us more lonely than connected?",
@@ -407,17 +457,16 @@ async def generate_balanced_topic(
         "retrieved_date": search_data["retrieved_date"],
     }
     try:
-        resp = await client.chat.completions.create(
+        data = await _ask_for_json(
+            client,
             model=config.effective_ai_model,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
             ],
-            response_format={"type": "json_object"},
             temperature=0.6,
-            max_tokens=1500,
+            max_tokens=3000,
         )
-        data = json.loads(resp.choices[0].message.content or "{}")
     except Exception as exc:
         log.warning("AI topic generation failed: %s", exc)
         data = {}
@@ -507,9 +556,12 @@ async def run_ai_debate_tool(
                 {"role": "user", "content": user_msg[:4000]},
             ],
             temperature=0.3,
-            max_tokens=900,
+            max_tokens=2000,
+            **think_less(config.effective_ai_model),
         )
         text = (resp.choices[0].message.content or "").strip()
+        if not text:
+            raise ValueError("the model gave no answer")
     except Exception:
         log.exception("Debate practice or research request failed")
         text = "This tool is temporarily unavailable. Please try again shortly."
@@ -604,38 +656,6 @@ OUTPUT FORMAT (single JSON object, the topic keys exactly as given):
 {"<topic key>": ["<id>", "<id>", ...], ...}
 """
 
-# How often the digest asks again when the account's limit per minute is used
-# up, and the longest it waits each time. More means the limit of the day.
-_NEWS_TRIES = 6
-_NEWS_LONGEST_WAIT = 75.0
-
-
-async def _ask_for_news(client: AsyncGroq, deadline: float, **request: Any) -> dict[str, Any]:
-    """Ask the model for JSON, and wait for a while if it is asked too often.
-
-    The digest asks some sixteen times in a row. A small account spreads that
-    over several minutes, so the digest is prepared ahead of time and can wait.
-    """
-    for attempt in range(1, _NEWS_TRIES + 1):
-        try:
-            answer = await client.chat.completions.create(**request)
-            data = json.loads(answer.choices[0].message.content or "{}")
-            return data if isinstance(data, dict) else {}
-        except RateLimitError as exc:
-            try:
-                wait = float(exc.response.headers.get("retry-after") or 20) + 1
-            except ValueError:
-                wait = 20.0
-            if attempt == _NEWS_TRIES or wait > _NEWS_LONGEST_WAIT or time.time() + wait > deadline:
-                raise
-            log.info("The AI account is at its limit; asking again in %.0f seconds", wait)
-            await asyncio.sleep(wait)
-        except (BadRequestError, json.JSONDecodeError):
-            # Now and then an answer is no valid JSON. A second try mostly is.
-            if attempt > 1:
-                raise
-    return {}
-
 
 async def choose_news_events(
     config: Config, events: dict[str, list[tuple[str, int, str]]], *, want: int, deadline: float
@@ -643,20 +663,20 @@ async def choose_news_events(
     """Let the model pick each topic's biggest news, and correct wrong topics.
 
     ``events`` maps a topic to ``(id, newsrooms, headline)``. Returns ids by
-    topic, or None if the model cannot be asked, so that the caller can go by
-    the number of newsrooms instead.
+    topic, or None if the model gives no usable answer, so that the caller can
+    go by the number of newsrooms instead.
     """
     known = {event_id for lines in events.values() for event_id, _count, _headline in lines}
     client = await get_ai_client(config) if known else None
     if client is None:
         return None
     listed = {
-        topic: [f"{event_id} | {count} | {headline[:140]}" for event_id, count, headline in lines]
+        topic: [f"{event_id} | {count} | {headline[:110]}" for event_id, count, headline in lines]
         for topic, lines in events.items()
     }
     try:
-        data = await _ask_for_news(
-            client, deadline,
+        data = await _ask_for_json(
+            client, deadline=deadline, briefly=True,
             model=config.effective_ai_model,
             messages=[
                 {"role": "system", "content": NEWS_EDITOR_SYSTEM_PROMPT},
@@ -665,12 +685,11 @@ async def choose_news_events(
                     + json.dumps(listed, ensure_ascii=False) + "\n</UNTRUSTED_DISCORD_DATA>"
                 )},
             ],
-            response_format={"type": "json_object"},
             temperature=0.2,
-            max_tokens=3000,
+            max_tokens=2500,
         )
     except Exception as exc:
-        log.warning("The AI could not choose the news, going by coverage instead: %s", exc)
+        log.warning("The AI could not choose the news. The digest takes what most outlets carry instead: %s", exc)
         return None
 
     chosen: dict[str, list[str]] = {}
@@ -681,7 +700,11 @@ async def choose_news_events(
             if isinstance(event_id, str) and event_id in known - used and len(chosen.get(topic, ())) < want:
                 used.add(event_id)
                 chosen.setdefault(topic, []).append(event_id)
-    return chosen or None
+    if len(chosen) * 2 < len(events):
+        log.warning("The AI chose news for only %d of %d topics. The digest takes what most outlets carry instead",
+                    len(chosen), len(events))
+        return None
+    return chosen
 
 
 async def rewrite_news_stories(
@@ -723,14 +746,13 @@ async def rewrite_news_stories(
         + "\n</UNTRUSTED_DISCORD_DATA>"
     )
     try:
-        data = await _ask_for_news(
-            client, deadline,
+        data = await _ask_for_json(
+            client, deadline=deadline,
             model=config.effective_ai_model,
             messages=[
                 {"role": "system", "content": NEWS_REWRITE_SYSTEM_PROMPT},
                 {"role": "user", "content": wrapped},
             ],
-            response_format={"type": "json_object"},
             temperature=0.3,
             max_tokens=2600,
         )
