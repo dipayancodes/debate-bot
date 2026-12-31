@@ -516,6 +516,14 @@ class AIModerationCog(
         tickets = await self.bot.db.get_ticket_channel_ids(channel.guild.id)
         return channel.id in tickets or getattr(channel, "parent_id", None) in tickets
 
+    async def is_public_chat(self, channel: discord.abc.Messageable) -> bool:
+        """Whether members talk here, rather than the team, a ticket or a log."""
+        return (
+            isinstance(channel, CHATS)
+            and not self._is_exempt_channel(channel)
+            and not await self._is_ticket(channel)
+        )
+
     def _is_language_allowed_channel(
         self, channel: discord.abc.GuildChannel | discord.Thread
     ) -> bool:
@@ -606,9 +614,7 @@ class AIModerationCog(
             return
         if self._is_exempt_member(message.author):
             return
-        if not isinstance(message.channel, CHATS):
-            return
-        if self._is_exempt_channel(message.channel) or await self._is_ticket(message.channel):
+        if not await self.is_public_chat(message.channel):
             return
         if not self.bot.config.moderation_enabled or not self.bot.config.ai_moderation_enabled:
             return

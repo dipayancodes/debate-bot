@@ -258,6 +258,8 @@ class Config:
     auto_action_only_direct_threats: bool = True
     language_detection_use_ai: bool = True
     language_min_confidence: float = 0.90
+    # Pointers to the report, ticket and guide channels for people who ask
+    signposts_enabled: bool = True
 
     # Server Promotion Moderation (Strict)
     promotion_moderation_enabled: bool = True
@@ -754,6 +756,7 @@ def load_config(env_file: str | Path | None = None,
             os.getenv("AUTO_ACTION_ONLY_DIRECT_THREATS"), True
         ),
         language_detection_use_ai=_parse_bool(os.getenv("LANGUAGE_DETECTION_USE_AI"), True),
+        signposts_enabled=_parse_bool(os.getenv("SIGNPOSTS_ENABLED"), True),
         language_min_confidence=min(
             1.0,
             max(

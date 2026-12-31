@@ -44,6 +44,7 @@ EXTENSIONS = (
     "cogs.mute",
     "cogs.muted_rooms",
     "cogs.ai_moderation",
+    "cogs.signposts",
     "cogs.progression",
     "cogs.guide",
     "cogs.community",
