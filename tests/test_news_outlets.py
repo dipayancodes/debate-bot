@@ -168,6 +168,18 @@ def test_stories_about_one_event_are_put_together() -> None:
     assert sorted(len(event.stories) for event in rest) == [1, 1, 1, 1]
 
 
+def test_two_halves_of_one_event_find_each_other() -> None:
+    """The first two headlines share no word. The third shows that they belong together."""
+    told = [
+        story("Prime minister resigns after budget defeat", "Reuters"),
+        story("Government collapses in Lisbon", "DW"),
+        story("Prime minister resigns after budget defeat and government collapses in Lisbon", "BBC News"),
+    ]
+    assert len(group_events([*told[:2], *OTHERS])) == 2 + len(OTHERS)
+    biggest, *rest = group_events([*told, *OTHERS])
+    assert biggest.size == 3 and len(rest) == len(OTHERS)
+
+
 def test_google_news_adds_outlets_the_bot_does_not_read() -> None:
     coverage = [
         [Headline("Chile earthquake triggers tsunami warning", "AP News"), Headline("Quake off Chile", "Nikkei Asia"),
@@ -297,13 +309,14 @@ def test_the_links_name_their_outlets_and_make_no_embed() -> None:
 def test_further_links_give_way_before_a_story_does() -> None:
     stories = []
     for n in range(4):
-        one = story(f"Headline number {n} of the day", "Reuters", url=f"https://www.reuters.com/{n}/" + "a" * 90, summary="x" * 520)
+        one = story(f"Headline number {n} of the day", "Reuters", url=f"https://www.reuters.com/{n}/" + "a" * 90, summary="x" * 560)
         one.extra_urls = [f"https://www.dw.com/{n}/" + "b" * 90, f"https://www.cnn.com/{n}/" + "c" * 90]
         stories.append(one)
     few = render_topic_messages(TOPICS_BY_KEY["law"], stories[:2])
     assert len(few) == 2 or few[0][0].count("<https://") == 6
     both = render_topic_messages(TOPICS_BY_KEY["law"], stories)
     assert [len(used) for _text, used in both] == [2, 2]
+    assert [text.count("<https://") for text, _used in both] == [4, 4]      # two links each, not three
     assert all("reuters.com" in text and len(text) <= DISCORD_LIMIT for text, _used in both)
 
 
@@ -345,6 +358,8 @@ async def test_the_digest_leads_with_what_most_outlets_carry(monkeypatch: pytest
     assert quake.startswith("Powerful earthquake") and "Sources: Reuters <https://reuters.example/" in quake
     assert quake.count("<https://") == 3 and reefs.count("<https://") == 1
     assert all(call.kwargs["suppress_embeds"] for call in channel.send.await_args_list)
+    pings = channel.send.await_args_list[0].kwargs["allowed_mentions"]
+    assert pings.roles is True and pings.users is False and pings.everyone is False
     recorded = cog.bot.db.record_posted_news.await_args.args[1]
     assert len([row for row in recorded if row[1] == "environment"]) == 3 + 1  # with the links beside it
 
@@ -375,6 +390,21 @@ async def test_posted_news_does_not_come_back(monkeypatch: pytest.MonkeyPatch) -
     )
     titles = [s.title for _spec, stories in collected for s in stories]
     assert not any("quake" in title or "Coral" in title for title in titles) and len(titles) == 3
+
+    # And the digest itself looks up what was posted.
+    cog.bot.db.get_recent_news.return_value = {s.url: "an older headline" for s in [*QUAKE, *OTHERS[1:]]}
+    channel = MagicMock(send=AsyncMock())
+    assert (await cog.run_digest(channel=channel, announce=False))["stories"] == 1
+
+
+@pytest.mark.asyncio
+async def test_news_without_any_text_makes_room_for_the_next(monkeypatch: pytest.MonkeyPatch) -> None:
+    unread = [story("Speed limit raised in parliament vote", name) for name in ("BBC News", "Reuters", "DW")]
+    read = story("Pension age lowered in parliament vote", "Sky News", summary=LONG[:380])
+    cog = digest_cog(monkeypatch, [*unread, read])
+    monkeypatch.setattr(news_feeds, "fetch_article_text", AsyncMock(return_value=("", "x")))
+    (_spec, stories), = await cog.gather(exclude=set(), per_topic=1, max_age_hours=24)
+    assert [s.source for s in stories] == ["Sky News"]
 
 
 @pytest.mark.asyncio
@@ -431,10 +461,11 @@ async def test_it_is_prepared_ahead_and_posted_on_the_hour(monkeypatch: pytest.M
     clock = [datetime(2026, 12, 31, 23, 20, tzinfo=timezone.utc)]
     monkeypatch.setattr(news_cog, "datetime", MagicMock(now=lambda _tz: clock[0]))
     waited: list[datetime] = []
+    out_early: list[int] = []
 
     async def sleep_until(when: datetime) -> None:
-        assert not channel.send.await_count  # nothing is out before its time
         waited.append(when)
+        out_early.append(channel.send.await_count)
 
     monkeypatch.setattr(discord.utils, "sleep_until", sleep_until)
     tick = NewsCog.news_loop.coro
@@ -443,7 +474,7 @@ async def test_it_is_prepared_ahead_and_posted_on_the_hour(monkeypatch: pytest.M
     clock[0] += timedelta(minutes=16)
     await tick(cog)
     await tick(cog)
-    assert waited == [datetime(2027, 1, 1, tzinfo=timezone.utc)]
+    assert waited == [datetime(2027, 1, 1, tzinfo=timezone.utc)] and out_early == [0]
     assert "Friday, 1 January 2027" in posted_by(channel)[0]
 
 
