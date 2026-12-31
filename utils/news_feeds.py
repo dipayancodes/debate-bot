@@ -1,20 +1,14 @@
-"""News collection for the daily digest.
+"""Reads the day's news from the outlets' own feeds, and files it by topic.
 
 Separate from :mod:`utils.web_search` on purpose: that module backs the debate
 topic generator and is used by live commands, so the news digest gets its own
 fetch layer rather than widening a path other features depend on.
 
-Two source shapes are handled, because the best outlets do not all publish
-feeds any more:
-
-* **BBC** publishes real section feeds, and its ``<description>`` is a genuine
-  one-line summary. Those sections map almost one-to-one onto the server's
-  debate forums, which makes BBC the natural primary source.
-* **CNN, AP and Reuters** have no working public feed -- CNN's stopped in April
-  2023, Reuters' in June 2020, and AP's own feed is closed. They are reached
-  through a Google News search feed restricted with ``site:``, which is the
-  standard workaround. Google News descriptions are an HTML list of related
-  headlines rather than a summary, so those stories need their body fetched.
+Every outlet is read through the feed it publishes itself (the list is in
+:mod:`utils.news_sources`), because only that gives a real summary and a link
+that leads straight to the article. Google News links used to lead there too.
+They no longer do, which once left the digest with nothing but BBC stories, so
+Google News is now only asked which outlets carry a story.
 
 Every network call is wrapped so that one dead feed degrades to fewer stories
 rather than failing the run.
@@ -25,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import ssl
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -32,7 +27,8 @@ from xml.etree import ElementTree
 
 import aiohttp
 
-from utils.news_sources import is_trusted, source_name, source_tier
+from utils.news_events import Event, Headline, group_events
+from utils.news_sources import FEEDS, feed_outlet, is_trusted, source_name
 from utils.web_search import (
     USER_AGENT,
     _clean_text,
@@ -43,24 +39,9 @@ from utils.web_search import (
 
 log = logging.getLogger(__name__)
 
-GOOGLE_NEWS_RSS = "https://news.google.com/rss/search"
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=20)
-
-# BBC section feeds. Verified against the published BBC feed list; if one ever
-# moves, the collector logs it and carries on with the remaining sources.
-BBC_FEEDS: dict[str, str] = {
-    "top": "https://feeds.bbci.co.uk/news/rss.xml",
-    "world": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "uk": "https://feeds.bbci.co.uk/news/uk/rss.xml",
-    "politics": "https://feeds.bbci.co.uk/news/politics/rss.xml",
-    "business": "https://feeds.bbci.co.uk/news/business/rss.xml",
-    "health": "https://feeds.bbci.co.uk/news/health/rss.xml",
-    "education": "https://feeds.bbci.co.uk/news/education/rss.xml",
-    "science": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
-    "technology": "https://feeds.bbci.co.uk/news/technology/rss.xml",
-    "entertainment": "https://feeds.bbci.co.uk/news/entertainment_and_arts/rss.xml",
-    "sport": "https://feeds.bbci.co.uk/sport/rss.xml",
-}
+SUMMARY_LIMIT = 600
+BODY_LIMIT = 1800
 
 
 @dataclass(slots=True)
@@ -79,6 +60,10 @@ class NewsStory:
     # <source url> attribute names the real outlet, which is what the
     # allowlist has to be checked against -- before any fetch.
     publisher_url: str = ""
+    # The topic of the feed it came from, which is a hint and nothing more.
+    hint: str = ""
+    # How many outlets were found telling this story, linked here or not.
+    carried_by: int = 1
 
     @property
     def trust_url(self) -> str:
@@ -91,7 +76,7 @@ class NewsStory:
         The prominence signal: a story several independent newsrooms ran is a
         major story, which is exactly what the digest is meant to surface.
         """
-        return 1 + len(self.extra_urls)
+        return max(self.carried_by, 1 + len(self.extra_urls))
 
     @property
     def age_hours(self) -> float:
@@ -101,9 +86,23 @@ class NewsStory:
         return max(0.0, delta.total_seconds() / 3600.0)
 
     @property
+    def best_material(self) -> str:
+        """What there is to write the explanation from, the longest first."""
+        return max(self.body, self.summary, key=len)
+
+    @property
     def best_text(self) -> str:
-        """What the model should rewrite, best available first."""
-        return self.rewritten or self.body or self.summary
+        """What gets posted. The article itself is only ever material: without
+        a rewrite, readers get the outlet's own short summary."""
+        return self.rewritten or self.summary or _first_sentences(self.body, 280)
+
+
+def _first_sentences(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    return cut[: end + 1] if end > 60 else cut.rsplit(" ", 1)[0] + "…"
 
 
 @dataclass(slots=True)
@@ -112,12 +111,10 @@ class TopicSpec:
 
     key: str
     heading: str
-    bbc_sections: tuple[str, ...] = ()
-    # Terms for the CNN query and for the wider search that backs thin topics.
+    # A Google News search for topics it has no section for.
     query: str = ""
-    # Topics with no section feed anywhere need the general web, and are the
-    # ones most likely to be empty on a given day.
-    wide_only: bool = False
+    # Little happens here on a single day, so the last few days count as new.
+    slow: bool = False
     # Words that put a story IN this topic. A hit in the headline counts for
     # more than one in the summary, because headlines name the subject.
     include: tuple[str, ...] = ()
@@ -150,12 +147,17 @@ _INCIDENT = (
     "manhunt", "suspect", "victim", "body found", "inquest", "funeral",
 )
 
+# The part of them that means a crime or an accident wherever it stands. "Fire",
+# "crash" and "death" do not: markets crash, and stars die.
+_CRIME = (
+    "murder", "stabbed", "stabbing", "shooting", "assault", "robbery", "burglary", "collision", "manhunt",
+    "body found", "inquest", "funeral", "arrested", "house fire", "critical condition",
+)
+
 TOPICS: tuple[TopicSpec, ...] = (
     TopicSpec(
         'politics', 'POLITICS AND GOVERNMENT',
         google_topics=('NATION', 'WORLD'),
-        bbc_sections=('politics',),
-        query='government OR parliament OR election OR legislation OR "prime minister" OR president',
         include=(
             'election', 'parliament', 'congress', 'senate', 'mp', 'mps',
             'minister', 'prime minister', 'president', 'chancellor',
@@ -165,13 +167,15 @@ TOPICS: tuple[TopicSpec, ...] = (
             'republican', 'lawmaker', 'veto', 'coalition', 'downing street',
             'white house', 'budget', 'manifesto', 'reshuffle',
             'constituency', 'devolution',
+            'governor', 'mayor', 'senator', 'congressional', 'opposition',
+            'parliamentary', 'presidential', 'electoral', 'poll',
+            'impeachment', 'shutdown', 'executive order', 'coup', 'junta',
+            'premier', 'lok sabha', 'bjp', 'gop',
         ),
         exclude=_INCIDENT + ('match', 'goal', 'league', 'film', 'album'),
     ),
     TopicSpec(
         'law', 'LAW AND JUSTICE',
-        google_topics=(),
-        bbc_sections=(),
         query='"court ruling" OR "supreme court" OR "trial verdict" OR lawsuit OR sentenced OR convicted',
         include=(
             'court', 'trial', 'judge', 'jury', 'verdict', 'sentenced',
@@ -181,6 +185,10 @@ TOPICS: tuple[TopicSpec, ...] = (
             'ruling', 'ruled', 'plea', 'charges filed', 'indicted',
             'injunction', 'settlement', 'barrister', 'attorney general',
             'human rights case', 'extradition',
+            'lawyer', 'prison', 'jail', 'jailed', 'guilty', 'sentence', 'sue',
+            'lawsuits', 'legal', 'unconstitutional', 'constitutional',
+            'war crimes', 'justice department', 'bail', 'parole',
+            'death penalty', 'magistrate', 'defendant', 'testimony',
         ),
         exclude=(
             'match', 'goal', 'league', 'album', 'box office',
@@ -189,8 +197,6 @@ TOPICS: tuple[TopicSpec, ...] = (
     TopicSpec(
         'economics', 'ECONOMICS AND BUSINESS',
         google_topics=('BUSINESS',),
-        bbc_sections=('business',),
-        query='economy OR inflation OR markets OR trade OR unemployment OR "central bank"',
         include=(
             'economy', 'economic', 'market', 'markets', 'stocks', 'shares',
             'inflation', 'recession', 'gdp', 'trade', 'tariff', 'tariffs',
@@ -200,29 +206,33 @@ TOPICS: tuple[TopicSpec, ...] = (
             'investors', 'merger', 'takeover', 'bankruptcy', 'startup',
             'ipo', 'currency', 'oil price', 'housing market',
             'cost of living',
+            'economist', 'federal reserve', 'imf', 'world bank', 'opec', 'oil',
+            'crude', 'dollar', 'rupee', 'wall street', 'nasdaq', 'sensex',
+            'bond', 'debt', 'deficit', 'layoffs', 'revenue', 'sales',
+            'consumer', 'retail', 'mortgage', 'tax', 'supply chain', 'factory',
+            'manufacturing',
         ),
-        exclude=_INCIDENT + ('match', 'goal', 'league'),
+        exclude=_CRIME + ('match', 'goal', 'league'),
     ),
     TopicSpec(
         'philosophy', 'PHILOSOPHY AND ETHICS',
-        google_topics=(),
-        bbc_sections=(),
         query='ethics OR "ethical debate" OR bioethics OR "moral question" OR "assisted dying"',
-        wide_only=True,
+        slow=True,
         include=(
             'ethics', 'ethical', 'ethicist', 'moral', 'morality',
             'bioethics', 'philosophy', 'philosopher', 'philosophical',
             'moral dilemma', 'right to die', 'assisted dying',
             'consciousness', 'free will', 'utilitarian', 'moral question',
             'ethics committee',
+            'ethically', 'euthanasia', 'stoicism', 'kant', 'nietzsche',
+            'plato', 'socrates', 'aristotle', 'animal rights',
+            'meaning of life', 'thought experiment',
         ),
     ),
     TopicSpec(
         'religion', 'RELIGION AND BELIEF',
-        google_topics=(),
-        bbc_sections=(),
         query='religion OR church OR mosque OR temple OR "religious freedom" OR "faith leaders"',
-        wide_only=True,
+        slow=True,
         include=(
             'religion', 'religious', 'faith', 'church', 'mosque', 'temple',
             'synagogue', 'gurdwara', 'cathedral', 'pope', 'vatican',
@@ -230,13 +240,15 @@ TOPICS: tuple[TopicSpec, ...] = (
             'clergy', 'christian', 'muslim', 'islam', 'hindu', 'buddhist',
             'jewish', 'sikh', 'worship', 'prayer', 'pilgrimage', 'scripture',
             'theology', 'atheist', 'secular',
+            'cardinal', 'catholic', 'protestant', 'evangelical', 'pastor',
+            'ramadan', 'eid', 'hajj', 'mecca', 'diwali', 'hanukkah',
+            'passover', 'easter', 'bible', 'quran', 'torah', 'blasphemy',
+            'sermon', 'nun', 'monastery', 'shrine',
         ),
     ),
     TopicSpec(
         'science', 'SCIENCE AND TECHNOLOGY',
         google_topics=('SCIENCE', 'TECHNOLOGY'),
-        bbc_sections=('science', 'technology'),
-        query='"scientific study" OR "research finding" OR "space mission" OR discovery',
         include=(
             'research', 'researchers', 'study', 'scientists', 'scientific',
             'discovery', 'experiment', 'laboratory', 'space', 'nasa',
@@ -245,27 +257,29 @@ TOPICS: tuple[TopicSpec, ...] = (
             'technology', 'software', 'hardware', 'chip', 'semiconductor',
             'smartphone', 'app', 'internet', 'cyber', 'hacking',
             'data breach', 'robot', 'engineering', 'innovation',
+            'scientist', 'astronaut', 'moon', 'mars', 'planet', 'asteroid',
+            'comet', 'galaxy', 'black hole', 'dinosaur', 'evolution', 'gene',
+            'crispr', 'spacex', 'lunar', 'orbit', 'iphone', 'cyberattack',
+            'hacker',
         ),
-        exclude=_INCIDENT,
+        exclude=_CRIME,
     ),
     TopicSpec(
         'ai', 'ARTIFICIAL INTELLIGENCE',
         google_topics=('TECHNOLOGY',),
-        bbc_sections=('technology',),
-        query='"artificial intelligence" OR "AI model" OR "machine learning" OR chatbot',
         include=(
             'artificial intelligence', 'ai model', 'ai system', 'ai tool',
             'chatbot', 'openai', 'anthropic', 'deepmind', 'chatgpt',
             'claude', 'gemini', 'llm', 'large language model',
             'machine learning', 'neural network', 'deepfake',
             'generative ai', 'algorithm', 'automation', 'self-driving',
+            'ai', 'nvidia', 'agi', 'superintelligence', 'xai', 'grok',
+            'deepseek', 'copilot', 'ai models', 'ai chip',
         ),
     ),
     TopicSpec(
         'environment', 'ENVIRONMENT AND CLIMATE',
         google_topics=('SCIENCE',),
-        bbc_sections=('science',),
-        query='"climate change" OR emissions OR wildlife OR pollution OR conservation',
         include=(
             'climate', 'climate change', 'global warming', 'emissions',
             'carbon', 'net zero', 'pollution', 'plastic', 'wildlife',
@@ -274,13 +288,15 @@ TOPICS: tuple[TopicSpec, ...] = (
             'solar power', 'wind farm', 'fossil fuel', 'flooding', 'flood',
             'drought', 'wildfire', 'heatwave', 'hurricane', 'cyclone',
             'earthquake', 'glacier', 'sea level', 'recycling',
+            'warming', 'emission', 'coal', 'oil spill', 'air quality', 'smog',
+            'typhoon', 'storm', 'monsoon', 'volcano', 'eruption', 'tsunami',
+            'quake', 'landslide', 'tornado', 'blizzard', 'coral', 'whale',
+            'fossil fuels',
         ),
     ),
     TopicSpec(
         'health', 'HEALTH AND MEDICINE',
         google_topics=('HEALTH',),
-        bbc_sections=('health',),
-        query='"public health" OR "disease outbreak" OR vaccine OR hospital OR "medical study"',
         include=(
             'health', 'healthcare', 'hospital', 'nhs', 'doctor', 'doctors',
             'nurse', 'patient', 'patients', 'disease', 'virus', 'infection',
@@ -288,14 +304,16 @@ TOPICS: tuple[TopicSpec, ...] = (
             'cancer', 'diabetes', 'dementia', 'medicine', 'drug trial',
             'treatment', 'surgery', 'mental health', 'therapy', 'diagnosis',
             'obesity', 'antibiotic', 'clinical trial', 'who warns',
+            'measles', 'flu', 'covid', 'ebola', 'cholera', 'mpox', 'polio',
+            'dengue', 'malaria', 'tuberculosis', 'hiv', 'alzheimer',
+            'abortion', 'opioid', 'weight loss', 'medication', 'fda', 'cdc',
+            'surgeon', 'medical',
         ),
     ),
     TopicSpec(
         'history', 'HISTORY',
-        google_topics=(),
-        bbc_sections=(),
         query='archaeology OR "archaeological discovery" OR "ancient excavation" OR "declassified documents"',
-        wide_only=True,
+        slow=True,
         include=(
             'archaeology', 'archaeologist', 'archaeological', 'excavation',
             'excavated', 'ancient', 'artefact', 'artifact', 'fossil',
@@ -303,12 +321,14 @@ TOPICS: tuple[TopicSpec, ...] = (
             'egyptian', 'prehistoric', 'tomb', 'ruins', 'manuscript',
             'heritage', 'declassified', 'anniversary of', 'centuries old',
             'shipwreck', 'museum collection',
+            'bronze age', 'iron age', 'stone age', 'neolithic', 'mummy',
+            'pharaoh', 'inscription', 'world war ii', 'second world war',
+            'first world war', 'holocaust', 'skeleton', 'burial', 'unearthed',
+            'relic', 'civilisation', 'civilization',
         ),
     ),
     TopicSpec(
         'education', 'EDUCATION',
-        google_topics=(),
-        bbc_sections=('education',),
         query='schools OR universities OR students OR "education policy" OR exams',
         include=(
             'school', 'schools', 'pupils', 'university', 'universities',
@@ -316,14 +336,14 @@ TOPICS: tuple[TopicSpec, ...] = (
             'curriculum', 'exam', 'exams', 'gcse', 'a-level', 'ofsted',
             'tuition fees', 'degree', 'graduate', 'college', 'headteacher',
             'education', 'literacy', 'apprenticeship', 'nursery',
+            'campus', 'professor', 'academic', 'scholarship', 'syllabus',
+            'higher education', 'student loan', 'schooling', 'kindergarten',
         ),
-        exclude=_INCIDENT,
+        exclude=_CRIME,
     ),
     TopicSpec(
         'international', 'INTERNATIONAL RELATIONS',
         google_topics=('WORLD',),
-        bbc_sections=('world',),
-        query='"united nations" OR diplomacy OR treaty OR summit OR sanctions OR ceasefire',
         include=(
             'united nations', 'un security council', 'treaty', 'summit',
             'diplomatic', 'diplomacy', 'embassy', 'ambassador', 'sanctions',
@@ -332,13 +352,16 @@ TOPICS: tuple[TopicSpec, ...] = (
             'peace deal', 'war', 'troops', 'military', 'invasion',
             'border dispute', 'refugees', 'aid convoy', 'peacekeepers',
             'bilateral', 'trade deal', 'geneva', 'brussels',
+            'un', 'gaza', 'ukraine', 'hostages', 'missile', 'airstrike',
+            'air strike', 'drone', 'army', 'soldiers', 'rebels', 'militants',
+            'militia', 'hezbollah', 'hamas', 'houthi', 'kremlin', 'pentagon',
+            'nuclear', 'envoy', 'g7', 'g20', 'brics', 'asean', 'african union',
         ),
+        exclude=('star wars', 'trade war', 'box office', 'trailer', 'album', 'league', 'world cup'),
     ),
     TopicSpec(
         'society', 'SOCIETY AND CULTURE',
         google_topics=('NATION',),
-        bbc_sections=('uk',),
-        query='"social issues" OR inequality OR housing OR immigration OR protest OR community',
         include=_INCIDENT + (
             'community', 'social', 'society', 'inequality', 'poverty',
             'homeless', 'housing', 'immigration', 'migrants', 'asylum',
@@ -346,6 +369,8 @@ TOPICS: tuple[TopicSpec, ...] = (
             'welfare', 'benefits', 'discrimination', 'racism', 'gender',
             'lgbt', 'disability', 'family', 'culture', 'tradition', 'crime',
             'knife crime', 'antisocial', 'disorder', 'neighbourhood',
+            'census', 'marriage', 'divorce', 'youth', 'elderly', 'gun control',
+            'hate crime',
         ),
         exclude=(
             'match', 'goal', 'league', 'box office',
@@ -354,8 +379,6 @@ TOPICS: tuple[TopicSpec, ...] = (
     TopicSpec(
         'sports', 'SPORTS',
         google_topics=('SPORTS',),
-        bbc_sections=('sport',),
-        query='football OR cricket OR tennis OR olympics OR championship OR league',
         include=(
             'football', 'cricket', 'tennis', 'rugby', 'golf', 'boxing',
             'olympics', 'olympic', 'athletics', 'swimming', 'cycling',
@@ -363,13 +386,15 @@ TOPICS: tuple[TopicSpec, ...] = (
             'world cup', 'match', 'fixture', 'goal', 'goals', 'striker',
             'manager', 'coach', 'squad', 'transfer', 'tournament',
             'championship', 'title race', 'player', 'wicket', 'innings',
+            'nfl', 'nba', 'mlb', 'nhl', 'ipl', 'fifa', 'uefa', 't20',
+            'test series', 'quarterback', 'touchdown', 'playoff', 'super bowl',
+            'grand slam', 'wimbledon', 'ashes', 'semi-final', 'semifinal',
+            'grand prix', 'marathon', 'medal', 'paralympic', 'ufc',
         ),
     ),
     TopicSpec(
         'entertainment', 'ENTERTAINMENT AND MEDIA',
         google_topics=('ENTERTAINMENT',),
-        bbc_sections=('entertainment',),
-        query='film OR music OR television OR streaming OR awards OR festival',
         include=(
             'film', 'movie', 'cinema', 'box office', 'director', 'actor',
             'actress', 'music', 'album', 'single', 'song', 'singer', 'band',
@@ -377,6 +402,9 @@ TOPICS: tuple[TopicSpec, ...] = (
             'drama series', 'documentary', 'netflix', 'bbc one', 'streaming',
             'celebrity', 'award', 'awards', 'oscar', 'bafta', 'grammy',
             'theatre', 'podcast', 'video game',
+            'trailer', 'sequel', 'hollywood', 'bollywood', 'disney', 'spotify',
+            'emmy', 'golden globe', 'rapper', 'comedian', 'tv show',
+            'premiere', 'k-pop', 'playstation', 'xbox', 'nintendo', 'broadway',
         ),
     ),
 )
@@ -388,15 +416,18 @@ TOPICS_BY_KEY = {spec.key: spec for spec in TOPICS}
 # Parsing -- pure, so it can be tested against fixtures without a network
 # ---------------------------------------------------------------------------
 
-def _parse_pubdate(raw: str | None) -> datetime | None:
+def _parse_date(raw: str | None) -> datetime | None:
+    """Both spellings in use: "Thu, 31 Dec 2026 10:00:00 GMT" and "2026-12-31T10:00:00Z"."""
+    raw = (raw or "").strip()
     if not raw:
         return None
     try:
         parsed = parsedate_to_datetime(raw)
     except (TypeError, ValueError):
-        return None
-    if parsed is None:
-        return None
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
@@ -404,104 +435,145 @@ def _parse_pubdate(raw: str | None) -> datetime | None:
 
 # Google News appends " - Publisher" to every headline.
 _GNEWS_SUFFIX = re.compile(r"\s+-\s+[^-]{2,40}$")
+_GNEWS_LINE = re.compile(r"<a [^>]*>(.*?)</a>(?:\s|&nbsp;|\xa0)*<font[^>]*>(.*?)</font>", re.DOTALL)
+
+# Lines that feeds add under a summary.
+_FILLER = re.compile(
+    r"\s*(?:the post .{0,250}? (?:appeared first|first appeared) on .{0,80}|continue reading\W*.{0,80}"
+    r"|read (?:more|the full (?:story|article))\b.{0,60}|\[?(?:…|\.\.\.)\]?)\s*$",
+    re.IGNORECASE,
+)
+
+# Things in a news feed that are not news.
+_NOT_NEWS_TITLE = re.compile(
+    r"^(?:watch|video|listen|podcast|photos?|in pictures|pictures of|quiz|opinion|editorial|letters?|review|recipe"
+    r"|live|live updates|live blog|as it happened|sponsored|cartoon|obituary|briefing|newsletter)\b\s*[:|–—-]"
+    r"|\b(?:horoscopes?|crossword|wordle|sudoku|connections hints|gift guide|promo codes?|coupons?|best deals"
+    r"|how to watch|where to watch|live stream|what to watch|week in pictures|photos of the (?:day|week)"
+    r"|morning briefing|evening briefing|newsletter|as it happened|live updates|– live|- live)\b"
+    r"|\bbest .{3,40} deals\b",
+    re.IGNORECASE,
+)
+_NOT_NEWS_LINK = re.compile(
+    r"/(?:videos?|opinions?|commentisfree|op-ed|podcasts?|audio|gallery|galleries|picture-?gallery|in-pictures|ng-interactive"
+    r"|live|live-news|live-updates|crosswords?|horoscopes?|recipes?|shopping|coupons?|underscored|sponsored|quiz(?:zes)?"
+    r"|newsletters?|advertorial|partner-content|paid-content)/",
+    re.IGNORECASE,
+)
+
+
+def is_news(title: str, url: str) -> bool:
+    """Whether an entry is a news story, and not a video, a quiz or somebody's opinion."""
+    return not _NOT_NEWS_TITLE.search(title) and not _NOT_NEWS_LINK.search(url)
+
+
+def _read_xml(xml_text: str) -> ElementTree.Element | None:
+    try:
+        return ElementTree.fromstring(xml_text)
+    except ElementTree.ParseError:
+        pass
+    # Some feeds hold a bare "&" or an invisible control character.
+    repaired = re.sub(r"&(?!#?\w{1,10};)", "&amp;", re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", xml_text)).lstrip("\ufeff \r\n\t")
+    try:
+        return ElementTree.fromstring(repaired)
+    except ElementTree.ParseError:
+        log.debug("Feed payload was not valid XML")
+        return None
+
+
+# <media:title> and <itunes:summary> describe a picture or a sound file.
+_OTHER_KINDS = ("http://search.yahoo.com/mrss", "http://www.itunes.com/", "https://www.itunes.com/")
+
+
+def _parts(entry: ElementTree.Element) -> dict[str, ElementTree.Element]:
+    """An entry's parts by plain name, whichever format the feed is written in."""
+    parts: dict[str, ElementTree.Element] = {}
+    for child in entry:
+        space, _, name = child.tag.rpartition("}") if isinstance(child.tag, str) else ("", "", "")
+        if not name or space.lstrip("{").startswith(_OTHER_KINDS):
+            continue
+        if name == "news":  # a news sitemap keeps title and date one level down
+            parts.update({part: found for part, found in _parts(child).items() if part not in parts})
+        elif name == "link" and child.get("href"):
+            if child.get("rel", "alternate") == "alternate":
+                parts.setdefault("href", child)
+        elif name not in parts or not (parts[name].text or "").strip():
+            parts[name] = child
+    return parts
 
 
 def parse_feed(xml_text: str, *, default_source: str = "", limit: int = 25,
-               strip_suffix: bool = False) -> list[NewsStory]:
-    """Parse an RSS 2.0 document into stories.
+               strip_suffix: bool = False, hint: str = "") -> list[NewsStory]:
+    """Read a feed into stories.
 
-    Works for BBC's own feeds and for Google News search feeds alike; the two
-    differ only in whether the title carries a publisher suffix and whether the
-    description is worth keeping.
+    Outlets publish in different formats: RSS, the older RDF, Atom, and news
+    sitemaps, which have headlines without summaries. ``strip_suffix`` is for
+    Google News, whose headlines end in the publisher and whose descriptions
+    are lists of other headlines.
     """
-    if not xml_text:
-        return []
-    try:
-        root = ElementTree.fromstring(xml_text)
-    except ElementTree.ParseError:
-        log.debug("Feed payload was not valid XML")
+    root = _read_xml(xml_text) if xml_text else None
+    if root is None:
         return []
 
     stories: list[NewsStory] = []
-    for item in root.iter("item"):
-        url = _normalise_url((item.findtext("link") or "").strip())
-        title = _clean_text(item.findtext("title"))
+    for entry in root.iter():
+        if not isinstance(entry.tag, str) or entry.tag.rpartition("}")[2] not in ("item", "entry", "url"):
+            continue
+        parts = _parts(entry)
+
+        def text(*names: str) -> str:
+            found = (("".join(parts[name].itertext())).strip() for name in names if name in parts)
+            return next((value for value in found if value), "")
+
+        link = text("link") or (parts["href"].get("href") or "" if "href" in parts else "") or text("loc")
+        if not link.startswith("http"):
+            link = text("guid", "id")
+        url = _normalise_url(link) if link.startswith("http") else ""
+        title = _clean_text(text("title"))
         if not url or not title:
             continue
         if strip_suffix:
             title = _GNEWS_SUFFIX.sub("", title).strip() or title
-        source_el = item.find("source")
-        source = (
-            _clean_text(source_el.text if source_el is not None else "")
-            or default_source
-            or _domain(url)
-        )
-        publisher_url = ""
-        if source_el is not None:
-            publisher_url = (source_el.get("url") or "").strip()
-        summary = _clean_text(item.findtext("description"))
-        # Google News descriptions are a list of related headlines wrapped in
-        # HTML, never a summary of the story, so they are discarded.
-        if strip_suffix or "<" in (item.findtext("description") or ""):
-            summary = ""
-        stories.append(
-            NewsStory(
-                title=title,
-                url=url,
-                source=source,
-                summary=summary[:400],
-                published_at=_parse_pubdate(item.findtext("pubDate")),
-                publisher_url=publisher_url,
-            )
-        )
+        source_el = parts.get("source")
+        source = (_clean_text(source_el.text) if source_el is not None else "") or default_source or _domain(url)
+        publisher_url = (source_el.get("url") or "").strip() if source_el is not None else ""
+
+        summary = body = ""
+        if not strip_suffix:
+            summary = _FILLER.sub("", _clean_text(text("description", "summary")))
+            body = _FILLER.sub("", _clean_text(text("encoded", "content")))
+            if len(summary) < 40:
+                summary = _first_sentences(body, SUMMARY_LIMIT)
+        stories.append(NewsStory(
+            title=title, url=url, source=source, summary=_first_sentences(summary, SUMMARY_LIMIT),
+            body=body[:BODY_LIMIT] if len(body) > len(summary) else "",
+            published_at=_parse_date(text("pubDate", "published", "date", "publication_date", "updated")),
+            publisher_url=publisher_url if strip_suffix else "", hint=hint,
+        ))
         if len(stories) >= limit:
             break
     return stories
 
 
-def _title_key(title: str) -> str:
-    """Loose key for spotting the same story reported twice."""
-    words = re.findall(r"[a-z0-9]+", title.casefold())
-    meaningful = [w for w in words if len(w) > 3]
-    return " ".join(sorted(meaningful[:6]))
+def parse_coverage(xml_text: str, *, limit: int = 40) -> list[list[Headline]]:
+    """Which outlets tell the same story, out of a Google News page.
 
-
-def dedupe_stories(groups: list[list[NewsStory]]) -> list[NewsStory]:
-    """Merge source lists, keeping the first telling of each story.
-
-    When two outlets carry the same story the second one's link is kept as an
-    extra source rather than thrown away, so the digest can cite both.
+    Every entry comes with a list of the same story's headlines elsewhere.
     """
-    seen_urls: set[str] = set()
-    seen_titles: dict[str, NewsStory] = {}
-    merged: list[NewsStory] = []
-    for group in groups:
-        for story in group:
-            if story.url in seen_urls:
-                continue
-            key = _title_key(story.title)
-            if key and key in seen_titles:
-                existing = seen_titles[key]
-                # Keep the more authoritative outlet as the primary citation
-                # and demote the other to an extra link, so a wire service is
-                # cited ahead of a paper that ran the same wire copy.
-                if source_tier(story.trust_url) < source_tier(existing.trust_url):
-                    existing.url, story.url = story.url, existing.url
-                    existing.publisher_url, story.publisher_url = (
-                        story.publisher_url, existing.publisher_url,
-                    )
-                    existing.source, story.source = story.source, existing.source
-                    if not existing.summary:
-                        existing.summary = story.summary
-                if story.url not in existing.extra_urls and len(existing.extra_urls) < 3:
-                    existing.extra_urls.append(story.url)
-                seen_urls.add(story.url)
-                continue
-            seen_urls.add(story.url)
-            if key:
-                seen_titles[key] = story
-            merged.append(story)
-    return merged
+    root = _read_xml(xml_text) if xml_text else None
+    groups: list[list[Headline]] = []
+    for item in (root.iter("item") if root is not None else ()):
+        title = _GNEWS_SUFFIX.sub("", _clean_text(item.findtext("title"))).strip()
+        group = [Headline(title, _clean_text(item.findtext("source")))] if title else []
+        for headline, outlet in _GNEWS_LINE.findall(item.findtext("description") or ""):
+            line = Headline(_clean_text(headline), _clean_text(outlet))
+            if line.title and line.title != title:
+                group.append(line)
+        if group:
+            groups.append(group)
+        if len(groups) >= limit:
+            break
+    return groups
 
 
 def filter_trusted(stories: list[NewsStory]) -> list[NewsStory]:
@@ -579,7 +651,8 @@ def _text_of(story: NewsStory) -> tuple[set[str], set[str], str]:
     )
 
 
-def score_topic(story: NewsStory, spec: TopicSpec) -> int:
+def score_topic(story: NewsStory, spec: TopicSpec,
+                text: tuple[set[str], set[str], str] | None = None) -> int:
     """How strongly a story belongs to one topic.
 
     A hit in the headline is worth more than one in the summary, because a
@@ -588,7 +661,7 @@ def score_topic(story: NewsStory, spec: TopicSpec) -> int:
     is what keeps a road accident out of politics however many political words
     its summary happens to contain.
     """
-    title_words, all_words, blob = _text_of(story)
+    title_words, all_words, blob = text or _text_of(story)
     for term in spec.exclude:
         if (" " in term and term in blob) or (term in all_words):
             return 0
@@ -602,48 +675,45 @@ def score_topic(story: NewsStory, spec: TopicSpec) -> int:
             score += 3
         elif term in all_words:
             score += 1
+    if story.hint == spec.key:
+        score += _HINT_WORTH.get(spec.key, 3)
     return score
 
+
+# An outlet's sports or climate page holds nothing else, so coming from there
+# is enough. Its politics, world and home news pages carry a bit of everything,
+# which is how house fires once ended up under politics.
+_HINT_WORTH = {"politics": 1, "society": 1, "international": 1, "economics": 2}
 
 # A story must clear this to be filed anywhere. One passing word in a summary
 # is not enough to call something a politics story.
 MIN_TOPIC_SCORE = 3
+# How many days back a topic looks in which little happens.
+SLOW_TOPIC_DAYS = 3
 
 
-def classify_story(story: NewsStory,
-                   specs: tuple[TopicSpec, ...] = ()) -> tuple[str, int]:
-    """File a story under the topic it scores highest for.
+def classify_event(event: Event, specs: tuple[TopicSpec, ...] = ()) -> tuple[str, float]:
+    """What a piece of news is about, by what all its tellings say together.
 
     Returns ``(topic_key, score)``, or ``("", 0)`` when nothing fits. Scoring
     against every topic and taking the best is the point: the alternative --
     accepting whatever a section feed hands over -- is what put house fires
     under politics.
     """
-    candidates = specs or TOPICS
-    best_key, best_score = "", 0
-    for spec in candidates:
-        score = score_topic(story, spec)
+    tellings = [(story, _text_of(story)) for story in event.stories[:12]]
+    best_key, best_score = "", 0.0
+    for spec in specs or TOPICS:
+        score = sum(score_topic(story, spec, text) for story, text in tellings) / max(len(tellings), 1)
         if score > best_score:
             best_key, best_score = spec.key, score
-    if best_score < MIN_TOPIC_SCORE:
-        return "", 0
-    return best_key, best_score
+    # Several outlets agreeing on a little is as good as one saying it clearly.
+    needed = MIN_TOPIC_SCORE if len(tellings) < 3 else MIN_TOPIC_SCORE - 1
+    return (best_key, best_score) if best_score >= needed else ("", 0.0)
 
 
-def distribute(stories: list[NewsStory],
-               specs: tuple[TopicSpec, ...] = ()) -> dict[str, list[NewsStory]]:
-    """Sort a mixed pool of stories into topics, best fit first."""
-    buckets: dict[str, list[tuple[int, NewsStory]]] = {}
-    for story in stories:
-        key, score = classify_story(story, specs)
-        if not key:
-            continue
-        buckets.setdefault(key, []).append((score, story))
-    out: dict[str, list[NewsStory]] = {}
-    for key, scored in buckets.items():
-        scored.sort(key=lambda pair: (pair[0], -(pair[1].age_hours)), reverse=True)
-        out[key] = [story for _score, story in scored]
-    return out
+def classify_story(story: NewsStory, specs: tuple[TopicSpec, ...] = ()) -> tuple[str, float]:
+    """The same for a single story."""
+    return classify_event(Event(stories=[story]), specs)
 
 
 def matches_topic(story: NewsStory, spec: TopicSpec) -> bool:
@@ -651,32 +721,31 @@ def matches_topic(story: NewsStory, spec: TopicSpec) -> bool:
     return score_topic(story, spec) >= MIN_TOPIC_SCORE
 
 
+def file_events(events: list[Event], *, max_age_hours: int = 24) -> dict[str, list[Event]]:
+    """Put every event under the one topic it is about, the biggest news first."""
+    filed: dict[str, list[Event]] = {}
+    for event in events:
+        key, _score = classify_event(event)
+        if not key:
+            continue
+        days = SLOW_TOPIC_DAYS if TOPICS_BY_KEY[key].slow else 1
+        if event.age_hours <= max_age_hours * days:
+            filed.setdefault(key, []).append(event)
+    for found in filed.values():
+        found.sort(key=lambda event: (event.size, -event.age_hours), reverse=True)
+    return filed
+
+
 # ---------------------------------------------------------------------------
 # Fetching
 # ---------------------------------------------------------------------------
 
-async def _get(session: aiohttp.ClientSession, url: str,
-               params: dict[str, str] | None = None) -> str:
-    try:
-        async with session.get(
-            url,
-            params=params,
-            headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
-            timeout=_REQUEST_TIMEOUT,
-            allow_redirects=True,
-        ) as resp:
-            if resp.status != 200:
-                log.warning("Feed %s returned HTTP %s", url, resp.status)
-                return ""
-            return await resp.text(errors="ignore")
-    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-        log.warning("Feed %s failed: %s", url, exc)
-        return ""
+GOOGLE_NEWS_RSS = "https://news.google.com/rss/search"
+GOOGLE_NEWS_TOP = "https://news.google.com/rss"
+GOOGLE_NEWS_TOPIC = "https://news.google.com/rss/headlines/section/topic"
 
-
-# Google News regional editions. One national broadcaster gives a national
-# digest, so the pool is drawn from several editions instead -- the user's own
-# region included -- and then filtered to the allowlist.
+# Google News regional editions. Each ranks the world as its own country sees
+# it, so what is big is asked in several of them.
 NEWS_REGIONS: tuple[tuple[str, str], ...] = (
     ("IN", "en-IN"),   # India
     ("US", "en-US"),
@@ -687,172 +756,140 @@ NEWS_REGIONS: tuple[tuple[str, str], ...] = (
     ("SG", "en-SG"),   # Singapore, for Asia-Pacific coverage
     ("IE", "en-IE"),
 )
-
-GOOGLE_NEWS_TOP = "https://news.google.com/rss"
-GOOGLE_NEWS_TOPIC = "https://news.google.com/rss/headlines/section/topic"
-
-# Editions used for the shared pool. Every Google topic is fetched once per
-# edition, so this stays shorter than the full region list; the remaining
-# regions still arrive through the per-category searches, and the allowlist
-# spans all of them either way.
+# The editions whose topic pages are read as well.
 POOL_REGIONS: tuple[tuple[str, str], ...] = (
     ("US", "en-US"), ("GB", "en-GB"), ("IN", "en-IN"), ("AU", "en-AU"),
 )
 
 
-async def fetch_google_topic(session: aiohttp.ClientSession, topic: str,
-                             gl: str, hl: str) -> list[NewsStory]:
-    """One of Google's curated sections, as a country's edition ranks it.
+@dataclass(slots=True)
+class FeedCheck:
+    """Whether one feed answered, for /news sources."""
 
-    These are the breadth a single broadcaster cannot give: Google assembles
-    each section from every publisher it indexes, so a category sourced from
-    one is drawn from the whole news web.
-    """
-    xml = await _get(session, f"{GOOGLE_NEWS_TOPIC}/{topic}",
-                     params={"hl": hl, "gl": gl, "ceid": f"{gl}:en"})
-    return parse_feed(xml, limit=30, strip_suffix=True)
+    outlet: str
+    url: str
+    stories: int = 0
+    problem: str = ""
 
 
-async def fetch_regional_top(session: aiohttp.ClientSession, gl: str,
-                             hl: str) -> list[NewsStory]:
-    """Top stories as one country's edition ranks them."""
-    xml = await _get(session, GOOGLE_NEWS_TOP,
-                     params={"hl": hl, "gl": gl, "ceid": f"{gl}:en"})
-    return parse_feed(xml, limit=30, strip_suffix=True)
+@dataclass(slots=True)
+class News:
+    """What one round of reading brought in."""
+
+    stories: list[NewsStory]
+    coverage: list[list[Headline]]
+    feeds: list[FeedCheck]
+    google_pages: int = 0  # how many of the Google News pages answered
 
 
-async def fetch_bbc_section(session: aiohttp.ClientSession, section: str) -> list[NewsStory]:
-    url = BBC_FEEDS.get(section)
-    if not url:
-        return []
-    return parse_feed(await _get(session, url), default_source="BBC News")
+def news_session() -> aiohttp.ClientSession:
+    """Many outlets at once, but never more than a few requests to one of them."""
+    connector = aiohttp.TCPConnector(ssl=ssl.create_default_context(), limit=24, limit_per_host=4)
+    return aiohttp.ClientSession(connector=connector)
 
 
-async def fetch_via_google_news(session: aiohttp.ClientSession, query: str, *,
-                                site: str = "", hours: int = 24,
-                                limit: int = 12) -> list[NewsStory]:
-    """Search feed, optionally pinned to one publisher.
+async def _get(session: aiohttp.ClientSession, url: str,
+               params: dict[str, str] | None = None) -> tuple[str, str]:
+    """The text at an address, and what went wrong if there is none."""
+    try:
+        async with session.get(
+            url,
+            params=params,
+            headers={
+                "User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9",
+                "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.8",
+            },
+            timeout=_REQUEST_TIMEOUT,
+            allow_redirects=True,
+        ) as resp:
+            if resp.status != 200:
+                return "", f"HTTP {resp.status}"
+            return await resp.text(errors="ignore"), ""
+    except asyncio.TimeoutError:
+        return "", "no answer in time"
+    except (aiohttp.ClientError, UnicodeError, LookupError, ValueError) as exc:
+        return "", type(exc).__name__
 
-    This is how CNN, AP and Reuters are reached: none of them has a working
-    public feed, so a ``site:`` restricted Google News search is the only
-    keyless route to their stories.
-    """
-    parts = [f"when:{hours}h", query]
-    if site:
-        parts.insert(0, f"site:{site}")
-    return parse_feed(
-        await _get(
-            session,
-            GOOGLE_NEWS_RSS,
-            params={"q": " ".join(p for p in parts if p), "hl": "en-US",
-                    "gl": "US", "ceid": "US:en"},
-        ),
-        limit=limit,
-        strip_suffix=True,
+
+async def _read_feed(session: aiohttp.ClientSession, url: str, hint: str) -> tuple[FeedCheck, list[NewsStory]]:
+    check = FeedCheck(feed_outlet(url), url)
+    xml_text, check.problem = await _get(session, url)
+    if not xml_text:
+        return check, []
+    stories = await asyncio.to_thread(parse_feed, xml_text, default_source=check.outlet, limit=40, hint=hint)
+    stories = [story for story in filter_trusted(stories) if is_news(story.title, story.url)]
+    check.stories = len(stories)
+    if not stories:
+        check.problem = "no stories in it"
+    return check, stories
+
+
+async def _read_coverage(session: aiohttp.ClientSession, url: str, params: dict[str, str]) -> list[list[Headline]]:
+    xml_text, problem = await _get(session, url, params)
+    if problem:
+        log.info("Google News did not answer (%s)", problem)
+    return await asyncio.to_thread(parse_coverage, xml_text) if xml_text else []
+
+
+async def read_news(session: aiohttp.ClientSession, *, max_age_hours: int = 24) -> News:
+    """Read every feed, and ask Google News which stories are carried widely."""
+    def edition(country: str, language: str) -> dict[str, str]:
+        return {"hl": language, "gl": country, "ceid": f"{country}:en"}
+
+    pages: list[tuple[str, dict[str, str]]] = [
+        (GOOGLE_NEWS_TOP, edition(*region)) for region in NEWS_REGIONS
+    ]
+    sections = sorted({topic for spec in TOPICS for topic in spec.google_topics})
+    pages += [(f"{GOOGLE_NEWS_TOPIC}/{topic}", edition(*region)) for region in POOL_REGIONS for topic in sections]
+    pages += [
+        (GOOGLE_NEWS_RSS, {"q": f"when:{max_age_hours}h {spec.query}", **edition("US", "en-US")})
+        for spec in TOPICS if not spec.google_topics
+    ]
+    read = await asyncio.gather(*(
+        _read_feed(session, url, hint) for hint, urls in FEEDS.items() for url in urls
+    ))
+    coverage = await asyncio.gather(*(_read_coverage(session, url, params) for url, params in pages))
+
+    seen: set[str] = set()
+    stories: list[NewsStory] = []
+    for _check, found in read:
+        for story in found:
+            if story.url not in seen:
+                seen.add(story.url)
+                stories.append(story)
+    stories = filter_fresh(stories, max_age_hours=max_age_hours * SLOW_TOPIC_DAYS)
+    checks = [check for check, _found in read]
+    failed = [check for check in checks if check.problem]
+    log.info(
+        "Read %d of %d news feeds: %d stories from %d outlets%s",
+        len(checks) - len(failed), len(checks), len(stories), len({story.source for story in stories}),
+        f". Not answering: {', '.join(sorted({check.outlet for check in failed}))}" if failed else "",
+    )
+    return News(
+        stories, [group for page in coverage for group in page], checks, sum(1 for page in coverage if page)
     )
 
 
-async def collect_pool(session: aiohttp.ClientSession, *, max_age_hours: int = 24,
-                       exclude_urls: set[str] | None = None) -> list[NewsStory]:
-    """Fetch the day's news worldwide, from vetted outlets only.
-
-    The pool is built from Google's curated topic sections across several
-    national editions. Earlier versions read a broadcaster's own sections plus
-    a general headline feed, which meant narrow categories -- law, education,
-    history -- were starved, because a general feed is mostly the day's top
-    politics. Sourcing each section separately gives every category its own
-    supply from the whole news web.
-
-    BBC's direct feeds are still read, because their summaries are real
-    sentences rather than Google's list of related headlines, but they are now
-    one source among many rather than the backbone.
-    """
-    exclude = exclude_urls or set()
-    groups: list[list[NewsStory]] = []
-
-    wanted = {t for spec in TOPICS for t in spec.google_topics}
-    for gl, hl in POOL_REGIONS:
-        for topic in sorted(wanted):
-            groups.append(await fetch_google_topic(session, topic, gl, hl))
-
-    for section in BBC_FEEDS:
-        groups.append(await fetch_bbc_section(session, section))
-
-    merged = dedupe_stories(groups)
-    merged = filter_trusted(merged)
-    merged = filter_fresh(merged, max_age_hours=max_age_hours)
-    return [story for story in merged if story.url not in exclude]
+def find_events(news: News, *, exclude_urls: set[str]) -> list[Event]:
+    """What happened, biggest first, without what was posted before."""
+    return group_events([story for story in news.stories if story.url not in exclude_urls], news.coverage)
 
 
-async def collect_topic(session: aiohttp.ClientSession, spec: TopicSpec, *,
-                        max_age_hours: int = 24, want: int = 3,
-                        exclude_urls: set[str] | None = None) -> list[NewsStory]:
-    """Search the news web for one category specifically.
-
-    Used to top up a category the shared pool left thin, and as the only
-    supply for the four that no curated section covers -- law, philosophy,
-    religion and history. Searching across editions rather than one means a
-    category is not limited to what one country's press happened to run.
-
-    Results pass the same allowlist and the same classifier as everything
-    else, so a search for "ethics" that returns a football story is rejected.
-    """
-    exclude = exclude_urls or set()
-    groups: list[list[NewsStory]] = []
-
-    for topic in spec.google_topics:
-        groups.append(await fetch_google_topic(session, topic, "US", "en-US"))
-    for section in spec.bbc_sections:
-        groups.append(await fetch_bbc_section(session, section))
-
-    for gl, hl in (("US", "en-US"), ("IN", "en-IN"), ("GB", "en-GB")):
-        xml = await _get(
-            session, GOOGLE_NEWS_RSS,
-            params={"q": f"when:{max_age_hours}h {spec.query}", "hl": hl,
-                    "gl": gl, "ceid": f"{gl}:en"},
-        )
-        groups.append(parse_feed(xml, limit=25, strip_suffix=True))
-        candidate = filter_fresh(filter_trusted(dedupe_stories(groups)),
-                                 max_age_hours=max_age_hours)
-        candidate = [c for c in candidate
-                     if c.url not in exclude and matches_topic(c, spec)]
-        if len(candidate) >= want:
-            return rank_stories(candidate)[:want]
-
-    merged = filter_fresh(filter_trusted(dedupe_stories(groups)),
-                          max_age_hours=max_age_hours)
-    keep = [c for c in merged if c.url not in exclude and matches_topic(c, spec)]
-    return rank_stories(keep)[:want]
+# Enough to explain a story from. A summary of one line is not.
+ENOUGH_MATERIAL = 350
 
 
-def rank_stories(stories: list[NewsStory]) -> list[NewsStory]:
-    """Major stories first.
-
-    How many independent trusted outlets ran a story is a far better measure
-    of importance than how recently it was filed, so outlet count leads and
-    recency breaks the tie.
-    """
-    return sorted(stories, key=lambda s: (s.outlet_count, -s.age_hours), reverse=True)
-
-
-async def hydrate_bodies(session: aiohttp.ClientSession, stories: list[NewsStory], *,
-                         max_chars: int = 1800) -> None:
-    """Fetch article text for stories whose feed gave no usable summary.
-
-    BBC supplies a summary in the feed, so only the Google News ones normally
-    need this. Fetching also resolves the aggregator redirect to the publisher's
-    own URL, which is what readers should be given.
-    """
-    targets = [s for s in stories if not s.summary]
-    if not targets:
-        return
-    for story in targets:
-        body, final_url = await fetch_article_text(session, story.url, max_chars=max_chars)
-        if body:
-            story.body = body
-        if final_url and final_url != story.url:
-            story.url = _normalise_url(final_url)
-            story.source = story.source or _domain(story.url)
+async def write_out(session: aiohttp.ClientSession, event: Event, lead: NewsStory) -> bool:
+    """Collect enough text to explain an event from. False if there is none."""
+    if len(lead.best_material) < ENOUGH_MATERIAL:
+        body, _final_url = await fetch_article_text(session, lead.url, max_chars=BODY_LIMIT)
+        if len(body) > len(lead.best_material):
+            lead.body = body
+    if len(lead.best_material) < ENOUGH_MATERIAL:
+        told = [f"{story.source}: {story.best_material}" for story in event.others(lead, 4) if story.best_material]
+        if told:
+            lead.body = "\n".join([f"{lead.source}: {lead.best_material}", *told])[:BODY_LIMIT]
+    return len(lead.best_material) >= 60
 
 
 def topic_weight(stories: list[NewsStory]) -> tuple[int, int, float]:

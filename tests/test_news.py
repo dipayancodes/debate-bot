@@ -7,11 +7,11 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from cogs.news import DISCORD_LIMIT, TOPIC_BUDGET, build_header, render_topic_message
+from utils.news_events import group_events
 from utils.news_feeds import (
     TOPICS,
     TOPICS_BY_KEY,
     NewsStory,
-    dedupe_stories,
     filter_fresh,
     matches_topic,
     parse_feed,
@@ -96,19 +96,14 @@ def test_fresh_stories_come_back_newest_first() -> None:
     assert [s.title for s in filter_fresh([old, new])] == ["Newer", "Older"]
 
 
-def test_the_same_story_from_two_outlets_becomes_one_with_both_links() -> None:
+def test_the_same_story_from_two_outlets_becomes_one_event() -> None:
     bbc = _story("Congress overturns veto on Epstein files law", "https://bbc/1")
     cnn = _story("Congress overturns veto on Epstein files law", "https://cnn/1",
                  source="CNN")
-    merged = dedupe_stories([[bbc], [cnn]])
-    assert len(merged) == 1
-    assert "https://cnn/1" in merged[0].extra_urls
-
-
-def test_identical_urls_are_never_posted_twice() -> None:
-    a = _story("One", "https://a/1")
-    b = _story("Different headline entirely about other things", "https://a/1")
-    assert len(dedupe_stories([[a], [b]])) == 1
+    events = group_events([bbc, cnn])
+    assert len(events) == 1
+    assert events[0].size == 2
+    assert events[0].others(bbc) == [cnn]
 
 
 def test_broad_section_is_filtered_down_to_the_narrow_topic() -> None:
@@ -260,34 +255,14 @@ def test_every_debate_forum_has_a_topic() -> None:
     assert len({s.key for s in TOPICS}) == 15
 
 
-def test_topics_without_a_section_feed_are_marked_wide_only() -> None:
-    """These have no BBC section, so they must be allowed to search wider.
-
-    Society is deliberately not among them: it now takes BBC's general UK
-    feed, which is where the crime and local news that was polluting politics
-    actually belongs.
-    """
-    for key in ("philosophy", "religion", "history"):
-        assert TOPICS_BY_KEY[key].wide_only, key
-        assert TOPICS_BY_KEY[key].query, f"{key} needs search terms"
-
-
-def test_every_topic_has_a_query_to_fall_back_on() -> None:
-    for spec in TOPICS:
-        assert spec.query, f"{spec.key} has no fallback query"
-        assert spec.heading.isupper()
+def test_topics_in_which_little_happens_look_back_further() -> None:
+    assert {spec.key for spec in TOPICS if spec.slow} == {"philosophy", "religion", "history"}
 
 
 def test_every_topic_has_classification_terms() -> None:
     """A topic with no include terms can never be reached by the classifier."""
     for spec in TOPICS:
         assert spec.include, f"{spec.key} has no include terms"
-
-
-def test_society_takes_the_general_uk_feed() -> None:
-    """General UK news is crime and local incidents; it belongs here."""
-    assert "uk" in TOPICS_BY_KEY["society"].bbc_sections
-    assert "uk" not in TOPICS_BY_KEY["politics"].bbc_sections
 
 
 @pytest.mark.parametrize("spec", TOPICS, ids=lambda s: s.key)
@@ -399,9 +374,14 @@ def test_single_message_wrapper_still_returns_the_first() -> None:
 from utils.news_feeds import (  # noqa: E402
     MIN_TOPIC_SCORE,
     classify_story,
-    distribute,
+    file_events,
     score_topic,
 )
+
+
+def distribute(stories: list[NewsStory]) -> dict[str, list[NewsStory]]:
+    filed = file_events(group_events(stories))
+    return {topic: [event.lead() for event in events] for topic, events in filed.items()}
 
 
 def _classify(title: str, summary: str = "") -> str:
@@ -579,7 +559,7 @@ def test_plurals_match_their_singular_term() -> None:
 # unreliable sites, so anything built on exclusion leaks.
 # --------------------------------------------------------------------------
 
-from utils.news_feeds import filter_trusted, rank_stories  # noqa: E402
+from utils.news_feeds import filter_trusted  # noqa: E402
 from utils.news_sources import (  # noqa: E402
     TRUSTED_REGIONS,
     TRUSTED_SOURCES,
@@ -673,22 +653,21 @@ def test_outlet_count_measures_how_widely_a_story_was_covered() -> None:
 
 def test_widely_covered_stories_rank_above_recent_ones() -> None:
     """Coverage beats recency: that is what makes a story major."""
-    widely = _story("Covered everywhere", "https://a/1", hours=8)
-    widely.extra_urls = ["https://b/1", "https://c/1"]
-    recent = _story("Just filed, nobody else has it", "https://d/1", hours=1)
-    assert rank_stories([recent, widely])[0].title == "Covered everywhere"
+    widely = [
+        _story("Parliament votes to ban plastic bags", f"https://{outlet}/1", hours=8, source=outlet)
+        for outlet in ("Reuters", "DW", "CNN")
+    ]
+    recent = _story("Senate election campaign opens in Kenya", "https://d/1", hours=1)
+    first, second = file_events(group_events([recent, *widely]))["politics"]
+    assert first.size == 3 and second.size == 1
 
 
 def test_the_more_authoritative_outlet_is_cited_first() -> None:
     """Wire services outrank papers that ran the same wire copy."""
-    paper = _sourced("UN votes on mandate", "https://news.google.com/a1",
-                     "https://www.ndtv.com")
-    wire = _sourced("UN votes on mandate", "https://news.google.com/a2",
-                    "https://www.reuters.com")
-    merged = filter_trusted(dedupe_stories([[paper], [wire]]))
-    assert len(merged) == 1
-    assert merged[0].source == "Reuters"
-    assert merged[0].outlet_count == 2
+    paper = _story("UN votes on mandate", "https://www.ndtv.com/a1", source="NDTV")
+    wire = _story("UN votes on mandate", "https://www.reuters.com/a2", source="Reuters")
+    event, = group_events([paper, wire])
+    assert event.lead() is wire
 
 
 def test_the_allowlist_spans_more_than_the_anglosphere() -> None:
@@ -829,30 +808,20 @@ async def test_autocomplete_never_exceeds_discords_limit() -> None:
 # Per-category sourcing
 # --------------------------------------------------------------------------
 
-def test_every_category_has_a_source_of_its_own() -> None:
-    """A category with neither a curated section nor a query is unreachable."""
+def test_every_category_has_feeds_and_a_measure_of_its_own() -> None:
+    """A category without its own feeds starves on front pages alone."""
+    from utils.news_sources import FEEDS, feed_outlet
     for spec in TOPICS:
-        assert spec.google_topics or spec.query, spec.key
+        assert spec.google_topics or " OR " in spec.query, spec.key
+        assert len({feed_outlet(url) for url in FEEDS[spec.key]}) >= 5, spec.key
+    assert set(FEEDS) == {""} | {spec.key for spec in TOPICS}
 
 
-def test_categories_without_a_curated_section_still_have_a_search() -> None:
-    for key in ("law", "philosophy", "religion", "history", "education"):
-        spec = TOPICS_BY_KEY[key]
-        assert not spec.google_topics
-        assert len(spec.query) > 20, f"{key} needs a real search query"
-
-
-def test_queries_are_search_expressions_not_keyword_soup() -> None:
-    """Bare term lists match loosely; OR expressions target the category."""
-    for spec in TOPICS:
-        assert " OR " in spec.query, f"{spec.key}: {spec.query!r}"
-
-
-def test_the_pool_draws_on_several_editions_and_sections() -> None:
-    from utils.news_feeds import POOL_REGIONS
+def test_what_is_big_is_asked_in_several_countries() -> None:
+    from utils.news_feeds import NEWS_REGIONS, POOL_REGIONS
     sections = {t for spec in TOPICS for t in spec.google_topics}
-    assert len(POOL_REGIONS) >= 3, "one edition gives a one-country digest"
-    assert len(sections) >= 6, "narrow categories starve on a general feed alone"
+    assert len(POOL_REGIONS) >= 3 and len(NEWS_REGIONS) >= 6
+    assert len(sections) >= 6
 
 
 def test_business_and_sport_map_to_their_own_curated_sections() -> None:

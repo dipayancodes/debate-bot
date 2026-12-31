@@ -2782,18 +2782,16 @@ class Database:
     # Daily news digest
     # ------------------------------------------------------------------
 
-    async def get_recent_news_urls(
-        self, guild_id: int, *, within_days: int = 7
-    ) -> set[str]:
-        """URLs posted recently, used to keep a digest from repeating itself."""
+    async def get_recent_news(self, guild_id: int, *, within_days: int = 7) -> dict[str, str]:
+        """The headline of every link posted recently, so a digest does not repeat itself."""
         cutoff = time.time() - within_days * 86400
         async with self._lock:
             cur = await self._conn.execute(
-                "SELECT url FROM posted_news WHERE guild_id = ? AND posted_at >= ?",
+                "SELECT url, title FROM posted_news WHERE guild_id = ? AND posted_at >= ?",
                 (guild_id, cutoff),
             )
             rows = await cur.fetchall()
-        return {row[0] for row in rows}
+        return {row[0]: row[1] or "" for row in rows}
 
     async def record_posted_news(
         self, guild_id: int, items: list[tuple[str, str, str]], *, keep_days: int = 30

@@ -1,8 +1,13 @@
 """Daily news digest for the announcement channel.
 
 Posts one digest a day at 00:00 UTC: a short anchor-style header that pings the
-news role, then one plain-text message per debate topic, each carrying that
-topic's freshest stories rewritten in plain English with bare source links.
+news role, then one or two plain-text messages per debate topic, each carrying
+that topic's biggest stories rewritten in plain English with bare source links.
+
+How a story gets in: more than a hundred outlets are read through their own
+feeds, stories about the same event are put together, and the events that most
+newsrooms carry lead their topic. An AI model has the last word on what is big
+and which topic it belongs to.
 
 Three constraints shape the design, and all three are Discord's rather than
 ours:
@@ -27,6 +32,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
@@ -34,24 +41,39 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from utils.news_events import Event, looks_posted, words_of
 from utils.news_feeds import (
     TOPICS,
+    News,
     NewsStory,
     TopicSpec,
-    collect_pool,
-    collect_topic,
-    distribute,
-    rank_stories,
-    hydrate_bodies,
+    file_events,
+    find_events,
+    news_session,
+    read_news,
     topic_weight,
+    write_out,
 )
-from utils.search_and_ai import rewrite_news_stories
+from utils.news_sources import outlet_key, region_counts, source_name
+from utils.search_and_ai import choose_news_events, rewrite_news_stories
 
 log = logging.getLogger(__name__)
 
 DISCORD_LIMIT = 2000
 # Leave room for the topic heading and a safety margin against a long headline.
 TOPIC_BUDGET = 1900
+
+# Reading a hundred outlets and writing sixty explanations takes a while, most
+# of it waiting for the AI account's limit per minute. The digest is prepared
+# this long before it is due, so that it still arrives on the hour.
+PREPARE_AHEAD = timedelta(minutes=25)
+# How long after the hour it may still wait for the AI.
+LATEST = timedelta(minutes=10)
+# How many events per topic the model can choose from, and how many it names
+# beyond what is needed, for stories that turn out to have no text.
+SHORTLIST, SPARE = 9, 2
+# Several previews in a row read the feeds once.
+KEEP_NEWS_SECONDS = 600
 
 # Rotated so the digest does not open with the same sentence every morning.
 # Plain prose on purpose: this is the line a phone notification previews.
@@ -81,9 +103,13 @@ def build_header(role_mention: str, when: datetime, *, topic_count: int,
     )
 
 
-def _story_block(story: NewsStory, body: str) -> str:
-    links = " · ".join(f"<{u}>" for u in [story.url, *story.extra_urls][:3])
-    return f"## {story.title}\n{body}\n{links}\n\n"
+MOST_LINKS = 3
+
+
+def _story_block(story: NewsStory, body: str, links_shown: int = MOST_LINKS) -> str:
+    sources = [(story.source, story.url), *((source_name(url), url) for url in story.extra_urls)][:links_shown]
+    links = " · ".join(f"{name} <{url}>" for name, url in sources)
+    return f"## {story.title}\n{body}\nSource{'s' if len(sources) > 1 else ''}: {links}\n\n"
 
 
 def render_topic_messages(spec: TopicSpec, stories: list[NewsStory], *,
@@ -95,14 +121,22 @@ def render_topic_messages(spec: TopicSpec, stories: list[NewsStory], *,
     them no longer fit in a single 2,000-character message. Continuing into a
     second message keeps both things the digest is for -- covering the day's
     stories, and explaining each one properly -- instead of trading one away.
+    When they do not all fit into that, the links to further outlets give way.
 
     Returns ``(text, stories_included)`` pairs so only stories that actually
     appear get recorded as posted; anything left over stays eligible tomorrow.
     """
     pending = [s for s in stories if (s.best_text or "").strip()]
-    if not pending:
-        return []
+    messages: list[tuple[str, list[NewsStory]]] = []
+    for links_shown in range(MOST_LINKS, 0, -1):
+        messages = _lay_out(spec, pending, budget, max_messages, links_shown)
+        if sum(len(used) for _text, used in messages) == len(pending):
+            break
+    return messages
 
+
+def _lay_out(spec: TopicSpec, pending: list[NewsStory], budget: int, max_messages: int,
+             links_shown: int) -> list[tuple[str, list[NewsStory]]]:
     messages: list[tuple[str, list[NewsStory]]] = []
     index = 0
     while index < len(pending) and len(messages) < max_messages:
@@ -112,13 +146,13 @@ def render_topic_messages(spec: TopicSpec, stories: list[NewsStory], *,
         while index < len(pending):
             story = pending[index]
             body = (story.best_text or "").strip()
-            block = _story_block(story, body)
+            block = _story_block(story, body, links_shown)
             if len(out) + len(block) > budget:
                 if used:
                     break  # carry this story into the next message
                 # A single story that overflows an empty message is trimmed
                 # rather than dropped, cutting at a sentence end where possible.
-                room = budget - len(out) - len(_story_block(story, "")) - 1
+                room = budget - len(out) - len(_story_block(story, "", links_shown)) - 1
                 if room < 120:
                     index += 1
                     break
@@ -126,7 +160,7 @@ def render_topic_messages(spec: TopicSpec, stories: list[NewsStory], *,
                 cut = max(trimmed.rfind(". "), trimmed.rfind("! "), trimmed.rfind("? "))
                 if cut > 100:
                     trimmed = trimmed[: cut + 1]
-                block = _story_block(story, trimmed.rstrip())
+                block = _story_block(story, trimmed.rstrip(), links_shown)
             out += block
             used.append(story)
             index += 1
@@ -144,6 +178,12 @@ def render_topic_message(spec: TopicSpec, stories: list[NewsStory], *,
     return rendered[0] if rendered else ("", [])
 
 
+def next_posting(now: datetime, hour: int) -> datetime:
+    """When the next digest is due. During the due minute itself, that is now."""
+    due = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+    return due if now < due + timedelta(minutes=1) else due + timedelta(days=1)
+
+
 class NewsCog(commands.Cog):
     """Collects, rewrites and posts the daily news digest."""
 
@@ -151,6 +191,7 @@ class NewsCog(commands.Cog):
         self.bot = bot
         self._running = False
         self._last_run_date: str = ""
+        self._news: tuple[float, News] | None = None
 
     async def cog_load(self) -> None:
         self.news_loop.start()
@@ -164,7 +205,7 @@ class NewsCog(commands.Cog):
 
     @tasks.loop(minutes=1)
     async def news_loop(self) -> None:
-        """Fire once at the configured UTC hour.
+        """Prepare the digest shortly before the configured UTC hour, and post it then.
 
         A minute loop with a date guard rather than ``tasks.loop(time=...)``:
         it survives a restart in the middle of the target minute without either
@@ -174,14 +215,13 @@ class NewsCog(commands.Cog):
         if not getattr(cfg, "news_enabled", True) or not cfg.news_channel_id:
             return
         now = datetime.now(timezone.utc)
-        if now.hour != getattr(cfg, "news_hour_utc", 0) or now.minute != 0:
+        due = next_posting(now, getattr(cfg, "news_hour_utc", 0))
+        day = due.strftime("%Y-%m-%d")
+        if due - now > PREPARE_AHEAD or self._last_run_date == day:
             return
-        today = now.strftime("%Y-%m-%d")
-        if self._last_run_date == today:
-            return
-        self._last_run_date = today
+        self._last_run_date = day
         try:
-            await self.run_digest()
+            await self.run_digest(due=due)
         except Exception:
             log.exception("Daily news digest failed")
 
@@ -231,73 +271,88 @@ class NewsCog(commands.Cog):
     # The digest
     # ------------------------------------------------------------------
 
-    async def gather(self, *, exclude: set[str], per_topic: int,
-                     max_age_hours: int) -> list[tuple[TopicSpec, list[NewsStory]]]:
-        """Collect, classify and rewrite. Returns only topics with stories.
+    async def gather(self, *, exclude: set[str], per_topic: int, max_age_hours: int,
+                     posted_titles: list[str] | None = None, only: TopicSpec | None = None,
+                     deadline: float = 0.0) -> list[tuple[TopicSpec, list[NewsStory]]]:
+        """Find the day's biggest news per topic and write it out.
 
-        Everything is pulled into one pool and then filed by what the story is
-        about, rather than by which feed carried it. A topic left short after
-        that gets a targeted search of its own.
+        Returns only topics with stories. ``deadline`` is until when it may
+        wait for the AI account's limit; without one it does not wait.
         """
+        specs = [only] if only else list(TOPICS)
         collected: list[tuple[TopicSpec, list[NewsStory]]] = []
-        seen: set[str] = set(exclude)
+        async with news_session() as session:
+            news = await self._read_news(session, max_age_hours)
 
-        async with aiohttp.ClientSession() as session:
-            try:
-                pool = await collect_pool(
-                    session, max_age_hours=max_age_hours, exclude_urls=seen
-                )
-            except Exception as exc:
-                log.warning("Building the news pool failed: %s", exc)
-                pool = []
-            buckets = distribute(pool)
-            log.info("News pool: %d stories classified into %d topics",
-                     len(pool), len(buckets))
+            def sort_out() -> dict[str, list[Event]]:
+                posted = [set(words_of(title)) for title in posted_titles or ()]
+                events = [event for event in find_events(news, exclude_urls=exclude)
+                          if not looks_posted(event.lead().title, posted)]
+                return file_events(events, max_age_hours=max_age_hours)
 
-            for spec in TOPICS:
-                stories = rank_stories(buckets.get(spec.key, []))[:per_topic]
-                if len(stories) < per_topic:
-                    # Thin bucket: search specifically for this topic. Normal
-                    # for history, philosophy and religion, which no section
-                    # feed covers.
-                    try:
-                        extra = await collect_topic(
-                            session, spec, max_age_hours=max_age_hours,
-                            want=per_topic - len(stories),
-                            exclude_urls=seen | {s.url for s in stories},
-                        )
-                        stories.extend(extra)
-                    except Exception as exc:
-                        log.warning("Top-up search for %s failed: %s", spec.key, exc)
-                if not stories:
+            # Some thousand stories take a second or two, in which the bot must stay responsive.
+            filed = await asyncio.to_thread(sort_out)
+            log.info("News filed: %s", ", ".join(f"{key} {len(found)}" for key, found in filed.items()) or "none")
+
+            chosen = await self._choose(
+                {spec.key: filed[spec.key] for spec in specs if spec.key in filed},
+                want=per_topic + SPARE, deadline=deadline,
+            )
+            quoted: Counter[str] = Counter()
+            for spec in specs:
+                stories = await self._write_topic(session, chosen.get(spec.key, []), per_topic, quoted)
+                if stories:
+                    collected.append((spec, stories))
+                else:
                     log.info("No fresh stories for %s; skipping", spec.key)
-                    continue
-                try:
-                    await hydrate_bodies(session, stories)
-                except Exception as exc:
-                    log.debug("Body fetch for %s failed: %s", spec.key, exc)
-                # Claim these URLs so one story cannot appear under two topics.
-                seen.update(s.url for s in stories)
-                collected.append((spec, stories))
 
         for spec, stories in collected:
-            await self._rewrite(spec, stories)
+            await self._rewrite(spec, stories, deadline)
         return collected
 
-    async def _rewrite(self, spec: TopicSpec, stories: list[NewsStory]) -> None:
+    async def _read_news(self, session: aiohttp.ClientSession, max_age_hours: int) -> News:
+        if self._news is None or time.monotonic() - self._news[0] > KEEP_NEWS_SECONDS:
+            self._news = (time.monotonic(), await read_news(session, max_age_hours=max_age_hours))
+        return self._news[1]
+
+    async def _choose(self, filed: dict[str, list[Event]], *, want: int, deadline: float) -> dict[str, list[Event]]:
+        """The biggest events per topic, chosen by the model or else by coverage."""
+        numbered: dict[str, Event] = {}
+        listed: dict[str, list[tuple[str, int, str]]] = {}
+        for topic, events in filed.items():
+            for event in events[:SHORTLIST]:
+                name = f"e{len(numbered) + 1}"
+                numbered[name] = event
+                listed.setdefault(topic, []).append((name, event.size, event.lead().title))
+        chosen = await choose_news_events(self.bot.config, listed, want=want, deadline=deadline)
+        if chosen is None:
+            return {topic: events[:want] for topic, events in filed.items()}
+        return {topic: [numbered[name] for name in names] for topic, names in chosen.items()}
+
+    async def _write_topic(self, session: aiohttp.ClientSession, events: list[Event], per_topic: int,
+                           quoted: Counter[str]) -> list[NewsStory]:
+        """The first events that have something to say, quoting as many different outlets as possible."""
+        leads: list[NewsStory] = []
+        for event in events:
+            lead = event.lead(quoted)
+            others = event.others(lead, 2, quoted)
+            quoted.update(outlet_key(story.source) for story in (lead, *others))
+            lead.extra_urls, lead.carried_by = [story.url for story in others], event.size
+            leads.append(lead)
+        ready = await asyncio.gather(
+            *(write_out(session, event, lead) for event, lead in zip(events, leads)), return_exceptions=True
+        )
+        return [lead for lead, ok in zip(leads, ready) if ok is True][:per_topic]
+
+    async def _rewrite(self, spec: TopicSpec, stories: list[NewsStory], deadline: float = 0.0) -> None:
         payload = [
-            {
-                "id": str(i),
-                "title": s.title,
-                "material": s.body or s.summary,
-            }
-            for i, s in enumerate(stories)
-            if (s.body or s.summary)
+            {"id": str(i), "title": s.title, "material": s.best_material}
+            for i, s in enumerate(stories) if s.best_material
         ]
         if not payload:
             return
         try:
-            rewrites = await rewrite_news_stories(self.bot.config, spec.heading, payload)
+            rewrites = await rewrite_news_stories(self.bot.config, spec.heading, payload, deadline=deadline)
         except Exception as exc:
             log.warning("Rewrite call for %s failed: %s", spec.key, exc)
             return
@@ -307,8 +362,11 @@ class NewsCog(commands.Cog):
                 story.rewritten = text
 
     async def run_digest(self, *, channel: discord.abc.Messageable | None = None,
-                         announce: bool = True) -> dict[str, int]:
-        """Build and post the digest. Returns a small summary for logging."""
+                         announce: bool = True, due: datetime | None = None) -> dict[str, int]:
+        """Build and post the digest, at ``due`` if that is still ahead.
+
+        Returns a small summary for logging.
+        """
         cfg = self.bot.config
         guild_id = cfg.guild_id or 0
         target = channel
@@ -325,13 +383,15 @@ class NewsCog(commands.Cog):
             return {"topics": 0, "stories": 0}
         self._running = True
         try:
-            exclude = await self.bot.db.get_recent_news_urls(
+            posted_before = await self.bot.db.get_recent_news(
                 guild_id, within_days=getattr(cfg, "news_dedupe_days", 7)
             )
             collected = await self.gather(
-                exclude=exclude,
+                exclude=set(posted_before),
+                posted_titles=list(posted_before.values()),
                 per_topic=getattr(cfg, "news_stories_per_topic", 4),
                 max_age_hours=getattr(cfg, "news_max_age_hours", 24),
+                deadline=((due or datetime.now(timezone.utc)) + LATEST).timestamp(),
             )
             if not collected:
                 log.warning("News digest found no fresh stories in any topic")
@@ -347,11 +407,13 @@ class NewsCog(commands.Cog):
             if not rendered:
                 return {"topics": 0, "stories": 0}
 
+            if due is not None:
+                await discord.utils.sleep_until(due)
             total_stories = sum(len(used) for _, _, used in rendered)
             topic_count = len({spec.key for spec, _, _ in rendered})
             header = build_header(
                 self._role_mention(),
-                datetime.now(timezone.utc),
+                max(datetime.now(timezone.utc), due) if due else datetime.now(timezone.utc),
                 topic_count=topic_count,
                 story_count=total_stories,
             )
@@ -366,7 +428,7 @@ class NewsCog(commands.Cog):
             for spec, text, used in rendered:
                 sent = await self._send(target, text)
                 if sent is not None:
-                    posted.extend((s.url, spec.key, s.title) for s in used)
+                    posted.extend((url, spec.key, s.title) for s in used for url in (s.url, *s.extra_urls))
                 # Stay well clear of the per-channel send rate limit.
                 await asyncio.sleep(1.2)
 
@@ -376,6 +438,7 @@ class NewsCog(commands.Cog):
             return {"topics": topic_count, "stories": total_stories}
         finally:
             self._running = False
+            self._news = None  # some thousand stories, not needed until tomorrow
 
     # ------------------------------------------------------------------
     # Discord plumbing
@@ -474,22 +537,18 @@ class NewsCog(commands.Cog):
                 ephemeral=True,
             )
             return
-        async with aiohttp.ClientSession() as session:
-            spec = specs[0]
-            stories = await collect_topic(
-                session, spec,
-                max_age_hours=getattr(cfg, "news_max_age_hours", 24),
-                want=getattr(cfg, "news_stories_per_topic", 4),
-            )
-            if stories:
-                await hydrate_bodies(session, stories)
-        if not stories:
+        spec = specs[0]
+        collected = await self.gather(
+            exclude=set(), only=spec, per_topic=getattr(cfg, "news_stories_per_topic", 4),
+            max_age_hours=getattr(cfg, "news_max_age_hours", 24), deadline=time.time() + 180,
+        )
+        if not collected:
             await interaction.followup.send(
                 f"No fresh stories found for **{spec.heading}** right now.",
                 ephemeral=True,
             )
             return
-        await self._rewrite(spec, stories)
+        stories = collected[0][1]
         rendered = render_topic_messages(spec, stories)
         if not rendered:
             await interaction.followup.send("Nothing renderable.", ephemeral=True)
@@ -507,36 +566,39 @@ class NewsCog(commands.Cog):
     async def news_sources(self, interaction: discord.Interaction) -> None:
         """Verify every feed from where the bot actually runs."""
         await interaction.response.defer(ephemeral=True, thinking=True)
-        from utils.news_feeds import (
-            BBC_FEEDS, NEWS_REGIONS, fetch_bbc_section, fetch_regional_top,
-            filter_trusted,
-        )
-        from utils.news_sources import TRUSTED_SOURCES, region_counts
+        async with news_session() as session:
+            news = await read_news(session, max_age_hours=getattr(self.bot.config, "news_max_age_hours", 24))
+        self._news = (time.monotonic(), news)
+        await interaction.followup.send(sources_report(news), ephemeral=True, suppress_embeds=True)
 
-        lines: list[str] = []
-        pool: list[NewsStory] = []
-        async with aiohttp.ClientSession() as session:
-            for gl, hl in NEWS_REGIONS:
-                got = await fetch_regional_top(session, gl, hl)
-                kept = filter_trusted(got)
-                pool.extend(kept)
-                lines.append(f"{'OK  ' if got else 'FAIL'} {gl} edition: "
-                             f"{len(got)} items, {len(kept)} from vetted outlets")
-            for section in BBC_FEEDS:
-                got = await fetch_bbc_section(session, section)
-                pool.extend(filter_trusted(got))
-                lines.append(f"{'OK  ' if got else 'FAIL'} BBC {section}: {len(got)}")
 
-        spread = region_counts([s.trust_url for s in pool])
-        lines.append("")
-        lines.append(f"allowlist: {len(set(TRUSTED_SOURCES))} outlets")
-        lines.append("coverage by region: " + ", ".join(
-            f"{k}={v}" for k, v in sorted(spread.items(), key=lambda kv: -kv[1])
-        ))
-        body = "\n".join(lines)
-        await interaction.followup.send(
-            f"**Feed check**\n```\n{body[:1800]}\n```", ephemeral=True
-        )
+def sources_report(news: News) -> str:
+    """Which outlets answered, and which feeds did not."""
+    working = [feed for feed in news.feeds if not feed.problem]
+    broken = [feed for feed in news.feeds if feed.problem]
+    outlets = {feed.outlet for feed in working}
+    silent = sorted({feed.outlet for feed in broken} - outlets)
+    spread = region_counts([story.url for story in news.stories])
+    lines = [
+        f"**{len(outlets)} outlets answered**, through {len(working)} of {len(news.feeds)} feeds, "
+        f"with {len(news.stories)} stories from the last days.",
+        f"Google News answered on {news.google_pages} pages about which stories are carried widely.",
+        "By region: " + ", ".join(
+            f"{region} {count}" for region, count in sorted(spread.items(), key=lambda pair: -pair[1])
+        ),
+    ]
+    if silent:
+        lines.append(f"Outlets with no working feed: {', '.join(silent)}")
+    if broken:
+        lines.append("Feeds that did not work (they are skipped):")
+    text = "\n".join(lines)
+    for feed in broken:
+        line = f"\n- {feed.outlet}: {feed.problem} <{feed.url}>"
+        if len(text) + len(line) > DISCORD_LIMIT - 40:
+            text += "\n- and more"
+            break
+        text += line
+    return text
 
 
 async def setup(bot: commands.Bot) -> None:
