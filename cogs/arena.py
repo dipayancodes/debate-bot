@@ -848,6 +848,9 @@ class ArenaCog(commands.Cog):
     @tournament_group.command(name="schedule", description="Post tournament schedule notice")
     @app_commands.guild_only()
     async def tourney_schedule(self, interaction: discord.Interaction, details: str) -> None:
+        if not isinstance(interaction.user, discord.Member) or not _has_tournament_role(interaction.user, self.bot):
+            await interaction.response.send_message("Tournament Directors / Admins only.", ephemeral=True)
+            return
         await interaction.response.send_message(
             embed=make_embed(title="🗓️ Tournament Schedule", description=details, color=Colors.INFO)
         )
@@ -855,6 +858,9 @@ class ArenaCog(commands.Cog):
     @tournament_group.command(name="announce", description="Post an announcement to #tournament-announcements")
     @app_commands.guild_only()
     async def tourney_announce(self, interaction: discord.Interaction, message: str) -> None:
+        if not isinstance(interaction.user, discord.Member) or not _has_tournament_role(interaction.user, self.bot):
+            await interaction.response.send_message("Tournament Directors / Admins only.", ephemeral=True)
+            return
         assert interaction.guild is not None
         ch = resolve_channel(interaction.guild, "tournament-announcements", self.bot.config)
         embed = make_embed(title="📢 Tournament Announcement", description=message, color=Colors.PRIMARY)

@@ -25,6 +25,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.automation import permission_names
+from utils.command_replies import used_in
 from utils.embeds import Colors, discord_ts
 from utils.log_hub import ErrorReporter
 from utils.registry import LOGS_CATEGORY
@@ -715,7 +716,7 @@ class ServerLogsCog(commands.Cog):
             self.hub.line(
                 interaction.guild, "command-logs",
                 f"{person(interaction.user.id, interaction.user)} used `{self._command_text(interaction)}` "
-                f"in <#{interaction.channel_id}>",
+                f"in <#{used_in(interaction)}>",
             )
 
     @commands.Cog.listener()
@@ -731,7 +732,7 @@ class ServerLogsCog(commands.Cog):
         self.hub.line(
             interaction.guild, "command-logs",
             f"⚠️ {person(interaction.user.id, interaction.user)} tried `{self._command_text(interaction)}` "
-            f"in <#{interaction.channel_id}> ({why})",
+            f"in <#{used_in(interaction)}> ({why})",
         )
 
     # ------------------------------------------------------------------

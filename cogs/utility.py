@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import math
 import re
 import time
 from typing import TYPE_CHECKING, Any
@@ -186,6 +187,11 @@ class _HelpSectionButton(discord.ui.Button):
         await view.switch(interaction, self.section)
 
 
+def _websocket_time(bot: DebateBot) -> str:
+    """How fast Discord answers. Unknown until it has answered once after a start."""
+    return f"{round(bot.latency * 1000)} ms" if math.isfinite(bot.latency) else "not measured yet"
+
+
 class PingView(discord.ui.View):
     """Interactive refresh button for /ping."""
 
@@ -200,12 +206,11 @@ class PingView(discord.ui.View):
         start = time.perf_counter()
         await interaction.response.defer()
         api_ms = round((time.perf_counter() - start) * 1000)
-        ws_ms = round(self.bot.latency * 1000)
         uptime = int(time.time() - self.bot.started_at)
         embed = make_embed(
             title="🏓 Pong!",
             description=(
-                f"**WebSocket:** `{ws_ms} ms`\n"
+                f"**WebSocket:** `{_websocket_time(self.bot)}`\n"
                 f"**API Round-trip:** `{api_ms} ms`\n"
                 f"**Uptime:** `{uptime}s`"
             ),
@@ -427,11 +432,10 @@ class UtilityCog(commands.Cog):
 
     @app_commands.command(name="ping", description="Check bot latency and uptime")
     async def ping_cmd(self, interaction: discord.Interaction) -> None:
-        ws_ms = round(self.bot.latency * 1000)
         uptime = int(time.time() - self.bot.started_at)
         embed = make_embed(
             title="🏓 Pong!",
-            description=f"**WebSocket:** `{ws_ms} ms`\n**Uptime:** `{uptime}s`",
+            description=f"**WebSocket:** `{_websocket_time(self.bot)}`\n**Uptime:** `{uptime}s`",
             color=Colors.SUCCESS,
         )
         await interaction.response.send_message(embed=embed, view=PingView(self.bot))

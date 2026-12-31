@@ -27,6 +27,7 @@ from cogs.topics import DailyTopicButton, SuggestReviewButton, WeeklyTopicButton
 from cogs.utility import AckButton
 from config import Config, load_config
 from database import Database
+from utils.command_replies import MemberCommandTree
 from utils.log_hub import LogHub
 from utils.progression import apply_threshold_overrides
 from utils.registry import ObjectRegistry
@@ -76,7 +77,8 @@ class DebateBot(commands.Bot):
         intents.message_content = True
         intents.voice_states = True
         super().__init__(
-            command_prefix=commands.when_mentioned, intents=intents, max_messages=REMEMBERED_MESSAGES
+            command_prefix=commands.when_mentioned, intents=intents, max_messages=REMEMBERED_MESSAGES,
+            tree_cls=MemberCommandTree,
         )
         self.config = config
         self.db = db
