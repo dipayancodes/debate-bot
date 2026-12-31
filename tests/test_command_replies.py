@@ -124,6 +124,7 @@ class Discord:
         self.sent: list[tuple[str, Any, dict[str, Any]]] = []
         self.edits: list[dict[str, Any]] = []
         self.refuse_posts = False
+        self.refused = 0
         seen = self
 
         async def defer(self: Any, *, ephemeral: bool = False, thinking: bool = False) -> None:
@@ -147,6 +148,7 @@ class Discord:
 
         async def post(self: Any, content: Any = None, **options: Any) -> Any:
             if seen.refuse_posts:
+                seen.refused += 1
                 raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Access")  # type: ignore[arg-type]
             seen.sent.append((f"post in {self.id}", content, options))
 
@@ -330,6 +332,10 @@ async def test_a_picture_that_cannot_be_posted_still_reaches_the_member(
     options = sent.sent[1][2]
     assert options["ephemeral"] is True
     assert options["file"].fp.read() == b"the picture" and options["file"].description == "Rank"
+
+    await interaction.followup.send("And one more thing")
+    assert sent.what() == ["wait", "later", "later"] and sent.sent[2][2]["ephemeral"] is True
+    assert sent.refused == 1        # the channel is not tried again for the same command
 
 
 @pytest.mark.asyncio

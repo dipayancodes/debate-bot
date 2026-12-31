@@ -109,6 +109,11 @@ async def test_a_new_rank_is_posted_with_a_ping_and_a_card(db: Database) -> None
     assert pings.users == [asha] and not pings.roles and not pings.everyone
     assert _picture(post) == (1100, 580)
 
+    await server.cog.on_rank_reached(asha, 2)       # the role was taken away and came back
+    assert len(server.posts()) == 1
+    await server.cog.on_rank_reached(asha, 3)
+    assert len(server.posts()) == 2
+
 
 @pytest.mark.parametrize("index", range(len(PROGRESSION_RANKS)))
 def test_the_rank_card_can_be_drawn_for_every_rank(index: int) -> None:
@@ -205,6 +210,27 @@ async def test_roles_that_come_back_after_a_mute_are_not_new(db: Database) -> No
     after = server.member(5, "Asha", _role(2, "Founding Member"))
     await server.cog.on_member_update(before, after)
     assert server.posts() == []
+
+
+@pytest.mark.asyncio
+async def test_a_role_somebody_already_has_is_not_posted_with_the_next_one(db: Database) -> None:
+    server = Server(db)
+    before = server.member(5, "Asha", _role(2, "Founding Member"))
+    after = server.member(5, "Asha", _role(2, "Founding Member"), _role(3, "Movie Night"))
+    await server.cog.on_member_update(before, after)
+    helper, promoted = server.member(6, "Helper"), server.member(6, "Helper", _role(2, "Founding Member"))
+    promoted.bot = True
+    await server.cog.on_member_update(helper, promoted)
+    assert server.posts() == []
+
+
+@pytest.mark.asyncio
+async def test_a_channel_that_refuses_the_post_breaks_nothing(db: Database) -> None:
+    server = Server(db)
+    server.channels[MILESTONES].send.side_effect = discord.HTTPException(MagicMock(status=403), "Missing Permissions")
+    await server.cog.on_rank_reached(server.member(5, "Asha"), 2)
+    server.channels.clear()
+    await server.cog.on_rank_reached(server.member(6, "Bo"), 2)
 
 
 def test_every_achievement_role_of_the_server_is_known() -> None:

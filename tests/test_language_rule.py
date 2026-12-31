@@ -253,6 +253,21 @@ async def test_the_ai_is_asked_only_about_unclear_messages(db: Database) -> None
     }
     assert await server.say(GENERAL, "mera internet slow hai", 902) is True
     server.groq.evaluate_language.assert_awaited_once()
+    # The same words again, now with the preview of a link
+    before, after = server.message(GENERAL, "mera internet slow hai", 902), server.message(
+        GENERAL, "mera internet slow hai", 902, embeds=[discord.Embed(title="A page")]
+    )
+    await server.cog.on_message_edit(before, after)
+    await server.work()
+    server.groq.evaluate_language.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_unclear_messages_stay_when_the_ai_is_switched_off(db: Database) -> None:
+    server = Server(db, language_detection_use_ai=False)
+    assert await server.say(GENERAL, "mera internet slow hai") is False
+    assert await server.say(GENERAL, HINDI, 901) is True
+    server.groq.evaluate_language.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -114,6 +114,36 @@ async def _counted(db: Database) -> dict[int, int]:
 
 
 # ---------------------------------------------------------------------------
+# Who is told about a new rank
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_rank_reached_while_the_bot_was_off_is_announced_and_a_recount_is_not(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    channel = Channel()
+    channel.write(10)
+    cog, guild = _cog(db, monkeypatch, channel)
+    guild.members = [SimpleNamespace(id=10, bot=False, roles=[], guild=guild)]
+    announced: list[bool] = []
+
+    async def reconcile(_: Any, *, announce: bool) -> None:
+        announced.append(announce)
+
+    monkeypatch.setattr(cog, "_reconcile_member", reconcile)
+    monkeypatch.setattr(cog, "_rank_index_of", lambda _: 0)
+    await _scan(cog, guild, rebuild=True)
+    assert announced == [False]
+
+    channel.write(10)       # written while the bot was away
+    await _scan(cog, guild)
+    assert announced == [False, True]
+    await _scan(cog, guild)
+    assert announced == [False, True]       # nothing new, nobody is looked at
+
+
+# ---------------------------------------------------------------------------
 # Everything is read
 # ---------------------------------------------------------------------------
 

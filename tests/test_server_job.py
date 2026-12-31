@@ -200,4 +200,6 @@ def test_every_log_the_code_writes_to_is_created_by_the_job() -> None:
 def test_jobs_can_be_found_again_for_undo() -> None:
     assert find_job(newest_job().id) is newest_job()
     assert find_job("never-existed") is None
+    # A run in #automate-logs names its job, so a job that was used has to stay.
+    assert find_job("2026-12-logs-and-home-turf") is not None
     assert len({job.id for job in JOBS}) == len(JOBS)

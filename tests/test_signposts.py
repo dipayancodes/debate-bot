@@ -1054,3 +1054,12 @@ async def test_a_message_deleted_in_the_meantime_is_no_problem(db: Database) -> 
     gone = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=400), "Unknown message"))
     await server.say("how do i report someone", reply=gone)
     gone.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_no_answer_is_tried_where_the_bot_cannot_write(db: Database) -> None:
+    server = Server(db)
+    server.channels[GENERAL].permissions_for.return_value = discord.Permissions(view_channel=True)
+    assert await server.say("how do i report someone") is None
+    server.channels[GENERAL].permissions_for.return_value = discord.Permissions(send_messages=True)
+    assert await server.say("how do i report someone") is not None

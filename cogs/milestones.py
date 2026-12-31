@@ -58,6 +58,9 @@ class MilestonesCog(commands.Cog):
     @commands.Cog.listener()
     async def on_rank_reached(self, member: discord.Member, index: int) -> None:
         """Sent by the progression cog when somebody moves up."""
+        # Ranks are never lost, but a role can be taken away and come back.
+        if not await self.bot.db.claim_event_once(f"rank:{member.guild.id}:{member.id}:{index}"):
+            return
         rank_name = PROGRESSION_RANKS[index][0]
         await self._post(
             member, f"{member.mention} ranked up! You are now **{rank_name}**.", rank_up_card(self.bot, member, index)

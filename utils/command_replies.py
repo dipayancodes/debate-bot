@@ -298,7 +298,6 @@ class _Response(discord.InteractionResponse):
 
         async def submitted(interaction: discord.Interaction) -> None:
             _redirect(interaction, answers.home, answers.command)
-            interaction.extras[_ANSWERS].typed_in = answers.typed_in
             await on_submit(interaction)
 
         modal.on_submit = submitted

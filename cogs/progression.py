@@ -467,7 +467,7 @@ class ProgressionCog(commands.Cog):
         return False
 
     async def _reconcile_all_members(
-        self, guild: discord.Guild, progress: RecountProgress | None = None
+        self, guild: discord.Guild, progress: RecountProgress | None = None, *, announce: bool = False
     ) -> None:
         await self._chunk_guild(guild)
         members = [member for member in guild.members if not member.bot]
@@ -476,7 +476,7 @@ class ProgressionCog(commands.Cog):
             progress.members_total, progress.members_done = len(members), 0
         for member in members:
             before = self._rank_index_of(member)
-            await self._reconcile_member(member, announce=False)
+            await self._reconcile_member(member, announce=announce)
             if progress is not None:
                 progress.members_done += 1
                 if self._rank_index_of(member) > before:
@@ -876,10 +876,13 @@ class ProgressionCog(commands.Cog):
             elif await self.bot.db.is_rank_rebuild_unfinished(guild.id):
                 self._scan = progress
             counter = asyncio.create_task(self._keep_count(progress), name="rank_scan_counter")
+            whole = self._scan is progress
             try:
-                await self._read_history(guild, progress, resume_from or {}, whole=self._scan is progress)
+                await self._read_history(guild, progress, resume_from or {}, whole=whole)
                 if progress.messages_seen:
-                    await self._reconcile_all_members(guild, progress)
+                    # A rank reached while the bot was away is still news. After a
+                    # full read it is not: that would announce half the server.
+                    await self._reconcile_all_members(guild, progress, announce=not whole)
                 _, progress.messages_counted = await self.bot.db.count_all_rank_messages()
                 progress.end()
                 log.info(

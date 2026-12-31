@@ -29,9 +29,10 @@ class Registry:
 
 def _context(ids: dict[str, int]) -> Context:
     guild = SimpleNamespace(id=GUILD, get_member=lambda _id: None)
-    bot = SimpleNamespace(config=CONFIG, registry=Registry(ids))
-    rest = SimpleNamespace(edit_channel=AsyncMock(return_value={}))
-    ctx = Context(bot=bot, guild=guild, job_id="x", rest=rest)  # type: ignore[arg-type]
+    db = SimpleNamespace(add_automation_step=AsyncMock(return_value=1))
+    bot = SimpleNamespace(config=CONFIG, registry=Registry(ids), db=db)
+    rest = SimpleNamespace(edit_channel=AsyncMock(side_effect=lambda _number, changes: changes))
+    ctx = Context(bot=bot, guild=guild, job_id="x", rest=rest, run_id=1)  # type: ignore[arg-type]
     ctx.roles = {GUILD: {"name": "@everyone"}, MUTED: {"name": "Muted"}}
     ctx.channels = {
         MILESTONES: {
@@ -79,7 +80,10 @@ async def test_the_help_channel_is_found_by_its_key() -> None:
     ctx = _context({ENGLISH_HELP: HELP})
     plan = await step.plan(ctx)
     assert plan.state == "todo" and plan.line.startswith("🔤┊english-help")
-    ctx.channels[HELP]["topic"] = step.topic
+    await step.apply(ctx)
+    ctx.rest.edit_channel.assert_awaited_once_with(HELP, {"topic": step.topic})  # type: ignore[attr-defined]
+    undo = ctx.bot.db.add_automation_step.await_args.args[-1]  # type: ignore[attr-defined]
+    assert undo["channel_id"] == HELP and undo["before"] == {"topic": "You can use your own language here."}
     assert (await step.plan(ctx)).state == "done"
 
     gone = await step.plan(_context({}))
