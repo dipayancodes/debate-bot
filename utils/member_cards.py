@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from bot import DebateBot
 
 STATS_DAYS = 30
+MONTH_PLACES = 10
 
 # code, title on the card, what it takes, and which emblem of the crest it wears
 ACHIEVEMENTS: tuple[tuple[str, str, str, str], ...] = (
@@ -181,6 +182,37 @@ async def achievements_card(bot: DebateBot, member: discord.Member) -> cards.Car
     )
 
 
+async def rank_up_card(bot: DebateBot, member: discord.Member, index: int) -> cards.Card:
+    """The rank a member has just reached."""
+    person, _ = await _standing(bot, member)
+    rank_name = PROGRESSION_RANKS[index][0]
+    following = PROGRESSION_RANKS[index + 1][:2] if index + 1 < len(PROGRESSION_RANKS) else None
+    lines = [f"{count(person.points)} points"]
+    if following is not None:
+        lines.append(f"{following[0]} starts at {count(following[1])} points")
+    return cards.Card(
+        cards.render_rank_up_card,
+        dict(
+            **_names(member), avatar=await cards.avatar_of(member), rank_name=rank_name, rank_index=index,
+            ranks=len(PROGRESSION_RANKS), points=person.points, following=following,
+        ),
+        "rank_up.png", f"{member.display_name} is now {rank_name}", lines,
+    )
+
+
+async def unlocked_card(member: discord.Member, title: str, how: str, emblem: str) -> cards.Card:
+    """An achievement a member has just received."""
+    now = time.time()
+    return cards.Card(
+        cards.render_unlocked_card,
+        dict(
+            **_names(member), avatar=await cards.avatar_of(member, 128), title=title, how=how.rstrip("."),
+            emblem=emblem, earned_at=now,
+        ),
+        "achievement.png", f"{title}: {member.display_name}", [how, date(now)],
+    )
+
+
 async def head_to_head_card(bot: DebateBot, left: discord.Member, right: discord.Member) -> cards.Card:
     people = await load_people(bot.db, left.guild)
     met = await bot.db.get_head_to_head(left.guild.id, left.id, right.id)
@@ -257,6 +289,33 @@ async def server_info_card(guild: discord.Guild) -> cards.Card:
             f"{facts['text_channels']} text channels, {voice} voice channels",
             f"{facts['boosts']} boosts, level {guild.premium_tier}",
         ],
+    )
+
+
+async def month_card(bot: DebateBot, guild: discord.Guild, start: datetime, end: datetime) -> cards.Card | None:
+    """The leaderboard of one month: points earned in it. None if nobody earned any."""
+    standings = ranked(await load_people(bot.db, guild, since=start.timestamp(), until=end.timestamp()))
+    if not standings:
+        return None
+    first = standings[:MONTH_PLACES]
+    people = [guild.get_member(person.user_id) for person in first]
+    # The first three are shown large
+    pictures = [*await cards.avatars_of(people[:3], 512), *await cards.avatars_of(people[3:])]
+    entries = [
+        cards.Entry(
+            person.place, member.display_name if member else "Former member", member.name if member else "",
+            picture, count(person.points), "point" if person.points == 1 else "points",
+        )
+        for person, member, picture in zip(first, people, pictures)
+    ]
+    return cards.Card(
+        cards.render_leaderboard_card,
+        dict(
+            heading=f"{start:%B %Y}", title="Points of the month", entries=entries, you=None, page=0, pages=1,
+            total=len(standings), empty="",
+        ),
+        "leaderboard.png", f"Leaderboard for {start:%B %Y}",
+        [f"{ordinal(entry.place)}: {entry.name}, {entry.value} {entry.unit}" for entry in entries],
     )
 
 

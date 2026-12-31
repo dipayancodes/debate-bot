@@ -1365,6 +1365,7 @@ class Database:
             against_ids = [p["user_id"] for p in parts if p["side"] == "against"]
 
             elo_deltas: dict[int, int] = {}
+            unlocked: list[dict[str, Any]] = []
             guild_id = debate["guild_id"]
 
             if for_ids and against_ids:
@@ -1393,12 +1394,12 @@ class Database:
 
                 for uid in for_ids:
                     elo_deltas[uid] = for_delta
-                    await self._apply_match_result(
+                    unlocked += await self._apply_match_result(
                         guild_id, uid, for_score, max(100, elo_map[uid] + for_delta)
                     )
                 for uid in against_ids:
                     elo_deltas[uid] = against_delta
-                    await self._apply_match_result(
+                    unlocked += await self._apply_match_result(
                         guild_id, uid, against_score, max(100, elo_map[uid] + against_delta)
                     )
 
@@ -1417,6 +1418,8 @@ class Database:
         self._announce(
             "debate_finished", debate=finished, votes=dict(counts), rating_changes=dict(elo_deltas)
         )
+        for achievement in unlocked:
+            self._announce("achievement_unlocked", **achievement)
         return finished, counts, elo_deltas
 
     async def get_due_round_debates(self, now: float | None = None) -> list[dict[str, Any]]:
@@ -1453,7 +1456,8 @@ class Database:
 
     async def _apply_match_result(
         self, guild_id: int, user_id: int, score: float, new_elo: int
-    ) -> None:
+    ) -> list[dict[str, Any]]:
+        """Write one result into a member's record. Returns what it unlocked."""
         now = time.time()
         if score == 1.0:
             await self.conn.execute(
@@ -1497,6 +1501,7 @@ class Database:
             (guild_id, user_id),
         )
         st = await cur.fetchone()
+        unlocked: list[dict[str, Any]] = []
         if st:
             milestones = [
                 (st["wins"] >= 1, "first_win", "First Victory", "Won your first debate."),
@@ -1505,14 +1510,18 @@ class Database:
             ]
             for cond, code, title, desc in milestones:
                 if cond:
-                    await self.conn.execute(
+                    cur = await self.conn.execute(
                         """
                         INSERT OR IGNORE INTO user_achievements (guild_id, user_id, code, title, description, unlocked_at)
                         VALUES (?, ?, ?, ?, ?, ?)
                         """,
                         (guild_id, user_id, code, title, desc, now),
                     )
-
+                    if cur.rowcount > 0:
+                        unlocked.append(dict(
+                            guild_id=guild_id, user_id=user_id, code=code, title=title, description=desc,
+                        ))
+        return unlocked
 
     async def get_user_achievements(
         self, guild_id: int, user_id: int
@@ -1539,7 +1548,13 @@ class Database:
                 (guild_id, user_id, code, title, description, time.time()),
             )
             await self.conn.commit()
-            return cur.rowcount > 0
+            new = cur.rowcount > 0
+        if new:
+            self._announce(
+                "achievement_unlocked", guild_id=guild_id, user_id=user_id, code=code, title=title,
+                description=description,
+            )
+        return new
 
     async def get_head_to_head(
         self, guild_id: int, user_a: int, user_b: int
@@ -3414,24 +3429,30 @@ class Database:
         )
         return {int(row["channel_id"]) for row in await cur.fetchall()}
 
-    async def list_rank_activity(self, *, since: float | None = None) -> list[dict[str, Any]]:
+    async def list_rank_activity(
+        self, *, since: float | None = None, until: float | None = None
+    ) -> list[dict[str, Any]]:
         """Counted messages and credited voice for everyone who has either.
 
         This is get_rank_score for the whole server in one query, so a
         leaderboard can never disagree with the score that grants the roles.
-        With ``since`` only what happened from that moment on is included.
+        With ``since`` only what happened from that moment on is included, and
+        with ``until`` only what happened before it. Voice is kept per UTC day,
+        so for voice the two are the start of a day.
         """
-        start = since or 0.0
-        first_day = datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%d")
+        start, end = since or 0.0, until or 253402300799.0      # the end of the year 9999
+        first_day, day_after = (
+            datetime.fromtimestamp(moment, timezone.utc).strftime("%Y-%m-%d") for moment in (start, end)
+        )
         cur = await self.conn.execute(
             """SELECT user_id, SUM(messages) AS messages, SUM(seconds) AS voice_seconds FROM (
                 SELECT user_id, COUNT(*) AS messages, 0 AS seconds FROM rank_messages
-                 WHERE counted = 1 AND created_at >= ? GROUP BY user_id
+                 WHERE counted = 1 AND created_at >= ? AND created_at < ? GROUP BY user_id
                 UNION ALL
                 SELECT user_id, 0, SUM(seconds) FROM voice_activity
-                 WHERE day >= ? GROUP BY user_id
+                 WHERE day >= ? AND day < ? GROUP BY user_id
             ) GROUP BY user_id""",
-            (start, first_day),
+            (start, end, first_day, day_after),
         )
         return [dict(row) for row in await cur.fetchall()]
 

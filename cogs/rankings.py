@@ -3,27 +3,44 @@
 Every command here answers with its own card. What a card shows is collected
 in utils/member_cards.py, how it looks is decided in utils/cards, and who
 stands where is worked out in utils/standings.py.
+
+When a month is over, its leaderboard is posted in the leaderboard channel.
 """
 
 from __future__ import annotations
 
+import logging
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from utils import cards
 from utils.cards.wording import ordinal
 from utils.member_cards import (
-    achievements_card, head_to_head_card, history_card, profile_card, rank_card, season_card, stats_card,
+    achievements_card, head_to_head_card, history_card, month_card, profile_card, rank_card, season_card,
+    stats_card,
 )
 from utils.standings import BOARDS, Standing, load_standings, standing_of
 
 if TYPE_CHECKING:
     from bot import DebateBot
 
+log = logging.getLogger("debate_bot.rankings")
+
 MemberCard = Callable[["DebateBot", discord.Member], Awaitable[cards.Card]]
+
+# A month's leaderboard that was missed is still posted in the first days of
+# the next month, for instance when the bot was off at midnight.
+LATE_DAYS = 10
+
+
+def month_before(now: datetime) -> tuple[datetime, datetime]:
+    """The start and the end of the last month that is over, in UTC."""
+    end = now.astimezone(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return (end - timedelta(days=1)).replace(day=1), end
 
 
 class MemberCardView(cards.CardView):
@@ -186,6 +203,52 @@ class RankingsCog(commands.Cog):
 
     def __init__(self, bot: DebateBot) -> None:
         self.bot = bot
+        self._try_again: dict[int, datetime] = {}
+
+    async def cog_load(self) -> None:
+        self.monthly_loop.start()
+
+    async def cog_unload(self) -> None:
+        self.monthly_loop.cancel()
+
+    @tasks.loop(minutes=1)
+    async def monthly_loop(self) -> None:
+        now = datetime.now(timezone.utc)
+        if now.day > LATE_DAYS:
+            return
+        for guild in self.bot.guilds:
+            if now < self._try_again.get(guild.id, now):
+                continue
+            try:
+                await self.post_month(guild, now)
+            except Exception:
+                log.exception("The monthly leaderboard of %s could not be posted; trying again in an hour", guild.id)
+                self._try_again[guild.id] = now + timedelta(hours=1)
+
+    @monthly_loop.before_loop
+    async def _before_monthly_loop(self) -> None:
+        await self.bot.wait_until_ready()
+
+    async def post_month(self, guild: discord.Guild, now: datetime) -> bool:
+        """Post last month's leaderboard, once. True if it was posted now."""
+        number = self.bot.config.channel_ids.get("leaderboard")
+        channel = guild.get_channel(number) if number else None
+        if not isinstance(channel, discord.TextChannel):
+            return False
+        start, end = month_before(now)
+        done = f"monthly_leaderboard:{guild.id}:{start:%Y-%m}"
+        if await self.bot.db.migration_flag_exists(done):
+            return False
+        card = await month_card(self.bot, guild, start, end)
+        if card is not None:
+            await channel.send(
+                f"**Leaderboard for {start:%B %Y}**\nThe most points earned last month. "
+                "`/leaderboard` shows who leads overall.",
+                **await card.payload(),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        await self.bot.db.set_migration_flag(done)
+        return card is not None
 
     @app_commands.command(name="profile", description="A member's profile: who they are as a debater")
     @app_commands.describe(member="Whose profile (yours if left empty)")

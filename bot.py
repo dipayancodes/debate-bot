@@ -46,6 +46,7 @@ EXTENSIONS = (
     "cogs.ai_moderation",
     "cogs.signposts",
     "cogs.progression",
+    "cogs.milestones",
     "cogs.guide",
     "cogs.community",
     "cogs.personal_rooms",

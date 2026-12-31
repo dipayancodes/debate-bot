@@ -672,20 +672,8 @@ class ProgressionCog(commands.Cog):
                         )
                         return
             if announce and desired_index > old_index:
-                await self._announce_rank_up(member, PROGRESSION_RANKS[desired_index][0])
-
-    async def _announce_rank_up(self, member: discord.Member, rank_name: str) -> None:
-        channel_id = self.bot.config.member_milestones_channel_id
-        channel = member.guild.get_channel(channel_id) if channel_id else None
-        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
-            return
-        try:
-            await channel.send(
-                f"Congratulations {member.mention}! Your debate contributions have earned you the **{rank_name}** rank.",
-                allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False),
-            )
-        except discord.HTTPException:
-            log.warning("Could not post the rank-up notice for %s", member.id)
+                # The milestones cog posts it, with a card
+                self.bot.dispatch("rank_reached", member, desired_index)
 
     async def _is_rankable_channel(self, channel: Any) -> bool:
         if not isinstance(channel, (discord.TextChannel, discord.Thread, discord.ForumChannel)):

@@ -13,6 +13,7 @@ from utils.cards.wording import ordinal
 
 WIDTH, HEIGHT = 1100, 700
 FIRST_PAGE = 10        # three shields and seven lines
+HEADING = "Leaderboard"
 MEDALS: dict[int, Color] = {1: GOLD, 2: SILVER, 3: BRONZE}
 
 
@@ -38,18 +39,22 @@ def render_leaderboard_card(
     pages: int,
     total: int,
     empty: str,
+    heading: str = HEADING,
 ) -> bytes:
     """``you`` is the member who asked, when they are not among the entries of this page."""
     if not entries:
         return _empty(title, empty)
     if page == 0:
-        return _first_page(title, entries, you, pages, total)
+        return _first_page(title, entries, you, pages, total, heading)
     return _later_page(title, entries, you, page, pages, total)
 
 
-def _heading(card: Canvas, title: str, page: int, pages: int, total: int) -> None:
-    card.text(58, 98, "Leaderboard", 46, INK, face=DISPLAY)
-    card.text(60, 134, title, 27, QUIET)
+def _heading(
+    card: Canvas, title: str, page: int, pages: int, total: int, heading: str = HEADING
+) -> None:
+    # As wide as the shield in the middle leaves room for
+    card.text(58, 98, heading, 46, INK, face=DISPLAY, max_width=364, smallest=34)
+    card.text(60, 134, title, 27, QUIET, max_width=364, smallest=20)
     if total:
         card.text(WIDTH - 60, 92, f"{total:,} member" + ("" if total == 1 else "s"), 27, INK, face=BOLD, align="right")
     if pages > 1:
@@ -92,13 +97,15 @@ def _line(card: Canvas, entry: Entry, x: float, y: float, width: float, height: 
               max_width=x + width - value - 18 - left, smallest=22)
 
 
-def _first_page(title: str, entries: list[Entry], you: Entry | None, pages: int, total: int) -> bytes:
+def _first_page(
+    title: str, entries: list[Entry], you: Entry | None, pages: int, total: int, heading: str
+) -> bytes:
     card = Canvas(WIDTH, HEIGHT, NAVY)
     card.field([(0, HEIGHT), *curve(WIDTH, 414, 448), (WIDTH, HEIGHT)], IVORY)
     card.glow(WIDTH / 2, 120, 520, STEEL, 0.85)
     card.emblem("globe", WIDTH / 2, 170, 620, SHADOW, 0.28)
     card.frame()
-    _heading(card, title, 0, pages, total)
+    _heading(card, title, 0, pages, total, heading)
 
     podium = entries[:3]
     seats = [(WIDTH / 2, 44, 250, 42, 340), (252, 164, 150, 32, 290), (WIDTH - 252, 164, 150, 32, 290)]
@@ -109,7 +116,8 @@ def _first_page(title: str, entries: list[Entry], you: Entry | None, pages: int,
     if you is not None:
         lines.append(you)
     if not lines:
-        card.text(WIDTH / 2, 552, "The next places are still free.", 32, QUIET, align="center")
+        rest = "The next places are still free." if heading == HEADING else "Nobody else earned a point."
+        card.text(WIDTH / 2, 552, rest, 32, QUIET, align="center")
         return card.png()
     top, height, column = 454, 54, 462
     for index, entry in enumerate(lines[:8]):

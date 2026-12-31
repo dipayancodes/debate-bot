@@ -10,6 +10,7 @@ from utils.cards.head_to_head import Side, render_head_to_head_card
 from utils.cards.history import PastDebate, render_history_card
 from utils.cards.leaderboard import Entry, render_leaderboard_card
 from utils.cards.lettering import add_fallback_font
+from utils.cards.milestone import render_rank_up_card, render_unlocked_card
 from utils.cards.profile import render_profile_card
 from utils.cards.rank import render_rank_card
 from utils.cards.season import render_season_card
@@ -22,6 +23,7 @@ __all__ = [
     "Badge", "Card", "CardView", "Contestant", "Entry", "Match", "PastDebate", "Side",
     "add_fallback_font", "avatar_of", "avatars_of", "render_in_thread",
     "render_achievements_card", "render_bracket_card", "render_head_to_head_card", "render_history_card",
-    "render_leaderboard_card", "render_profile_card", "render_rank_card", "render_season_card",
-    "render_server_info_card", "render_standings_card", "render_stats_card", "render_user_info_card",
+    "render_leaderboard_card", "render_profile_card", "render_rank_card", "render_rank_up_card",
+    "render_season_card", "render_server_info_card", "render_standings_card", "render_stats_card",
+    "render_unlocked_card", "render_user_info_card",
 ]

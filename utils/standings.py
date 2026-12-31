@@ -108,14 +108,17 @@ async def present_members(guild: discord.Guild) -> set[int] | None:
     return {member.id for member in guild.members if not member.bot}
 
 
-async def load_people(db: Database, guild: discord.Guild, *, since: float | None = None) -> dict[int, Standing]:
+async def load_people(
+    db: Database, guild: discord.Guild, *, since: float | None = None, until: float | None = None
+) -> dict[int, Standing]:
     """The numbers of everyone who is here and has any, without places.
 
-    ``since`` counts only what was earned from that moment on. The debate
-    record has no dates to go by, so it is always the whole record.
+    ``since`` counts only what was earned from that moment on, ``until`` only
+    what was earned before it. The debate record has no dates to go by, so it
+    is always the whole record.
     """
     people: dict[int, Standing] = {}
-    for row in await db.list_rank_activity(since=since):
+    for row in await db.list_rank_activity(since=since, until=until):
         uid = int(row["user_id"])
         people[uid] = Standing(uid, messages=int(row["messages"]), voice_seconds=int(row["voice_seconds"]))
     for row in await db.list_debate_records(guild.id):
@@ -143,9 +146,10 @@ def ranked(people: dict[int, Standing], board: str = "points") -> list[Standing]
 
 
 async def load_standings(
-    db: Database, guild: discord.Guild, board: str = "points", *, since: float | None = None
+    db: Database, guild: discord.Guild, board: str = "points", *, since: float | None = None,
+    until: float | None = None,
 ) -> list[Standing]:
-    return ranked(await load_people(db, guild, since=since), board)
+    return ranked(await load_people(db, guild, since=since, until=until), board)
 
 
 def standing_of(standings: list[Standing], user_id: int) -> Standing | None:
