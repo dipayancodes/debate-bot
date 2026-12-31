@@ -328,7 +328,8 @@ def test_further_links_give_way_before_a_story_does() -> None:
 def digest_cog(monkeypatch: pytest.MonkeyPatch, stories: list[NewsStory], coverage: Any = ()) -> NewsCog:
     cog = NewsCog.__new__(NewsCog)
     cog.bot = MagicMock()
-    cog.bot.config = Config(token="dummy", guild_id=1, news_channel_id=2, news_role_id=3)
+    # The posts in the debate forums have their own tests, in test_news_forums.py
+    cog.bot.config = Config(token="dummy", guild_id=1, news_channel_id=2, news_role_id=3, news_forum_posts=False)
     cog.bot.db.get_recent_news = AsyncMock(return_value={})
     cog.bot.db.record_posted_news = AsyncMock()
     cog._running, cog._last_run_date, cog._news = False, "", None

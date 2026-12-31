@@ -125,6 +125,7 @@ Every channel in this group is a **forum**. Instead of one long chat, each debat
 - **To start a debate:** open a forum, press **New Post**, write a clear title (a question or a statement), and add your opening argument.
 - **To join a debate:** open a post and reply. Read the earlier messages first, so you answer what was actually said.
 - **To find debates:** use the search bar inside each forum, and filter by tags where a forum has them.
+- **To debate the news:** every day at 00:00 UTC the bot opens a post for each big story, in the forum it belongs to. Reply to it with your view.
 
 ## Debate topic forums: the list
 - <#1576232911311601694> : Governments, elections, and policies.

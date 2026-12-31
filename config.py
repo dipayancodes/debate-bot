@@ -232,6 +232,8 @@ class Config:
     news_stories_per_topic: int = 4
     news_max_age_hours: int = 24
     news_dedupe_days: int = 7
+    news_forum_posts: bool = True
+    news_forum_pictures: bool = True
     welcome_channel_id: int | None = None
     server_guide_channel_id: int | None = None
 
@@ -704,6 +706,8 @@ def load_config(env_file: str | Path | None = None,
             os.getenv("NEWS_MAX_AGE_HOURS"), 24, "NEWS_MAX_AGE_HOURS"
         ),
         news_dedupe_days=_parse_int(os.getenv("NEWS_DEDUPE_DAYS"), 7, "NEWS_DEDUPE_DAYS"),
+        news_forum_posts=_parse_bool(os.getenv("NEWS_FORUM_POSTS"), True),
+        news_forum_pictures=_parse_bool(os.getenv("NEWS_FORUM_PICTURES"), True),
         welcome_channel_id=_parse_opt_int(
             os.getenv("WELCOME_CHANNEL_ID"), "WELCOME_CHANNEL_ID"
         ),

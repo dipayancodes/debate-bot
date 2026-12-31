@@ -25,11 +25,17 @@ ours:
 
 Embeds are suppressed two ways -- the message flag and angle-bracketed URLs --
 because the digest must never sprout a link preview card.
+
+Once the digest is out, every story in it also gets a post of its own in the
+debate forum of its topic, where members can discuss it: the headline is the
+title, and the text and links are the same. Only there it comes with a picture.
+In the news channel all pictures of a message would end up below its last story.
 """
 
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import random
 import time
@@ -47,6 +53,7 @@ from utils.news_feeds import (
     News,
     NewsStory,
     TopicSpec,
+    _first_sentences,
     file_events,
     find_events,
     news_session,
@@ -54,7 +61,9 @@ from utils.news_feeds import (
     topic_weight,
     write_out,
 )
+from utils.news_pictures import Picture, find_pictures
 from utils.news_sources import outlet_key, region_counts, source_name
+from utils.resolvers import resolve_channel
 from utils.search_and_ai import choose_news_events, rewrite_news_stories
 
 log = logging.getLogger(__name__)
@@ -74,6 +83,11 @@ LATEST = timedelta(minutes=10)
 SHORTLIST, SPARE = 9, 2
 # Several previews in a row read the feeds once.
 KEEP_NEWS_SECONDS = 600
+
+FORUM_TITLE_LIMIT = 100
+# A post that nobody answered moves down to the older ones after a day, when
+# the next news arrives. An answer brings it back up.
+QUIET_POST_MINUTES = 1440
 
 # Rotated so the digest does not open with the same sentence every morning.
 # Plain prose on purpose: this is the line a phone notification previews.
@@ -106,10 +120,34 @@ def build_header(role_mention: str, when: datetime, *, topic_count: int,
 MOST_LINKS = 3
 
 
-def _story_block(story: NewsStory, body: str, links_shown: int = MOST_LINKS) -> str:
+def _sources_line(story: NewsStory, links_shown: int = MOST_LINKS) -> str:
     sources = [(story.source, story.url), *((source_name(url), url) for url in story.extra_urls)][:links_shown]
     links = " · ".join(f"{name} <{url}>" for name, url in sources)
-    return f"## {story.title}\n{body}\nSource{'s' if len(sources) > 1 else ''}: {links}\n\n"
+    return f"Source{'s' if len(sources) > 1 else ''}: {links}"
+
+
+def _story_block(story: NewsStory, body: str, links_shown: int = MOST_LINKS) -> str:
+    return f"## {story.title}\n{body}\n{_sources_line(story, links_shown)}\n\n"
+
+
+def forum_post(story: NewsStory) -> tuple[str, str]:
+    """The title and the text of a story's own post, in the words of the digest."""
+    title = " ".join(story.title.split())
+    start = ""
+    if len(title) > FORUM_TITLE_LIMIT:
+        # The post still begins with the whole headline.
+        start = f"**{title}**\n"
+        title = title[: FORUM_TITLE_LIMIT - 1].rsplit(" ", 1)[0] + "…"
+    end = f"\n{_sources_line(story)}"
+    body = _first_sentences((story.best_text or "").strip(), DISCORD_LIMIT - len(start) - len(end) - 1)
+    return title, start + body + end
+
+
+def news_tags(forum: discord.ForumChannel) -> list[discord.ForumTag]:
+    """A tag called News, if the forum has one, or else the first one where a tag is required."""
+    tags = list(forum.available_tags)
+    news = [tag for tag in tags if tag.name.casefold() == "news"]
+    return news[:1] or (tags[:1] if forum.flags.require_tag else [])
 
 
 def render_topic_messages(spec: TopicSpec, stories: list[NewsStory], *,
@@ -369,18 +407,19 @@ class NewsCog(commands.Cog):
         """
         cfg = self.bot.config
         guild_id = cfg.guild_id or 0
+        nothing = {"topics": 0, "stories": 0, "posts": 0}
         target = channel
         if target is None:
             resolved = self.bot.get_channel(cfg.news_channel_id)
             if resolved is None:
                 log.warning("News channel %s not found or not visible to the bot",
                             cfg.news_channel_id)
-                return {"topics": 0, "stories": 0}
+                return nothing
             target = resolved
 
         if self._running:
             log.info("News digest already running; skipping this trigger")
-            return {"topics": 0, "stories": 0}
+            return nothing
         self._running = True
         try:
             posted_before = await self.bot.db.get_recent_news(
@@ -395,7 +434,7 @@ class NewsCog(commands.Cog):
             )
             if not collected:
                 log.warning("News digest found no fresh stories in any topic")
-                return {"topics": 0, "stories": 0}
+                return nothing
 
             # Strongest topic first: most fresh stories, then most recent.
             collected.sort(key=lambda pair: topic_weight(pair[1]), reverse=True)
@@ -405,7 +444,7 @@ class NewsCog(commands.Cog):
                 for text, used in render_topic_messages(spec, stories):
                     rendered.append((spec, text, used))
             if not rendered:
-                return {"topics": 0, "stories": 0}
+                return nothing
 
             if due is not None:
                 await discord.utils.sleep_until(due)
@@ -425,20 +464,73 @@ class NewsCog(commands.Cog):
                 await self._publish(head_msg)
 
             posted: list[tuple[str, str, str]] = []
+            told: list[tuple[TopicSpec, NewsStory]] = []
             for spec, text, used in rendered:
                 sent = await self._send(target, text)
                 if sent is not None:
                     posted.extend((url, spec.key, s.title) for s in used for url in (s.url, *s.extra_urls))
+                    told.extend((spec, story) for story in used)
                 # Stay well clear of the per-channel send rate limit.
                 await asyncio.sleep(1.2)
 
             await self.bot.db.record_posted_news(guild_id, posted)
             log.info("News digest posted: %d topics, %d stories, %d messages",
                      topic_count, total_stories, len(rendered) + 1)
-            return {"topics": topic_count, "stories": total_stories}
+            posts = await self._open_forum_posts(getattr(target, "guild", None), told)
+            return {"topics": topic_count, "stories": total_stories, "posts": posts}
         finally:
             self._running = False
             self._news = None  # some thousand stories, not needed until tomorrow
+
+    # ------------------------------------------------------------------
+    # The debate forums
+    # ------------------------------------------------------------------
+
+    async def _open_forum_posts(self, guild: discord.Guild | None,
+                                told: list[tuple[TopicSpec, NewsStory]]) -> int:
+        """Give every story a post of its own in the forum of its topic. Returns how many were opened."""
+        cfg = self.bot.config
+        if guild is None or not told or not getattr(cfg, "news_forum_posts", True):
+            return 0
+        forums = {spec.key: resolve_channel(guild, spec.forum, cfg) for spec, _story in told}
+        missing = [key for key, forum in forums.items() if not isinstance(forum, discord.ForumChannel)]
+        if missing:
+            log.warning("No debate forum was found for the news about %s", ", ".join(missing))
+            told = [(spec, story) for spec, story in told if spec.key not in missing]
+
+        pictures: list[Picture | None] = [None] * len(told)
+        if getattr(cfg, "news_forum_pictures", True):
+            try:
+                pictures = await find_pictures([story for _spec, story in told])
+            except Exception:
+                log.exception("Looking for the news pictures failed; posting without them")
+
+        opened = 0
+        # A forum shows its newest post first, so the biggest story goes last.
+        for (spec, story), picture in reversed(list(zip(told, pictures))):
+            opened += await self._open_post(forums[spec.key], story, picture)
+            await asyncio.sleep(1.2)
+        log.info("News in the debate forums: %d of %d posts opened, %d with a picture",
+                 opened, len(told), sum(1 for picture in pictures if picture))
+        return opened
+
+    async def _open_post(self, forum: discord.ForumChannel, story: NewsStory, picture: Picture | None) -> bool:
+        title, text = forum_post(story)
+        for attached in ([picture, None] if picture else [None]):
+            extra = {} if attached is None else {"file": discord.File(
+                io.BytesIO(attached.data), filename="picture.jpg", description=f"Picture: {attached.outlet}"
+            )}
+            try:
+                await forum.create_thread(
+                    name=title, content=text, auto_archive_duration=QUIET_POST_MINUTES,
+                    applied_tags=news_tags(forum), suppress_embeds=True, silent=True,
+                    allowed_mentions=discord.AllowedMentions.none(), reason="News of the day", **extra,
+                )
+                return True
+            except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                # With a picture there is a second try, without it.
+                log.warning("Could not open the news post %r in #%s: %s", title, forum.name, exc)
+        return False
 
     # ------------------------------------------------------------------
     # Discord plumbing
@@ -495,11 +587,15 @@ class NewsCog(commands.Cog):
                 ephemeral=True,
             )
             return
-        await interaction.followup.send(
-            f"Posted **{result['stories']}** stories across "
-            f"**{result['topics']}** topics.",
-            ephemeral=True,
-        )
+        posts = f", and opened **{result['posts']}** posts in the debate forums" if result["posts"] else ""
+        try:
+            await interaction.followup.send(
+                f"Posted **{result['stories']}** stories across **{result['topics']}** topics{posts}.",
+                ephemeral=True,
+            )
+        except discord.HTTPException:
+            # Discord takes an answer for a quarter of an hour. The news is out either way.
+            log.info("The digest took too long to report back to whoever ran it")
 
     async def topic_autocomplete(
         self, interaction: discord.Interaction, current: str

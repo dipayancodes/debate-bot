@@ -64,6 +64,8 @@ class NewsStory:
     hint: str = ""
     # How many outlets were found telling this story, linked here or not.
     carried_by: int = 1
+    # The address of the picture its feed names, if there is one.
+    picture: str = ""
 
     @property
     def trust_url(self) -> str:
@@ -126,6 +128,11 @@ class TopicSpec:
     # it indexes, so a category sourced from one is drawn from the whole news
     # web rather than from one broadcaster's desk.
     google_topics: tuple[str, ...] = ()
+
+    @property
+    def forum(self) -> str:
+        """The name of the debate forum about this topic."""
+        return self.heading.casefold().replace(" ", "-")
 
 
 # The server's fifteen debate forums, in forum order. Dynamic ordering at post
@@ -481,6 +488,7 @@ def _read_xml(xml_text: str) -> ElementTree.Element | None:
         return None
 
 
+_PICTURE_FILE = re.compile(r"\.(?:jpe?g|png|webp)(?:$|\?)", re.IGNORECASE)
 # <media:title> and <itunes:summary> describe a picture or a sound file.
 _OTHER_KINDS = ("http://search.yahoo.com/mrss", "http://www.itunes.com/", "https://www.itunes.com/")
 
@@ -500,6 +508,25 @@ def _parts(entry: ElementTree.Element) -> dict[str, ElementTree.Element]:
         elif name not in parts or not (parts[name].text or "").strip():
             parts[name] = child
     return parts
+
+
+def _picture_of(entry: ElementTree.Element) -> str:
+    """The widest picture a feed names for a story."""
+    widest, address = -1, ""
+    for part in entry.iter():
+        name = part.tag.rpartition("}")[2] if isinstance(part.tag, str) else ""
+        url = (part.get("url") or "").strip()
+        kind = part.get("type") or part.get("medium") or ""
+        is_picture = name == "thumbnail" or (
+            name in ("content", "enclosure")
+            and (kind.startswith("image") or (not kind and _PICTURE_FILE.search(url) is not None))
+        )
+        if is_picture and url.startswith("http"):
+            width = part.get("width") or ""
+            size = int(width) if width.isdecimal() else 0
+            if size > widest:
+                widest, address = size, url
+    return address
 
 
 def parse_feed(xml_text: str, *, default_source: str = "", limit: int = 25,
@@ -548,7 +575,7 @@ def parse_feed(xml_text: str, *, default_source: str = "", limit: int = 25,
             title=title, url=url, source=source, summary=_first_sentences(summary, SUMMARY_LIMIT),
             body=body[:BODY_LIMIT] if len(body) > len(summary) else "",
             published_at=_parse_date(text("pubDate", "published", "date", "publication_date", "updated")),
-            publisher_url=publisher_url if strip_suffix else "", hint=hint,
+            publisher_url=publisher_url if strip_suffix else "", hint=hint, picture=_picture_of(entry),
         ))
         if len(stories) >= limit:
             break
