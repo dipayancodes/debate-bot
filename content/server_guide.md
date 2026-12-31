@@ -19,7 +19,7 @@ The full rules are in <#1576227797452718141>. Here is the quick version:
 - **Be respectful.** Argue against the idea, never against the person. No insults, harassment, or hate. Attacking an argument as hard as you like is encouraged; attacking the human making it is not.
 - **Use evidence.** Back up your claims. If someone asks for a source, share it. Do not spread false information.
 - **Debate in good faith.** Listen to the other side, do not twist their words, and be willing to say "good point".
-- **English first.** Use English in all channels, except the language spaces (see below).
+- **English only.** Write and speak English everywhere, except in the language spaces (see below).
 - **No advertising.** Do not invite people to other Discord servers or promote them, in channels or in direct messages. Talking about a server in normal conversation is fine.
 - **Keep it clean and legal.** No adult, graphic, or illegal content, and no sharing other people's private information.
 - **Follow the team.** If you disagree with a decision, open a ticket or use <#1576232774602326067> instead of arguing in public.
@@ -62,11 +62,11 @@ If nobody in this server is being attacked, the bot does not act. If it is unsur
 **If someone else breaks the rules**, report it in <#1576232772270432378> rather than replying in kind. For advertising sent to you in direct messages, right-click the message, choose **Apps**, then **Report DM Advertising**.
 
 ## About the English-only rule
-Every channel is English-only so that **everyone can follow every argument**. That is the whole reason for the rule — not preference.
+The whole server is English-only, written and spoken, so that **everyone can follow every argument**. That is the whole reason for the rule — not preference.
 
-If a message is written in another language outside the language spaces, the bot removes it and tells you why. It looks at the writing system and at common words. When that is not enough to tell, it asks an AI model, and it only acts when the answer is clear.
+If a message is in another language, the bot removes it and tells you why. Another language typed in English letters counts too. The bot looks at the writing system and at the words. When that is not enough to tell, it asks an AI model, and it only acts when the answer is clear. Names, quotes, greetings and a single foreign word in an English sentence are fine.
 
-You are completely free to use your own language in <#1576850717602349096>, <#1576850755653206178> and <#1576308833784176841>, and in {channel:english-help} when you have a question about English. The bot leaves the language you use there alone.
+You are completely free to use your own language in <#1576850717602349096>, <#1576850755653206178> and <#1576308833784176841>, and in a voice room you open yourself with <#1578656347942158466>. The bot leaves the language you use there alone.
 
 ## Where the daily and weekly topics come from
 <#1576232962486308988> posts a new question every day at 00:00 UTC, and <#1576232965556670595> posts a bigger one every Monday.
@@ -79,7 +79,7 @@ Both posts have buttons that open discussion threads, including separate threads
 - <#1576227797452718141> : The server rules. Everyone must follow them.
 - <#1576232718482808925> : Important server news and updates.
 - <#1576232720596598907> : News about debates, events, and new features.
-- <#1579568327662108732> : General community news.
+- <#1579568327662108732> : The biggest world news of the day, posted at 00:00 UTC with links to the sources.
 - <#1576232723486343279> : A first look at the server.
 - <#1576232725822574663> : This guide.
 - <#1576232728003739738> : Quick answers to common questions.
@@ -87,8 +87,7 @@ Both posts have buttons that open discussion threads, including separate threads
 - <#1576232732495974531> : Finish verification to unlock the server.
 
 ## Support: help, reports, and appeals
-- {channel:ask-for-help} : Quick questions about the server. Anyone can ask and anyone can answer.
-- <#1576232769795653807> : For anything private. Press the button to open a ticket. Only you and the team can see it.
+- <#1576232769795653807> : For help with anything on the server. Press the button to open a ticket. Only you and the team can see it.
 - <#1576232772270432378> : Saw someone break the rules? Open a private report and include what happened, where it happened, and screenshots or message links. You can also report **server advertising in direct messages** here, with a screenshot that shows the sender and the message.
 - <#1576232774602326067> : If you think a moderation decision was a mistake, this is where you find out how to appeal.
 - <#1576232776766726314> : For approved communities that want to partner with us.
@@ -102,14 +101,14 @@ Both posts have buttons that open discussion threads, including separate threads
 - <#1576850455856681051> : Talk about debating in general: tips, questions, and ideas.
 - <#1576232797016690718> : Tell us what we could improve or add.
 - <#1576232794697367572> : Share great arguments and memorable moments.
-- <#1576232799193530592> : Use bot commands here to keep other channels tidy.
-- <#1576232802075025580> : The bot announces new ranks here and tags the member who earned them.
+- <#1576232799193530592> : The bot's answers to commands are posted here, wherever you used them.
+- <#1576232802075025580> : The bot posts new ranks and achievements here, with a card, and tags the member who earned them.
 
 ## Language spaces
-English is the main language everywhere in the server. If you would like to chat in another language, use these spaces instead:
+English is the only language everywhere else in the server. If you would like to use another language, these are the places for it:
 - <#1576850717602349096> and <#1576850755653206178> : Text chat in languages other than English.
 - <#1576308833784176841> : A forum where you can start posts in any language. Each post is its own conversation.
-- {channel:english-help} : Ask about English words, grammar or translations in your own language.
+- <#1578656347942158466> : In a voice room you open yourself, you and your guests can use any language, also in its chat.
 Keep each conversation in the right place so everyone can follow along.
 
 ## Daily and weekly discussion
@@ -153,7 +152,7 @@ These channels are for formal, organized debates with set rules.
 3. **Register** in <#1576232990927888525>.
 4. **Debate.** Matches are followed in <#1576232996330147963>, and voice debates happen in the Debate Rooms or on the Main Debate Stage. A <@&1576227148824322209> keeps speeches on time.
 5. **Get your result.** <@&1576227136640127007> members score the debate and the results are posted in <#1576232998729158771>.
-6. **Check the standings** in <#1576233002063634572>.
+6. **Check the standings** in <#1576233002063634572>. The leaderboard of each month is posted there when the month is over.
 7. **Look back and improve.** Finished debates are kept in <#1576233005498765373>, and you can ask for feedback on your arguments in <#1576233007893971138>.
 
 ## Structured debates: helpful channels
@@ -196,7 +195,7 @@ Members with the <@&1576227142361153556> and <@&1576227144445591552> roles are h
 
 ## English learning
 Want to practice your English? Join these:
-- {channel:english-help} : Ask about words, grammar or translations. You can use your own language here.
+- {channel:english-help} : Ask about words, grammar or translations, in English.
 - {channel:writing-practice} : A forum to share something you wrote and get friendly corrections.
 - {channel:speaking-practice} : A small voice room for practicing conversation, up to 10 people.
 - <#1578383294263853107> : A voice channel for reading together and practicing out loud.
@@ -255,7 +254,6 @@ Stages are for events where a few people speak and everyone else listens. If you
 - <#1576233062981832704> : Lessons and talks from coaches and guests.
 - <#1576233065871704084> : Audience members take turns speaking or asking questions.
 - <#1576233068153409769> : Casual events and community hangouts.
-- {channel:green-room} : A voice room where speakers wait before they go on stage. Only speakers, judges and staff can join.
 
 ## Home Turf (part 1)
 Home Turf is a set of voice rooms, each about one subject. Anyone can join to listen and take part respectfully. Stay on the room's subject and follow its **Room Host**, who keeps the talk going and keeps it friendly. Every room has its own host role.
@@ -310,7 +308,7 @@ As the owner you get a **Voice Control Panel** in the room's text chat. It shows
 - **Trust / Untrust:** choose who can join even when the room is locked.
 - **Mod:** ban, kick, or mute someone in your room only, or give the room to another member.
 - **Room Log:** see who joined and left.
-The bot remembers your settings, so your next room is ready just how you like it. Only the room owner can use the panel.
+The bot remembers your settings, so your next room is ready just how you like it. Only the room owner can use the panel. Your room is also the one voice channel where any language is fine.
 
 ## Ranks and progression
 Your rank shows how active you are. It goes up automatically.
@@ -324,7 +322,7 @@ Your rank shows how active you are. It goes up automatically.
 - <@&1576227169967804546> : 70,000 points
 **Messages:** Every real message is one point, whatever it is about. One-word replies, emoji on their own, bare links, bot commands and repeated messages do not count, and at most 12 messages count per minute.
 **Voice:** Time in voice channels adds 25 points an hour, for up to two hours a day, while you are unmuted and not alone. The AFK channel and rooms made with **Join to Create** do not count.
-**How it works:** You keep one rank at a time. When you move up, your old rank is replaced by the new one. You get a message in <#1576232802075025580>, and your profile shows your progress. Use `/rank` to check it.
+**How it works:** You keep one rank at a time. When you move up, your old rank is replaced by the new one and the bot tags you in <#1576232802075025580>. Your profile shows your progress. Use `/rank` to check it.
 
 ## Roles you can pick for yourself
 Choose these in <#1576232730075734066>. They help you find the right people and events.
@@ -337,7 +335,7 @@ Choose these in <#1576232730075734066>. They help you find the right people and 
 Only pick the notifications you want. You can change your roles at any time.
 
 ## Achievement roles
-Special roles are given for standout moments:
+Special roles are given for standout moments, and posted in <#1576232802075025580>:
 - <@&1576227151236174024> : You were here at the very beginning.
 - <@&1576227153622859826> and <@&1576227160639807658> : You won, or reached the final of, a tournament.
 - <@&1576227155606638612> : You finished first in a full season.
@@ -357,7 +355,7 @@ The <@&1576227352805908582> role shows that you finished verification.
 If you need help, open a ticket in <#1576232769795653807> and the right person will answer.
 
 ## Using the bot
-Use commands in <#1576232799193530592>. Type `/` to see the full list. Here are some useful ones:
+Type `/` in any chat to see the commands. The answer is posted in <#1576232799193530592>, where the bot tags you, so that the other chats stay tidy. Here are some useful ones:
 - `/help` : Browse the available commands.
 - `/debate create` : Open a new debate. `/debate list` shows debates you can join.
 - `/debate profile` and `/rank` : See your profile card and your rank progress.
@@ -376,7 +374,7 @@ If something goes wrong, tell the team through <#1576232769795653807>.
 ## Quick questions
 **Where do I start?** Read <#1576227797452718141>, verify in <#1576232732495974531>, and pick your roles in <#1576232730075734066>.
 **How do I get a higher rank?** Take part. Every real message counts, and so does time in voice channels.
-**Can I speak another language?** Yes, in <#1576850717602349096>, <#1576850755653206178>, and <#1576308833784176841>. You can speak any language in voice channels.
+**Can I speak another language?** Yes, in <#1576850717602349096>, <#1576850755653206178>, and <#1576308833784176841>, and in a voice room you open with <#1578656347942158466>. Everywhere else it is English only.
 **How do I report a problem?** Use <#1576232772270432378> or <#1576232769795653807>.
 **I was moderated and I think it was wrong. What can I do?** See <#1576232774602326067>.
 **How do I get notified about debates and topics?** Pick the notification roles in <#1576232730075734066>.

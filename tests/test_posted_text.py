@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from automations import JOBS
 from cogs.guide import GuideCog
 from cogs.panels import EditFaqText, EditRulesText, build_faq_sections, build_rules_sections, paragraph_key, replace_paragraphs
 from config import Config
@@ -78,7 +79,29 @@ def test_the_new_texts_use_the_new_names_and_match_the_bot() -> None:
         assert not re.search(r"(?i)chatter[^.]*don't count|casual chat does not count|does not use AI", text)
     assert "Edited and deleted messages" in rules and "Edited and deleted messages" in guide
     keys = {paragraph_key(part) for part in f"{rules}\n\n{faq}".split("\n\n")}
-    assert EditRulesText.paragraphs <= keys and EditFaqText.paragraphs <= keys
+    # Every paragraph that a job says it changes has to exist, or it changes nothing.
+    guild = SimpleNamespace(id=1, me=None, get_role=lambda _id: None)
+    edits = [
+        step for job in JOBS for step in job.build(Config(token="x"), guild)  # type: ignore[arg-type]
+        if isinstance(step, (EditRulesText, EditFaqText))
+    ]
+    assert len(edits) == 2 * len(JOBS)
+    assert all(step.paragraphs and step.paragraphs <= keys for step in edits)
+
+
+def test_the_texts_say_english_only_and_name_the_same_exceptions() -> None:
+    bot = SimpleNamespace(config=Config(
+        token="x", additional_language_channel_ids=(71, 72), additional_language_forum_id=73, create_room_hub_channel_id=74,
+    ))
+    rule = next(part for part in build_rules_sections(_guild(), bot) if part.startswith("**6."))  # type: ignore[arg-type]
+    faq = "\n\n".join(build_faq_sections(_guild(), bot))  # type: ignore[arg-type]
+    answer = next(part for part in faq.split("\n\n") if "removed for language" in part)
+    assert all(f"<#{number}>" in rule for number in (71, 72, 73, 74))
+    assert all(f"<#{number}>" in answer for number in (71, 72, 73)) and "Join to Create" in answer
+    guide = GUIDE.read_text(encoding="utf-8")
+    for text in (rule, faq, guide):
+        assert not re.search(r"(?i)any language[^.]*in voice channels|own language (?:here|in \{channel:english-help)", text)
+    assert "ask-for-help" not in guide and "green-room" not in guide      # the owner deleted both
 
 
 @pytest.mark.asyncio

@@ -7,10 +7,11 @@ Older jobs stay in the list so that they can still be undone.
 
 from __future__ import annotations
 
+from automations.english_and_milestones import JOB as ENGLISH_AND_MILESTONES
 from automations.logs_and_home_turf import JOB as LOGS_AND_HOME_TURF
 from utils.automation import Job
 
-JOBS: tuple[Job, ...] = (LOGS_AND_HOME_TURF,)
+JOBS: tuple[Job, ...] = (LOGS_AND_HOME_TURF, ENGLISH_AND_MILESTONES)
 
 
 def newest_job() -> Job:

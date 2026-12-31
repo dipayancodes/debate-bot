@@ -427,21 +427,23 @@ class PublishGuide(Step):
     """Publish the new guide, keeping the old one for Undo."""
 
     section: str
+    about: str = "adds the new channels, Home Turf and how to become a Room Host"
+    details: tuple[str, ...] = (
+        "also corrects what counts toward ranks and how languages are checked, which no "
+        "longer matched the bot",
+        "also removes a link to a channel members cannot open",
+    )
     # Around thirty messages, edited at the pace Discord allows.
     timeout = 300.0
 
     async def plan(self, ctx: Context) -> Plan:
-        line = "Server guide: adds the new channels, Home Turf and how to become a Room Host"
+        line = f"Server guide: {self.about}"
         cog = _running(ctx)
         if cog is None:
             return Plan("blocked", line, ("the guide part of the bot is not running",))
         if not await cog.is_held(ctx.guild) and await cog.is_current(ctx.guild):
             return Plan("done", line)
-        return Plan("todo", line, (
-            "also corrects what counts toward ranks and how languages are checked, which no "
-            "longer matched the bot",
-            "also removes a link to a channel members cannot open",
-        ))
+        return Plan("todo", line, self.details)
 
     async def apply(self, ctx: Context) -> None:
         cog = _running(ctx)

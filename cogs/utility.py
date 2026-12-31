@@ -49,6 +49,7 @@ HELP_SECTIONS: dict[str, tuple[str, str, str, list[tuple[str, str]]]] = {
         ("/achievements", "The badges you have earned, and those still open."),
         ("/stats overview · head-to-head", "Your debate record and activity, or two debaters side by side."),
         ("/season info", "How long the season still runs, and who leads it."),
+        ("Automatic posts", "New ranks and achievements in #member-milestones, each month's leaderboard in #leaderboard."),
         ("Ranks", "Newcomer → Debater → Advocate → Orator → Rhetorician → Strategist → Veteran → Grandmaster."),
     ]),
     "topics": ("💡", "Topics", "Topics, Research & Polls", [
@@ -137,6 +138,7 @@ class HelpCenterView(discord.ui.View):
         if section == "overview":
             lines = [
                 "Everything here runs on **slash commands** and **interactive buttons**.",
+                "Use them in any chat. The answer comes in **#bot-commands**, and you are pinged there.",
                 "Pick a category below to see its commands.",
                 "",
             ]

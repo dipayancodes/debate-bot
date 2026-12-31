@@ -388,13 +388,14 @@ class AutomateCog(commands.Cog):
             str(raw["name"]) for raw in channels
             if raw.get("last_message_id") and raw.get("parent_id") != str(logs)
         ]
+        deletes = f"deletes the **{len(channels)}** channel(s) it made and " if channels else ""
         lines = [
-            f"This deletes the **{len(channels)}** channels it made and puts back the names, permissions "
-            f"and texts it changed (**{len(rows) - len(made)}** things).",
+            f"This {deletes}puts back the names, permissions and texts it changed "
+            f"(**{len(rows) - len(made)}** thing(s)).",
         ]
         if used:
             lines.append(f"**These have messages in them, which will be lost:** {', '.join(used)}"[:1000])
-        if logs is not None:
+        if any(raw.get("parent_id") == str(logs) for raw in channels):
             lines.append("Everything in the new log channels will be lost too.")
         lines.append("Anything somebody changed by hand since then is left alone.")
         await interaction.followup.send(

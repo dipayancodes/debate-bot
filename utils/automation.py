@@ -446,7 +446,8 @@ class CreateChannel(Step):
 @dataclass(slots=True)
 class EditChannel(Step):
     section: str
-    channel_id: int | None
+    # A number, or the key of a channel that the bot created
+    channel_id: int | str | None
     about: str
     name: str | None = None
     category: int | str | None = None
@@ -482,13 +483,13 @@ class EditChannel(Step):
         return changes
 
     async def plan(self, ctx: Context) -> Plan:
-        raw = ctx.channels.get(self.channel_id or 0)
+        number = ctx.find(self.channel_id)
+        raw = ctx.channels.get(number or 0)
         if raw is None:
             return Plan("blocked", self.about, (_missing("channel", self.channel_id),))
         changes = self._wanted(ctx, raw)
         needs_key = (
-            self.register_as is not None
-            and ctx.bot.registry.id(ctx.guild.id, self.register_as) != self.channel_id
+            self.register_as is not None and ctx.bot.registry.id(ctx.guild.id, self.register_as) != number
         )
         old = str(raw.get("name") or "")
         line = f"{old} → {self.name}" if "name" in changes else old
@@ -507,22 +508,22 @@ class EditChannel(Step):
         return Plan("todo", line, tuple(details))
 
     async def apply(self, ctx: Context) -> None:
-        raw = ctx.channels.get(self.channel_id or 0)
-        if raw is None:
+        number = ctx.find(self.channel_id)
+        raw = ctx.channels.get(number or 0)
+        if raw is None or number is None:
             raise Blocked(_missing("channel", self.channel_id))
-        assert self.channel_id is not None
         changes = self._wanted(ctx, raw)
         if changes.get("parent_id", 0) is None:
             raise Blocked("the category it should move to does not exist")
         if changes:
-            await edit_channel(ctx, self.channel_id, changes, label=f"Edit {raw.get('name')}")
+            await edit_channel(ctx, number, changes, label=f"Edit {raw.get('name')}")
         if self.register_as is not None:
-            if ctx.bot.registry.id(ctx.guild.id, self.register_as) != self.channel_id:
+            if ctx.bot.registry.id(ctx.guild.id, self.register_as) != number:
                 await ctx.record(
                     f"Remember {self.name or raw.get('name')}",
-                    {"op": "forget", "key": self.register_as, "object_id": self.channel_id},
+                    {"op": "forget", "key": self.register_as, "object_id": number},
                 )
-                await ctx.bot.registry.set(ctx.guild.id, self.register_as, self.channel_id)
+                await ctx.bot.registry.set(ctx.guild.id, self.register_as, number)
 
 
 async def edit_channel(ctx: Context, channel_id: int, changes: dict[str, Any], *, label: str) -> None:

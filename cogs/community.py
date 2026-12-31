@@ -46,7 +46,7 @@ This is a community built around **structured, good-faith argument**. People her
 > {live_debates} — timed, judged rounds using real debate formats.
 
 **Two things worth knowing**
-> This server is **English-only** outside {languages} and the other-languages channels, so everyone can follow every argument.
+> This server is **English-only**, so everyone can follow every argument. Other languages belong in {languages}, the other-languages channels and voice rooms you open yourself.
 > **Ranks grow as you take part.** Every real message counts, and so does time in voice channels, so you'll move up on your own.
 
 Full orientation is in {guide}, and {faq} answers the common questions. If you get stuck or something's wrong, open a ticket in {tickets} and a human will pick it up.

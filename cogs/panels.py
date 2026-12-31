@@ -6,7 +6,7 @@ import logging
 import re
 from abc import abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import discord
 from discord import app_commands
@@ -15,7 +15,6 @@ from discord.ext import commands
 from cogs.roles import build_role_hub_embed, build_role_hub_view
 from utils.automation import Blocked, Context, Plan, Step
 from utils.progression import PROGRESSION_RANKS
-from utils.registry import ENGLISH_HELP, registered_id
 from utils.resolvers import resolve_channel
 from utils.search_and_ai import DEBATE_FORMATS
 
@@ -92,12 +91,6 @@ def build_rules_messages(guild: discord.Guild, bot: DebateBot) -> list[str]:
     return chunk_sections(build_rules_sections(guild, bot), max_len=1950)
 
 
-def _english_help(guild: discord.Guild, bot: DebateBot) -> list[str]:
-    """The help channel where any language is allowed, once it exists."""
-    channel_id = registered_id(bot, guild.id, ENGLISH_HELP)
-    return [f"<#{channel_id}>"] if channel_id is not None else []
-
-
 def build_rules_sections(guild: discord.Guild, bot: DebateBot) -> list[str]:
     cfg = bot.config
     c_rules = _ch_mention(guild, "rules", bot)
@@ -111,7 +104,8 @@ def build_rules_sections(guild: discord.Guild, bot: DebateBot) -> list[str]:
         _ch_id_mention(guild, cid, f"#language-channel-{idx}")
         for idx, cid in enumerate(cfg.additional_language_channel_ids, start=1)
     ]
-    lang_list = ", ".join([c_lang_forum, *c_lang_chs, *_english_help(guild, bot)])
+    lang_list = ", ".join([*c_lang_chs, c_lang_forum])
+    c_own_room = _ch_id_mention(guild, cfg.create_room_hub_channel_id, "Join to Create")
 
     sections = [
         (
@@ -153,10 +147,10 @@ def build_rules_sections(guild: discord.Guild, bot: DebateBot) -> list[str]:
             "citing factual claims, provide accurate context and real sources when asked."
         ),
         (
-            "**6. English-Only Written Communication & Language Spaces**\n"
-            f"All written channels, threads, and forum posts must be in **English** except inside our "
-            f"designated language spaces: {lang_list}. You are free to speak **any language** in voice "
-            "channels, stage rooms, and private rooms."
+            "**6. English Only & Language Spaces**\n"
+            "Write and speak **English** everywhere on the server. No other language is allowed, and "
+            "that includes another language typed in English letters. The only places for other "
+            f"languages are {lang_list}, and a voice room you open yourself with {c_own_room}."
         ),
         (
             "**7. Follow Debate Formats, Timers & Judge Decisions**\n"
@@ -288,10 +282,14 @@ def build_faq_sections(guild: discord.Guild, bot: DebateBot) -> list[str]:
     topic_day = ch("topic-of-the-day", "topic-of-the-day")
     topic_week = ch("topic-of-the-week", "topic-of-the-week")
     suggestions = ch("suggestions", "suggestions")
-    language_forum = (
-        guild.get_channel(cfg.additional_language_forum_id).mention
-        if cfg.additional_language_forum_id and guild.get_channel(cfg.additional_language_forum_id)
-        else "#languages"
+    language_places = ", ".join(
+        [
+            *(
+                _ch_id_mention(guild, number, f"#other-languages-{index}")
+                for index, number in enumerate(cfg.additional_language_channel_ids, start=1)
+            ),
+            _ch_id_mention(guild, cfg.additional_language_forum_id, "#languages"),
+        ]
     )
 
     ranks = " → ".join(f"**{name}** ({count:,})" for name, count, _attr in PROGRESSION_RANKS)
@@ -379,15 +377,15 @@ def build_faq_sections(guild: discord.Guild, bot: DebateBot) -> list[str]:
         "**Where do I see my progress?**\n"
         "> `/rank` shows how far the next rank is, `/profile` who you are as a debater, "
         "`/leaderboard` who is ahead, `/achievements` your badges, and `/stats head-to-head` compares "
-        f"you with another member. Run these in {bot_cmds} to keep other channels clear."
+        f"you with another member. The answers are posted in {bot_cmds}, wherever you used the command."
     )
 
     sections.append(
         "## Language and moderation\n"
         "**Why was my message removed for language?**\n"
-        f"> Channels are **English-only** so every member can follow every argument. "
-        f"{', '.join([language_forum, *_english_help(guild, bot)])} and the other-languages channels "
-        "exist precisely so you can use your own language — use those freely.\n\n"
+        "> The whole server is **English-only** so every member can follow every argument. Another "
+        f"language typed in English letters counts too. Use your own language in {language_places}, or "
+        "in a voice room you open with **Join to Create**.\n\n"
         "**Will the bot warn me for arguing about violent topics?**\n"
         "> No. Debating war, crime, capital punishment, terrorism, atrocity or abuse is normal here "
         "and is explicitly allowed. The bot only acts on an attack aimed at a **specific real "
@@ -414,8 +412,8 @@ def build_faq_sections(guild: discord.Guild, bot: DebateBot) -> list[str]:
         "go through a ticket.\n\n"
         "**Can I make my own voice room?**\n"
         "> Yes — join the **Join to Create** channel and the bot makes one you own. You can rename "
-        "it, set a user limit, lock it, and trust or remove specific people. It deletes itself when "
-        "empty and remembers your settings for next time.\n\n"
+        "it, set a user limit, lock it, and trust or remove specific people. Any language is fine in "
+        "it. It deletes itself when empty and remembers your settings for next time.\n\n"
         "**Where do daily and weekly topics come from?**\n"
         f"> {topic_day} posts every day at 00:00 UTC and {topic_week} every Monday. Both are "
         "generated fresh from live web sources, with the strongest arguments for and against plus "
@@ -529,13 +527,13 @@ class _EditPostedText(Step):
 @dataclass(slots=True)
 class EditRulesText(_EditPostedText):
     section: str
-    title = "Rules"
-    about = (
-        "rules 8 and 14 mention Home Turf and Room Hosts, rule 6 allows other languages in "
-        "english-help, rule 12 says edited and deleted messages are logged"
+    about: str = (
+        "rules 8 and 14 mention Home Turf and Room Hosts, rule 6 says where other languages are "
+        "allowed, rule 12 says edited and deleted messages are logged"
     )
-    how_to_post = "post them again with /rulespanel"
-    paragraphs = frozenset({"rule 6", "rule 8", "rule 12", "rule 14"})
+    paragraphs: frozenset[str] = frozenset({"rule 6", "rule 8", "rule 12", "rule 14"})
+    title: ClassVar[str] = "Rules"
+    how_to_post: ClassVar[str] = "post them again with /rulespanel"
 
     def _channel_id(self, ctx: Context) -> int | None:
         channel = resolve_channel(ctx.guild, "rules", ctx.bot.config)
@@ -548,12 +546,12 @@ class EditRulesText(_EditPostedText):
 @dataclass(slots=True)
 class EditFaqText(_EditPostedText):
     section: str
-    title = "FAQ"
-    about = "corrects what counts toward ranks and adds english-help"
-    how_to_post = "post it again with /faqpanel"
-    paragraphs = frozenset({
+    about: str = "corrects what counts toward ranks and where other languages are allowed"
+    paragraphs: frozenset[str] = frozenset({
         "how do i rank up?", "why didn't my message count?", "why was my message removed for language?",
     })
+    title: ClassVar[str] = "FAQ"
+    how_to_post: ClassVar[str] = "post it again with /faqpanel"
 
     def _channel_id(self, ctx: Context) -> int | None:
         channel = resolve_channel(ctx.guild, "faq", ctx.bot.config)

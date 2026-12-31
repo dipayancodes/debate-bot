@@ -14,6 +14,11 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - `/debate profile` & `/debate leaderboard` — The same cards as `/profile` and `/leaderboard`.
 - `/debate setup` — Configure default debate channel, mod-log channel, and round/voting timers.
 
+### 💬 Where Answers Go
+- **Member commands answer in `#bot-commands`**, wherever they were typed. The member is pinged there, and gets a private note with a link in the channel they typed in, so the chats stay free of bot messages.
+- Answers that only the member can see stay where they are. So do the commands that belong to a place: timers and points of information in a running debate, starting or ending a debate in the debate channels, and posts such as `/hottake` that go to a channel of their own. The lists are in `utils/command_replies.py`.
+- Staff commands are never moved.
+
 ### 📊 Interactive Polls (`/poll`)
 - `/poll create` — Multi-option polls (up to 5 options, single/multi-select, optional auto-close timer) with live progress bars and buttons.
 - `/poll quick` — Instant Yes / No / Abstain button poll.
@@ -56,11 +61,17 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - **Auto-action is limited to direct attacks.** The bot only deletes-and-warns for a credible threat, sustained harassment, doxxing, self-harm encouragement, or minor-safety content aimed at a specific person, above a confidence *and* severity floor. Everything uncertain becomes a staff escalation with review buttons and applies no punishment. A bare `warn` from the model is never honoured, because a warning starts the mute ladder.
 - Context-aware: replies, forum posts, and rolling conversation context. Messages with images are handled using their text only.
 - Actions route to the existing moderation, warning, mute, ban, and bot log channels.
-- **English-only enforcement is rules first.** Unicode script detection covers Hindi, Bengali, Punjabi, Tamil, Telugu, Arabic, Hebrew, Russian, Greek, Chinese, Japanese, Korean, Thai and more; curated word markers cover romanised text such as *"kya kar rahe ho bhai"*. Only text those rules cannot place is sent to the model. Designated language spaces (`ADDITIONAL_LANGUAGE_FORUM_ID`, `ADDITIONAL_LANGUAGE_CHANNEL_IDS`) are exempt. Server promotion enforcement covers messages, forum titles, threads, event descriptions, and names.
+- **English only, rules first** (`utils/languages.py`). Another alphabet is recognised by itself. Another language typed in English letters, such as *"kya kar rahe ho bhai"*, is recognised by its words, with lists for 67 languages in `assets/words`. One foreign word in an English sentence, names, quotes, greetings and prayers are fine. Only what stays unclear is sent to the model.
+- The rule covers messages, forum titles, polls and forwarded messages, also in the chats of voice and stage channels. Other languages are allowed in `ADDITIONAL_LANGUAGE_CHANNEL_IDS`, in `ADDITIONAL_LANGUAGE_FORUM_ID`, and in the rooms members open with **Join to Create**. Staff are not checked. The bot cannot listen, so what is spoken in voice is up to the moderators.
+- Server promotion enforcement covers messages, forum titles, threads, event descriptions, and names.
 - Warnings, role-based 24-hour mutes, and bans are recorded permanently. Mutes save and restore assignable member roles. Members receive concise private notices.
 - **A muted member sees one channel: their own.** It is made in the `MUTED_CATEGORY_ID` category with their server name, they can read it but not write, and it shows how long the mute is, the reason, and a timer that counts down. It is removed when the mute ends. This works for every way to be muted, including giving the `Muted` role by hand.
 - The bot hides every channel from the `Muted` role by itself, also channels made later. To let muted members see a channel anyway, allow **View Channel** for the `Muted` role there.
 - `/mute add`, `/mute config`, `/unmute`, `/ban`, `/unban`, `/automod status|config|scan_history|test`, and `/mod purge|warn|warnings|history|slowmode`.
+
+### 🧭 Pointers
+- Somebody who asks in a chat how to report a person, how to get help from the team or how the server works gets a reply with a ping and the right channel: `#report-a-user`, `#create-ticket` or `#server-guide`. Arguments that merely contain words such as "report" or "help" are left alone, and nobody gets the same pointer twice within ten minutes.
+- Somebody new is shown the server guide once, after their first message. `SIGNPOSTS_ENABLED=false` switches all of this off.
 
 ### 🎫 Tickets & Community Panels (`/reportpanel`, `/supportpanel`, `/rulespanel`, `/guidepanel`)
 - `/reportpanel` & `/supportpanel` — Administrator panels with persistent **Report a Member** and **General Support** buttons opening private tickets next to the ticket button, or in `REPORT_CATEGORY_ID` if a category is kept for tickets alone, plus the **Report DM Advertising** user context-menu command.
@@ -71,7 +82,9 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - Counts every real message (one point each) plus a capped bonus for time in voice, assigns the matching progression rank (`Newcomer` through `Grandmaster`), and shows progress in the profile and rankings cards.
 - Points come from one place, `utils/standings.py`, so the leaderboard, the season, the profile and the rank roles always agree. Only people who are in the server take a place, and equal scores share one. `/leaderboard` ranks by points, messages, voice time, debates won or debates taken part in.
 - Reads the full message history once, and after that collects whatever was written while the bot was off each time it starts. `/rankrecount` (Manage Server) reads everything again. Nobody's points drop while it runs.
-- Twelve image cards, each with its own layout, drawn from the server's crest: profile, rank, user info, statistics, match history, achievements, leaderboard, head-to-head, season, tournament standings, tournament bracket and server info. Every card has its own file in `utils/cards/`; colours, borders and emblems are in `utils/cards/canvas.py`.
+- **New ranks and achievements** are posted in `#member-milestones` with a card and a ping for the person who earned them.
+- **The leaderboard of each month** is posted in `#leaderboard` on the 1st at 00:00 UTC, without pinging anybody. If the bot is off at that moment, it posts it after the next start, up to the 10th.
+- Fourteen image cards, each with its own layout, drawn from the server's crest: profile, rank, new rank, new achievement, user info, statistics, match history, achievements, leaderboard, head-to-head, season, tournament standings, tournament bracket and server info. Every card has its own file in `utils/cards/`; colours, borders and emblems are in `utils/cards/canvas.py`.
 - The crest's parts are in `assets/crest` and the fonts in `assets/fonts` (Piazzolla, Atkinson Hyperlegible Next, Noto and DejaVu, all under open licences), so the cards look the same on every computer. Names in any script, with emoji or in styled letters, are drawn or made readable. Each picture carries a text description for screen readers, and that text is sent instead if a card cannot be drawn.
 
 ### 🌍 Topics, Web Research & Scheduling (`/topic`)
@@ -164,6 +177,7 @@ Channel IDs, role IDs and feature toggles live in `.env.example` on purpose. A D
 | `PROMOTION_EXEMPT_CHANNEL_IDS` | — | Include `#partnerships` and any bump channel, or legitimate partner invites get removed. |
 | `CONDUCT_REQUIRES_DIRECT_TARGET` | `true` | A message addressing nobody is allowed without any AI call. Turn off to restore per-message AI evaluation. |
 | `AUTO_ACTION_ONLY_DIRECT_THREATS` | `true` | Uncertain cases escalate to staff instead of auto-warning. |
-| `LANGUAGE_DETECTION_USE_AI` | `true` | Asks the model only about Latin-script text the rules cannot place. Off means fully deterministic. |
+| `LANGUAGE_DETECTION_USE_AI` | `true` | Asks the model only about messages whose language the word lists cannot settle. Off means those are let through. |
+| `SIGNPOSTS_ENABLED` | `true` | Shows people who ask in a chat where to report, get help or learn the server. |
 | `HOME_TURF_SUBJECT_ROOMS`, `HOME_TURF_VIEWPOINT_ROOMS` | — | One `voice_room_id=host_role_id` per line. The order is the order of the application buttons; room names are read from the server. |
 | `LANGUAGE_MIN_CONFIDENCE` | `0.90` | Confidence required before a non-English message is removed. |
