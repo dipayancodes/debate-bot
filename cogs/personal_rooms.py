@@ -13,6 +13,8 @@ import discord
 from discord.ext import commands
 
 from cogs.community import readable_name
+from cogs.voice_activities import allow_activities
+from cogs.voice_activities import is_on as activities_are_on
 from utils.embeds import Colors, make_embed
 
 if TYPE_CHECKING:
@@ -454,6 +456,8 @@ class PersonalRoomsCog(commands.Cog):
     ) -> None:
         everyone = channel.overwrites_for(guild.default_role)
         everyone.connect = False if settings.get("locked") else None
+        if activities_are_on(self.bot, guild.id):
+            allow_activities(everyone)
         await channel.set_permissions(guild.default_role, overwrite=everyone, reason="Apply personal room lock")
         owner = guild.get_member(owner_id)
         if owner:

@@ -81,6 +81,7 @@ _SHOWN_AS = {
     "external_emojis": "use external emojis",
     "external_stickers": "use external stickers",
     "stream": "video",
+    "use_embedded_activities": "use activities",
 }
 
 

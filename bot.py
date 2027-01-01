@@ -50,6 +50,7 @@ EXTENSIONS = (
     "cogs.guide",
     "cogs.community",
     "cogs.personal_rooms",
+    "cogs.voice_activities",
     "cogs.tickets",
     "cogs.panels",
     "cogs.rankings",

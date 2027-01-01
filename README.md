@@ -95,6 +95,7 @@ A modern Python (`discord.py` 2.x) Discord bot built with **100% slash commands*
 - **Live Debate Tools:** `/timer`, `/poi`, `/judge`, `/audience vote`, `/archive`, and expanded `/debate` subcommands (`challenge`, `open`, `accept`, `decline`, `coinflip`, `info`, `cancel`, `forfeit`, `schedule`, `register`, `rematch`).
 - **Debate Coaching & Engagement:** `/debate-tools` commands, `/changemymind`, `/devilsadvocate`, `/hottake`, `/fallacy daily`, `/trivia`, `/glossary`, `/resources`, `/formats`, `/practice`, `/matchmaking`, `/tournament`, `/setup`, and `/settings`.
 - Personal voice rooms include remembered owner settings, a private control panel, and room-only moderation actions.
+- **Activities:** once `/automate` has run, everyone can use Activities in every voice chat, also in ones made later and in Join to Create rooms. `NO_ACTIVITIES_CHANNEL_IDS` lists the exceptions. To switch them off in another voice chat, set a red cross on **Use Activities** there; the bot leaves it alone. Discord also asks for **Use External Apps**, so the bot gives that as well, in voice chats only.
 
 ### 🧰 Utilities (`/help`, `/ping`, `/uptime`, `/serverinfo`, `/userinfo`, `/announce`, `/diagnostics`, `/fetch`, `/sync`)
 - Nine-tab `/help` Center covering every command group, refreshable `/ping`, inspectable `/serverinfo` and `/userinfo`, Modal-powered `/announce` with a persistent **Acknowledge 👍** counter button, and `/sync` for admins.

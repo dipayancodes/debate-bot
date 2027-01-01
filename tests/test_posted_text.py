@@ -80,12 +80,12 @@ def test_the_new_texts_use_the_new_names_and_match_the_bot() -> None:
     assert "Edited and deleted messages" in rules and "Edited and deleted messages" in guide
     keys = {paragraph_key(part) for part in f"{rules}\n\n{faq}".split("\n\n")}
     # Every paragraph that a job says it changes has to exist, or it changes nothing.
-    guild = SimpleNamespace(id=1, me=None, get_role=lambda _id: None)
+    guild = SimpleNamespace(id=1, me=None, get_role=lambda _id: None, by_category=list, voice_channels=[])
     edits = [
         step for job in JOBS for step in job.build(Config(token="x"), guild)  # type: ignore[arg-type]
         if isinstance(step, (EditRulesText, EditFaqText))
     ]
-    assert len(edits) == 2 * len(JOBS)
+    assert len(edits) == 4
     assert all(step.paragraphs and step.paragraphs <= keys for step in edits)
 
 

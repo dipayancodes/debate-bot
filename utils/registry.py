@@ -19,6 +19,8 @@ LOGS_CATEGORY = "logs-category"
 INVITE_LOGS = "invite-logs"
 HOST_APPLICATIONS = "host-applications"
 ENGLISH_HELP = "english-help"
+# Not a channel: @everyone, for whom new voice chats are opened (cogs/voice_activities.py)
+VOICE_ACTIVITIES = "voice-activities"
 
 
 class ObjectRegistry:

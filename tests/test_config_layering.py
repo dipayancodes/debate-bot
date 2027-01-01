@@ -46,6 +46,11 @@ def _clean_env():
     os.environ.update(saved)
 
 
+def _logged(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """What config.py wrote. Python may report a leftover task of another test at any moment."""
+    return [record.getMessage() for record in caplog.records if record.name == "config"]
+
+
 def _write(tmp_path: Path, name: str, body: str) -> Path:
     path = tmp_path / name
     path.write_text(body.strip() + "\n", encoding="utf-8")
@@ -152,7 +157,7 @@ def test_an_exposed_credential_is_reported_as_a_security_error(
                      f"TOKEN={LOOKS_LIKE_A_CREDENTIAL}")
     with caplog.at_level("ERROR"):
         load_shared_defaults(example)
-    message = caplog.records[0].getMessage()
+    message = _logged(caplog)[0]
     assert "SECURITY" in message
     assert "TOKEN" in message
     assert "rotate" in message
@@ -168,7 +173,7 @@ def test_placeholders_in_the_shared_file_raise_no_alarm(
     """)
     with caplog.at_level("ERROR"):
         load_shared_defaults(example)
-    assert not caplog.records
+    assert not _logged(caplog)
 
 
 # ---------------------------------------------------------------------------

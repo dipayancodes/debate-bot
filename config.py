@@ -151,6 +151,8 @@ class Config:
     guest_rooms_category_id: int | None = None
     create_room_hub_channel_id: int | None = _DEFAULT_CREATE_ROOM_HUB_CHANNEL_ID
     create_room_category_id: int | None = _DEFAULT_CREATE_ROOM_CATEGORY_ID
+    # Voice chats where Activities stay off
+    no_activities_channel_ids: tuple[int, ...] = ()
 
     # Role IDs (None = fall back to role name lookup)
     muted_role_id: int | None = None
@@ -581,6 +583,9 @@ def load_config(env_file: str | Path | None = None,
         create_room_category_id=_parse_opt_int(
             os.getenv("CREATE_ROOM_CATEGORY_ID") or str(_DEFAULT_CREATE_ROOM_CATEGORY_ID),
             "CREATE_ROOM_CATEGORY_ID",
+        ),
+        no_activities_channel_ids=_parse_int_tuple(
+            os.getenv("NO_ACTIVITIES_CHANNEL_IDS"), "NO_ACTIVITIES_CHANNEL_IDS"
         ),
         muted_role_id=_parse_opt_int(os.getenv("MUTED_ROLE_ID"), "MUTED_ROLE_ID"),
         newcomer_role_id=_parse_opt_int(os.getenv("NEWCOMER_ROLE_ID"), "NEWCOMER_ROLE_ID"),

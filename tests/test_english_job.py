@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import discord
 import pytest
 
-from automations import newest_job
+from automations import find_job
 from automations.english_and_milestones import build
 from config import Config
 from utils.automation import Context, EditChannel, bits
@@ -54,8 +54,9 @@ def _steps() -> tuple[EditChannel, EditChannel]:
     return first, second
 
 
-def test_this_is_the_job_that_automate_offers() -> None:
-    assert newest_job().build is build
+def test_this_job_can_still_be_undone() -> None:
+    job = find_job("2026-12-english-and-milestones")
+    assert job is not None and job.build is build
 
 
 @pytest.mark.asyncio
